@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
+import { IDENTITY } from "../../src/identity.ts";
+import { toolDir } from "../support/pi.mjs";
+
+test("the runtime and the locked dependencies describe the package npm installs", () => {
+  const manifest = readJson(join(toolDir, "package.json"));
+  const lock = readJson(join(toolDir, "package-lock.json"));
+  assert.equal(lock.name, manifest.name);
+  assert.equal(lock.version, manifest.version);
+  assert.equal(IDENTITY.packageName, manifest.name);
+  assert.equal(IDENTITY.version, manifest.version);
+  for (const section of [
+    "name",
+    "version",
+    "license",
+    "engines",
+    "dependencies",
+    "peerDependencies",
+    "devDependencies",
+  ])
+    assert.deepEqual(lock.packages[""][section], manifest[section], section);
+  for (const peer of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]) {
+    assert.equal(manifest.peerDependencies[peer], "*");
+    assert.ok(!lock.packages["node_modules/" + peer], "the package must not bring a second Pi host");
+  }
+});
+test("both changelogs identify the early versions as pre-releases", () => {
+  for (const [file, label] of [
+    ["CHANGELOG.md", "pre-release"],
+    ["CHANGELOG.zh-CN.md", "预发布版"],
+  ]) {
+    const notes = readFileSync(join(toolDir, file), "utf8");
+    for (const version of ["0.0.1", "0.0.2", "0.0.3"]) assert.ok(notes.includes("## " + version + " — " + label));
+  }
+});

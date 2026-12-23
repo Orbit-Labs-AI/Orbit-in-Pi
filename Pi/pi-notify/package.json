@@ -1,0 +1,81 @@
+{
+  "name": "@orbit-labs-ai/pi-notify",
+  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "description": "A macOS notification when Pi is done and waits for you, with a /notify command. Also a command line program for your own scripts.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "macos",
+    "notification",
+    "notification-center",
+    "cli"
+  ],
+  "author": "Orbit Labs AI",
+  "license": "MIT",
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/pi-notify#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/pi-notify"
+  },
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "os": [
+    "darwin"
+  ],
+  "bin": {
+    "pi-notify": "pi_notify.py"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "pi_notify.py",
+    "shared",
+    "LICENSE",
+    "README.md",
+    "assets",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-notify/assets/preview.png"
+  },
+  "orbit": {
+    "contracts": [
+      "shared/notification.js"
+    ]
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs .",
+    "link-host-types": "node ../../scripts/pi/link-host-types.mjs ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
+  }
+}

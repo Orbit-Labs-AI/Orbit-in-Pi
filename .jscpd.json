@@ -1,0 +1,7 @@
+{
+  "minLines": 6,
+  "minTokens": 60,
+  "reporters": ["console"],
+  "gitignore": true,
+  "ignore": ["**/node_modules/**", "**/vendor/**", "**/fixtures/**", "**/*.md", "**/*.json", "**/*.jsonc"]
+}

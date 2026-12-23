@@ -1,0 +1,6 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "printWidth": 120,
+  "sortImports": { "newlinesBetween": false },
+  "ignorePatterns": ["**/*.md", "**/*.json", "**/*.jsonc", "**/*.css", "**/*.html", "**/vendor/**", "**/fixtures/**"]
+}

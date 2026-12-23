@@ -1,0 +1,99 @@
+{
+  "layers": [
+    {
+      "name": "Entry points",
+      "modules": [
+        "src/extension.ts",
+        "src/agent-bridge.ts",
+        "src/agents.ts"
+      ]
+    },
+    {
+      "name": "Commands",
+      "modules": [
+        "src/commands.ts",
+        "src/terminal-interface.ts"
+      ]
+    },
+    {
+      "name": "Features",
+      "modules": [
+        "src/dashboard",
+        "src/feeds",
+        "src/footer",
+        "src/recording",
+        "src/reports",
+        "src/thinking"
+      ]
+    },
+    {
+      "name": "Engine",
+      "modules": [
+        "src/engine"
+      ]
+    },
+    {
+      "name": "Measurements",
+      "modules": [
+        "src/agents",
+        "src/codemode",
+        "src/context",
+        "src/linked",
+        "src/quota",
+        "src/requests",
+        "src/translator"
+      ]
+    },
+    {
+      "name": "Pi",
+      "modules": [
+        "src/pi-view.ts"
+      ]
+    },
+    {
+      "name": "Dashboard view",
+      "modules": [
+        "src/dashboard-view"
+      ]
+    },
+    {
+      "name": "Protocol",
+      "modules": [
+        "src/protocol"
+      ]
+    },
+    {
+      "name": "Usage",
+      "modules": [
+        "src/usage"
+      ]
+    },
+    {
+      "name": "Contracts",
+      "modules": [
+        "src/contract"
+      ]
+    },
+    {
+      "name": "Base",
+      "modules": [
+        "src/content.ts",
+        "src/format.ts",
+        "src/identity.ts",
+        "src/numbers.ts",
+        "src/settings.ts"
+      ]
+    }
+  ],
+  "uses": {
+    "src/reports": [
+      "src/footer"
+    ],
+    "src/linked": [
+      "src/agents"
+    ],
+    "src/commands.ts": [
+      "src/terminal-interface.ts"
+    ]
+  }
+}

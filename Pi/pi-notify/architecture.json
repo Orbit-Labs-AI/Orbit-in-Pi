@@ -1,0 +1,8 @@
+{
+  "layers": [
+    { "name": "extension", "modules": ["src/extension.ts"] },
+    { "name": "commands", "modules": ["src/commands.ts"] },
+    { "name": "features", "modules": ["src/alert.ts"] },
+    { "name": "base", "modules": ["src/settings.ts", "src/identity.ts"] }
+  ]
+}

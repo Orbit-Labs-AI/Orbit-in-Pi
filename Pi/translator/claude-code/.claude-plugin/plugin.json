@@ -1,0 +1,30 @@
+{
+  "name": "translator",
+  "version": "0.1.0",
+  "description": "Isolated prompt translation and display-only Chinese answers with local bilingual records",
+  "author": {
+    "name": "Orbit Labs AI",
+    "url": "https://github.com/Orbit-Labs-AI"
+  },
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/translator/claude-code",
+  "repository": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "skills": [],
+  "keywords": [
+    "ai-tools",
+    "claude-code",
+    "agent-hooks",
+    "translation",
+    "prompt-translation",
+    "bilingual"
+  ],
+  "userConfig": {
+    "bridgePath": {
+      "type": "string",
+      "title": "Translation worker",
+      "description": "Absolute path to a translation worker (claude-code/bridge.mjs); empty uses the one in this plugin's own directory",
+      "default": ""
+    }
+  }
+}

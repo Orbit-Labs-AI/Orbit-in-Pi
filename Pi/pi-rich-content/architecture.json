@@ -1,0 +1,30 @@
+{
+  "layers": [
+    { "name": "Entry", "modules": ["src/extension.ts"] },
+    { "name": "Session", "modules": ["src/app"] },
+    { "name": "Commands", "modules": ["src/answers", "src/setup"] },
+    { "name": "Attachments", "modules": ["src/attachments", "src/input"] },
+    { "name": "Viewer", "modules": ["src/viewer"] },
+    { "name": "Artifacts", "modules": ["src/artifacts"] },
+    { "name": "Browser", "modules": ["src/browser"] },
+    { "name": "Documents", "modules": ["src/documents"] },
+    { "name": "Rendering", "modules": ["src/markdown", "src/pictures"] },
+    { "name": "Pi and the terminal", "modules": ["src/host", "src/terminal"] },
+    { "name": "Files and messages", "modules": ["src/files", "src/messages"] },
+    { "name": "Settings", "modules": ["src/settings.ts", "src/identity.ts"] }
+  ],
+  "uses": {
+    "src/host": [
+      "src/terminal"
+    ],
+    "src/markdown": [
+      "src/pictures"
+    ],
+    "src/settings.ts": [
+      "src/identity.ts"
+    ],
+    "src/messages": [
+      "src/files"
+    ]
+  }
+}

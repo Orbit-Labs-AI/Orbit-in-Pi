@@ -1,0 +1,16 @@
+{
+  "enabled": true,
+  "cacheEnabled": true,
+  "appendLanguageInstruction": false,
+  "outputEnabled": false,
+  "provider": null,
+  "model": null,
+  "claudeBackend": "native",
+  "claudeModel": null,
+  "thinkingLevel": "medium",
+  "timeoutMs": null,
+  "hosts": {
+    "pi": {},
+    "claude": {}
+  }
+}

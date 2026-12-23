@@ -1,0 +1,10 @@
+{
+  "layers": [
+    { "name": "entry", "modules": ["src/extension.ts"] },
+    { "name": "package", "modules": ["src/package"] },
+    { "name": "features", "modules": ["src/accounts", "src/decisions", "src/guard"] },
+    { "name": "settings", "modules": ["src/settings.ts"] },
+    { "name": "pi", "modules": ["src/host", "src/identity.ts"] }
+  ],
+  "uses": {}
+}

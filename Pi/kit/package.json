@@ -1,0 +1,15 @@
+{
+  "name": "@orbit-labs-ai/pi-kit",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The core the Orbit plugins for Pi share: settings, command hub, package lifecycle and Rex panes. Every plugin links it as src/kit and ships the modules it uses.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs --tool .",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs ."
+  }
+}

@@ -1,0 +1,63 @@
+{
+	"source": "AGY 1.6.1: ACP available_commands_update of both profiles (built-in commands only), `agy help` subcommands, and the terminal views its changelog names",
+	"acp": {
+		"orchestration": [
+			"goal",
+			"compact",
+			"schedule",
+			"browser",
+			"plan",
+			"grill-me",
+			"teamwork",
+			"learn",
+			"boost",
+			"swarm",
+			"usage"
+		],
+		"strict": [
+			"plan",
+			"learn",
+			"usage"
+		]
+	},
+	"cli": [
+		"acp",
+		"agent",
+		"agents",
+		"agentview",
+		"changelog",
+		"conversations",
+		"help",
+		"install",
+		"login",
+		"logout",
+		"mcp",
+		"mic-serve",
+		"models",
+		"plugin",
+		"plugins",
+		"remote-control",
+		"server",
+		"update",
+		"usage"
+	],
+	"views": [
+		"/swarm board",
+		"/diff",
+		"/artifact",
+		"/tasks",
+		"/agents",
+		"/context",
+		"/usage",
+		"/credits",
+		"/hooks",
+		"/permissions",
+		"/skills",
+		"/metrics",
+		"/model",
+		"/config",
+		"/resume",
+		"/voice",
+		"/record"
+	]
+}

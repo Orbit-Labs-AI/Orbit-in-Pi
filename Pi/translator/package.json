@@ -1,0 +1,88 @@
+{
+  "name": "@orbit-labs-ai/translator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Write prompts in Chinese and send them in English in Pi or Claude Code. Read Simplified Chinese translations below the original answers without adding them to the model’s context.",
+  "author": "Orbit Labs AI",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/translator"
+  },
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/translator#readme",
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "pi",
+    "claude-code",
+    "chinese",
+    "english",
+    "translation",
+    "prompt-translation",
+    "bilingual",
+    "simplified-chinese"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "bin": {
+    "translator": "control.mjs"
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md",
+    "assets",
+    "install.sh",
+    "scripts/install.mjs",
+    "cli.mjs",
+    "control.mjs",
+    "import-history.mjs",
+    "config.example.json",
+    "shared/",
+    "pi/",
+    "claude-code/bridge.mjs",
+    "claude-code/records.mjs",
+    "claude-code/SKILL.md",
+    "claude-code/hooks/",
+    "claude-code/types/",
+    "claude-code/.claude-plugin/plugin.json",
+    "claude-code/README.md",
+    "claude-code/README.zh-CN.md",
+    "docs/architecture.md",
+    "docs/installation.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "sync:shared": "node scripts/sync-shared.mjs",
+    "link-host-types": "node scripts/link-host-types.mjs",
+    "check:shared": "node scripts/sync-shared.mjs --check",
+    "test": "npm run check:shared && node --test test/*.test.mjs",
+    "test:claude": "npm run check:shared && claude plugin validate ./claude-code && claude plugin test ./claude-code",
+    "test:all": "npm test && npm run test:claude",
+    "eval:live": "node scripts/eval-corpus.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include='cli.mjs' --test-coverage-include='control.mjs' --test-coverage-include='import-history.mjs' --test-coverage-include='shared/*.mjs' --test-coverage-include='pi/*.mjs' --test-coverage-include='claude-code/*.mjs' --test-coverage-include='scripts/*.mjs' test/*.test.mjs"
+  },
+  "pi": {
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/translator/assets/screen.dark.png",
+    "extensions": [
+      "./pi/index.ts"
+    ]
+  }
+}

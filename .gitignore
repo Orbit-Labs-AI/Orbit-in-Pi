@@ -1,0 +1,16 @@
+# Local operating-system and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# Dependencies, test output, and temporary files
+node_modules/
+coverage/
+.pi/
+*.log
+*.tmp
+
+# Local secrets; commit example files, never real environment files
+.env
+.env.*
+!.env.example

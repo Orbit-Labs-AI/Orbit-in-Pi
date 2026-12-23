@@ -1,0 +1,376 @@
+# Changelog
+
+English | [简体中文](./CHANGELOG.zh-CN.md)
+
+## 0.1.0 — 2026-12-24
+
+### Security
+
+- Local HTML and SVG files now stay offline in the viewer, including attachments, linked files and files opened with `artifact(path)`. Scripts can still read non-hidden files in and below the same folder. `artifacts.libraries` applies only to pages created with `artifact(html)`.
+
+### Added
+
+- **Read attachments beside the chat.** Click a label such as `[PDF #1]` in the input box, the bar above it or a sent message. Thumbnails work the same way. Command+click (Ctrl+click on Linux) opens the file in its usual app.
+- **Read documents in the viewer.** Open PDFs, Word, PowerPoint, Excel, CSV and TSV, OpenDocument, legacy `.doc`, `.xls` and `.ppt` files, web pages, Markdown, source code, pictures, audio, video and folders. On macOS you can also read RTF.
+- Jump to a page, zoom, search or enter a document password. Copy text with paragraph breaks and cells in columns. Large PDFs load a page at a time. The viewer also reads GB 18030 text and tables.
+- When Excel formulas have no saved results, the viewer calculates values for cells and charts without changing the file. If it cannot calculate a formula, it shows the formula itself.
+- The model can show a report or spreadsheet with `artifact`. Links to documents in answers open in the viewer, too. Links to source files still open in your editor.
+
+### Changed
+
+- The package includes third-party notices and links to the source of elkjs. Exported HTML includes notices for its embedded styles, fonts and scripts.
+- Attaching or viewing a file makes no copy. The viewer reads the original and follows changes. It opens beside the chat when there is room and uses the full screen otherwise.
+- For attached documents and files attached from outside the project, Pi blocks `edit` and `write` on the original and directs the model to one working copy per file and session. Project text and source files are still edited in place.
+- `/rich help` now explains each subcommand separately.
+- Markdown documents can now contain up to 3,000 formulas and 2 MB of text, up from 128 formulas and 256 KB.
+- The installation takes less space because it includes only the parts of Mermaid and the PDF reader needed for display.
+
+### Fixed
+
+- `/reload` keeps draft attachments, their undo history and the links in sent messages. Undo no longer adds a suggested bracket or list marker after a reload.
+- Prompt history, `/tree` and sent labels keep each picture tied to its own file, even when two prompts have the same text or two files contain the same picture.
+- Ending a session cancels unsent artifact replies and prompts still waiting for image compression.
+- Canceling an artifact update before it starts leaves the saved page and the viewer alone. Switching pages no longer lets one page save a download after you click another.
+- The viewer reports missing files and pages that stop responding after a click. Closing a page during a reload no longer keeps Chrome running.
+- If Pi cannot read your settings, it explains the problem and uses defaults without overwriting the file.
+- In full screen, copying through the end of an answer keeps the last table row tab-separated and omits the last code border. Two identical display formulas in the selection are both copied.
+- Resizing the editor or a long conversation no longer loses formulas or their formatting. Switching terminals frees the old images. New formulas and pictures keep appearing even in very long sessions.
+- `render.placeholders` now applies to pictures and diagrams as well as formulas. Visible previews load first, and `/rich repaint` can restart a stalled renderer.
+- After a change of font size or display, untouched pages redraw at the new resolution. Pages you have used keep their state until you reload them.
+
+## 0.0.31 — 2026-12-22
+
+### Security
+
+- **A page can no longer open an address of its own choosing.** Any click or key in an artifact let it open whatever it liked, so a hostile page could carry the contents of the files beside it out in an address such as `https://attacker.example/?d=API_KEY…`. Now only a link you click opens at once. Any other address is shown to you first and opens only if you say yes, and so is a link the page put together itself after it had read a file.
+- **What a page says can no longer control your terminal.** An error, a question, a message or the text of an artifact could carry terminal commands, for example one that replaces your clipboard without a click. They ran again whenever that row was drawn, also in a resumed session. Control characters are now removed before they reach the terminal, the session or the model, and rows of earlier sessions are cleaned when they are drawn.
+- A click on empty space, or a key while no field has the focus, no longer lets a page send a message to the model or save a file. Buttons, links, fields, pictures and text still do.
+- A path in backticks or a sent file chip becomes a link only if it names a document, picture, audio or video file, archive, text or source file, or an ordinary folder. Files that the system runs, installs or connects to without being marked as executable, such as `setup.terminal`, `installer.pkg`, `tool.jar` or `wifi.mobileconfig`, looked like any other code and opened with one click. They now stay plain text, and `o` in the viewer does not open them either.
+- Files that an artifact saves are marked as downloads on macOS, so the system warns before it opens an app or a script among them.
+
+### Fixed
+
+- **What you type is what is sent.** The typing assistant added a second `$`, `*` or `_` to shell variables, globs and names such as `_private`. It also left a closing bracket behind after a smiley `:(`, a range `[0, 1)`, `(call foo(bar) and baz)` or a link pasted into brackets, and doubled the markers of a list or quote you typed out yourself. `$`, `*` and `_` are no longer paired. A closing bracket or backtick it adds is typed over as before, and goes if you send, move away or write on without it. So does a list marker with nothing after it, and three backticks no longer bring a second fence. Lists now also continue after a line with a shell variable such as `$HOME`.
+- **New formulas are always typeset, however long the session.** After 128 different formulas, new answers showed their math as plain text. After a resume the oldest answers had images and the newest did not, and a new font size, theme or window width turned older formulas into text for good. Now the formulas that were off screen the longest make room, and come back when you scroll to them. After a resume the newest are typeset first, a resize keeps the images it has, and one answer can hold more than 64. In regular mode, where the terminal scrolls on its own, only the oldest turn into text once its share is full, and `/rich status` says how many.
+- **A prompt that you take back sends its attachments again.** After ↑ and Enter, `[PDF #1]` and `[Image #2]` still stood in the text, but no path and no picture went out, and nothing said so; `/tree`, `/fork` and `/new` lost pictures the same way. The attachments now come back with the text, and never the ones of another prompt with the same number. If one is gone, its chip is named before you send.
+- **Every diagram and picture is drawn, however many there are at once.** After a resume, a resize or a new font size, a session with more than 8 diagrams or 9 pictures showed the rest as "unavailable" for good. They now wait for their turn, the latest first, and all appear; one answer can hold 64 diagrams instead of 8. A picture that was made again under the same name is shown as it is now.
+- **The model sees the whole page.** If a page placed its content freely, such as a full-screen canvas, a board below a toolbar or a dialog, the model got a strip of 120 pixels and "No errors", and repaired what was not broken. The picture now reaches down to the lowest thing one can see.
+- **What an artifact sends while Pi compacts is no longer lost.** The viewer said "Sent to the chat", but Pi had refused the message. It now waits until Pi is done, and "Sent to the chat" appears only once the message is there.
+- **A dialog no longer hides behind a full-screen picture.** A question of Pi or an extension opened unseen below it and took the keys, so Enter could answer "Yes". The viewer now steps aside and comes back after your answer.
+- Large pictures are scaled down instead of refused, in answers, drafts and the viewer. A full-screen screenshot of a MacBook (5.9 megapixels) failed with "check Chrome, syntax and rendering limits", and so did many photos shown large on a high-resolution screen. Files of up to 32 MB and 50 megapixels are shown now, and a session has no 24 MB total for them any more.
+- When a diagram or picture is not shown, the message names the real reason: no such file, outside the working directory, on the web, too large, no Chrome, or a source Mermaid does not accept.
+- Two open Pi windows keep each other's settings. A window wrote the settings it had read when it started, plus the one you changed there, so `/rich set render.frames boxed` in one window was gone after a change of any other setting in the second. A change now applies to the settings file as it is at that moment. If the file cannot be read, nothing is changed; once you have repaired it, settings can be changed again without `/reload`.
+- Pages with an animation need about half the processor time: 16 pictures a second instead of 36 while you use the page, and 6 instead of 16 once you have not touched it for 30 seconds.
+- Leaving fullscreen mode closes the panel beside the chat. It still counted as open, so the next press of ⌃⇧V (Ctrl+Alt+V on Linux and Windows) did nothing, and its page went on running unseen.
+- Emoji and rare Chinese characters typed into a page arrive as they are, not as `����`.
+- A picture over the whole screen keeps its proportions on terminals with more than 240 columns or 100 rows; at 430 columns it was 1.8 times too wide. A page on a screen with more than 297 columns is shown in the middle; it came out garbled.
+- A new page written without `<html>` around it runs even if its script contains HTML text such as `"<html>…"`. A line was inserted into that text and broke the script.
+- An artifact without a title no longer fails. It takes the page's own title, else its first heading, else "Artifact".
+- Updating or uninstalling could undo package changes that another Pi session made while a question was open or npm was running. Those changes are now kept. If the registration of Pi Rich Content itself changed meanwhile, the command asks you to run it again.
+
+### Changed
+
+- A question of a page takes the rows it needs instead of being cut at the end of the line. Enter or `y` agrees to an address only after the question has been there for a second, so a key you were typing opens nothing.
+- What the model is told about artifacts is now true: a page beside the chat can be as narrow as 360 pixels, a picture comes only for models that can see, and with `artifacts.libraries off` there are no libraries.
+
+## 0.0.30 — 2026-12-22
+
+### Added
+
+- **Artifacts: the model can show interactive pages beside the chat.** With its new `artifact` tool it writes a page, such as a chart, a comparison, a form or a simulation, and the page opens next to the chat at your screen's resolution. Click, drag, scroll and type in it while you go on talking. A button of the page can send its state to the model as your next message. The model sees the rendered page and its errors, and its edits show at once.
+- Pages run in a private headless Chrome that has nothing of your browser and reaches no host except well-known ones for libraries and fonts. `artifacts.open` sets where new pages open, `artifacts.libraries off` removes their network, and `artifacts.enabled off` removes the tool. Artifacts need Chrome or Chromium and a terminal with Kitty placeholders (Ghostty, Kitty or Rex).
+- **One viewer for every picture of the session.** ⌃⇧V (Ctrl+Alt+V on Linux and Windows) opens what the model read, captured or made while it worked, attachments, diagrams and artifacts. The arrow keys go through all of them, also in a resumed session, and in fullscreen mode a click on a picture in the transcript opens it. The wheel zooms where the pointer is, and the terminal scales the picture itself, so zooming is immediate.
+- The viewer opens beside the chat or on the whole screen. `f` switches between the two.
+
+### Changed
+
+- `/rich view` shows the whole session instead of the last answer, and the viewer and attachment shortcuts open the same viewer. A draft with pictures or diagrams still comes first.
+- `/rich uninstall` asks before it deletes artifacts.
+
+### Fixed
+
+- Formulas, thumbnails and pictures are sharp and keep their proportions in a tab that was in the background when Pi started, such as one Rex restored, and after the font size or display changed. Pi asks the terminal for the size of its characters only once, and such a tab answers with a guess.
+
+## 0.0.29 — 2026-12-22
+
+### Fixed
+
+- **A long line of code no longer freezes Pi or ends it.** Each row of a wrapped line repeated every color before it and was cut out of the whole line again: minified JSON of 40,000 characters took 2.3 seconds at every update, and 160,000 characters took all of Pi's memory, which ended the session. They now take 0.04 and 0.14 seconds, as they do in Pi alone.
+- A large block of HTML is converted in one pass: 160,000 characters take 0.1 seconds instead of 0.5.
+
+## 0.0.28 — 2026-12-22
+
+Requires Pi 1.11.0 or newer: Pi 1.11 changed the editor layout that the rich input field draws into, so 0.0.27 fell back to plain source there.
+
+### Fixed
+
+- **Markdown and LaTeX render in the input field again.** On Pi 1.11 the field showed only source and Pi reported "Rich input is unavailable".
+- Diagrams, answer images and text formulas that wait for the end of an answer now appear when it ends. They stayed as source or a label until something else repainted the message.
+- Copying from an answer that had streamed in Pi's fullscreen mode gives clean code, tables and LaTeX. The frames and borders came along, because Pi keeps finished blocks between updates and their copy marks were lost.
+- One formula that did not fit its line turned every inline formula of that answer into text. Now only its own paragraph, cell or heading does.
+- Prose in lists wraps at words instead of being cut in the middle of one.
+- Links open what Pi opens: a line suffix (`src/main.ts:12`) or percent-encoding no longer breaks the link, and a link to a file that does not exist is text that shows its target instead of a click that does nothing.
+- On terminals with images but without Kitty placeholders, a finished display formula no longer turns into a stray character while the answer goes on.
+
+### Added
+
+- **Paths in `code` open their file.** `src/main.ts:12` in backticks opens the file when it exists, in answers and prompts. It looks like any other code, and programs are never linked. `render.fileLinks` turns it off.
+- **Images picked with `@` become chips.** Pi 1.11 inserts the plain path of a file chosen from the `@` list; for an image it now becomes `[Image #N]`, so the model sees the picture and gets its path. Undo brings the plain path back, and `attachments.mentions` turns it off.
+- A click on a sent chip or image caption opens its file.
+- Formulas inside table cells are images where they fit.
+- Pi's **Show link URLs** setting also applies to HTML links.
+
+### Changed
+
+- **As light as Pi itself.** An unchanged message costs a few comparisons per frame, and a streamed token draws only the block it changes. With 3,000 messages and tool rows, a frame took 1.9 ms and now takes 0.3 ms (Pi alone: 0.2 ms).
+- In the input field a key draws only the block it changes, formulas keep their pixels instead of being sent to the terminal again with every key, and the draft stays rendered while the `@` list is open. The field shows up to 32 formula images instead of 8, and blocks that hold a chip render too.
+- Prompts over 16,384 characters cost what they cost without the plugin.
+
+### Removed
+
+- What only Rich Markdown (before 0.0.19) needed: its settings, folders, demo entries, installer copies and the `RICH_MARKDOWN_BROWSER` variable. Its npm packages no longer exist.
+- The CJK bold repair for Pi older than 1.4. `render.cjkBold` still bolds labels such as `**结论： **Passed`.
+
+## 0.0.27 — 2026-12-18
+
+### Fixed
+
+- Only the matching user message releases submitted attachments. Equal-length images with a shared header keep distinct previews, and compression stops showing as pending when it finishes.
+- Relative attachments must resolve inside the working directory. Paste an absolute path to attach an outside file. Live previews survive cleanup, and updates stop the renderer before reloading.
+
+## 0.0.26 — 2026-12-17
+
+### Changed
+
+- **Release notes after every update.** Pi shows Pi Rich Content's release notes at the first start after an update, like its own "What's New". Updates pin a version (`npm:…@<version>`), and Pi took every newly pinned version for a new install and recorded it without showing anything. `/rich update` now moves Pi's record to the new source and lists what changed since the installed release before it asks; an update made with `pi install npm:…@<version>` shows the notes it skipped once, at the next start in a new session.
+
+## 0.0.25 — 2026-12-17
+
+### Changed
+
+- `/rich uninstall` stops the visual browser and math workers first, then unregisters the package and stops when Pi could not record that, and removes only this user's temporary directories that no running Pi uses.
+
+### Security
+
+- HTML character references in answers can no longer produce terminal escape sequences (an OSC 52 clipboard write, for one), and HTML links are checked like Markdown links.
+- Footnote labels can no longer inject markup into `/rich preview` or get around the remote-image prompt.
+- Only trailing reference lines that name an existing local absolute path become chips (the lines this extension appends have that form); any other `[PDF #1: …]` line stays visible text, and `o` in the viewer opens only existing local files (on Windows through `rundll32`, not `cmd`).
+
+### Fixed
+
+- A user message with a non-PNG image no longer makes Pi repaint forever on terminals with Kitty graphics.
+- Attachments go once their draft is sent, so a later `[Image #1]` never uploads an old file, and text from extensions or RPC clients never attaches draft files.
+- File paths pasted into other editors (extension dialogs, `/rich source`) stay paths instead of becoming chips.
+- A failing update check can no longer crash Pi; it reads npm 12's answer, uses Pi's `npmCommand` setting and runs at most once a day, also when it fails.
+- A pasted `file://` URL whose decoded path holds a line break or control character is not taken as an attachment, so it cannot add lines to the prompt.
+- A `config.json` that did not load (a newer schema, a syntax error) is never replaced by `/rich set` or `/rich reset`.
+- `/rich update` uses Pi's `npmCommand` setting.
+- A chip deleted before sending takes its file with it, and a send that waits in Pi's queue no longer clears the attachments of the draft written meanwhile.
+- A reference line becomes a chip only when its path exists, and `o` opens only an existing regular file that is not a program.
+- 33 or more converted images on a Kitty-graphics terminal no longer start an endless repaint.
+- `/rich uninstall` stops the workers before npm removes the package's files, and changes nothing when they cannot be stopped; it also removes the widgets when no reload follows.
+- `/rich uninstall` waits until Pi is idle, and changes nothing when `settings.json` is read-only (before, npm had already removed the package when the settings write failed).
+- Prompts queued while Pi compacts each send their own images: a new draft no longer takes over the chip number of a queued prompt, and sending one prompt no longer drops the next one's attachments.
+- `o` in the viewer reveals folders (on macOS without launching app bundles), opens symlinked documents and documents on exFAT or SMB mounts, and says when it refuses a path.
+- Converted transcript images stay under 128 MB, and `/rich repaint` converts again the ones shown as text past that bound.
+- A prompt without chips queued during compaction ahead of one with images no longer drops the later prompt's images.
+- A sent message's file chip shows the folder the file is in, and image captions carry the chip numbers the message uses.
+- One paste makes at most 16 chips in all; a relative path that is a symlink out of the project stays text and its file is not read.
+- A queued prompt sent again from the editor keeps one reference line per file.
+- `/rich uninstall` removes the temporary folders of a Pi that has exited at once, not only after an hour; `/rich copy` and `/rich update` no longer end in an error when the session changed meanwhile; the visual viewer opens again after its browser cleanup could not be verified.
+
+## 0.0.24 — 2026-12-13
+
+### Fixed
+
+- The private browser that draws Mermaid diagrams denies every browser permission (clipboard, camera, microphone, location, notifications, sensors and the rest) to every page it could open. The earlier setting, made through an API Puppeteer has deprecated, applied only to an address no page uses, so a page on a real origin in that browser would have been granted clipboard writing, sensors and wake lock. The diagram page itself has no origin, so it was already refused most of them.
+- Copying a table in Pi's fullscreen mode gives its rows as tab-separated cells, so it pastes into a spreadsheet. The copy used to carry the table's borders and rules (`╭─┬─╮`, `│`), and a wrapped cell came out split across several lines.
+
+## 0.0.23 — 2026-12-12
+
+### Changed
+
+- On Pi 1.4.0 and later, whose own parser already bolds CJK text, Pi Rich Content leaves that to Pi and only bolds labels such as `**说明： **正文`, where a space follows the colon. Rich rendering now bolds exactly what Pi bolds. Earlier Pi releases keep the full recovery.
+- The master switch is now the setting `general.enabled`, so every setting follows the `<group>.<name>` scheme. An existing `enabled` choice moves on the first start, and `/rich set enabled …` still works.
+- Previews and exports are titled "Pi Rich Content" instead of the old "Rich Markdown", remote images in a preview are fetched as `Pi-Rich-Content/<version>`, and a browser chosen through the environment is read from `PI_RICH_CONTENT_BROWSER` (`RICH_MARKDOWN_BROWSER` still works).
+- If Pi Rich Content installed Ghostty, `/rich uninstall` now asks about removing Ghostty before showing a single confirmation with all the steps.
+
+### Fixed
+
+- **Long sessions stay fast.** Every repaint measured every row of every answer again, so a session of 1,000 answers spent about 12.5 ms per frame on answers that had not changed (Pi itself needs 0.02 ms). Unchanged answers now return their rows as they are: about 0.2 ms for the same session.
+- **A finished formula, thumbnail or diagram repaints only the answers waiting for it.** Each one used to make the whole transcript render again (about 120 ms in a session of 1,000 answers).
+- `/rich preview` and `/rich export` bold CJK text the way the terminal does. They used plain CommonMark, so `**“引用”**正文` and `**加粗：**说明` kept their asterisks and `**注意：**请先**备份**数据` nested one bold span inside another. Previews now use the same CJK-friendly emphasis rules as Pi (`marked-cjk-friendly` 0.1.2).
+- Character references in answers show as their characters: `Tom &amp; Jerry`, `5 &gt; 3`, `&mdash;` and `&#124;` in a table cell no longer appear literally. Code spans and code blocks keep them as written, and a reference to a control character shows as `�` instead of reaching the terminal.
+- `/rich copy` offers display formulas written as `\[…\]` and `math` fences, and no longer mistakes `$$` lines inside a code block for a formula, which shifted the numbers of the items after it. Items are numbered in the order they appear in the answer.
+- Copying in Pi's fullscreen mode copies what you selected, not the frame around it. Formula images used to paste as runs of invisible placeholder characters, code lines that wrapped came out split mid-word with the panel's indentation, and the selection carried the panel rules and quote bars. Now formulas copy as `$…$` or `$$…$$`, a wrapped code line copies whole and exactly as written, and rules and quote bars are left out.
+- Formula images come back after the terminal changes. A formula whose image had left the cache stayed as text until `/reload`, and after enough resizes no new formula got an image at all. Resizing the terminal, changing its cell size or switching the theme now lets every formula be typeset again.
+- A settings refresh that finished after `/reload`, `/new` or `/resume` no longer fails with "Cannot read properties of undefined (reading 'getShowImages')".
+- Sending waits at most 15 seconds for an image that is still being compressed, then sends the pasted bytes; a compression that never finished used to block the send. Captions of sent images keep their file names and sizes when another extension rewrites the prompt text, for example after a translation, and the draft is only cleared once Pi actually starts the message.
+
+## 0.0.22 — 2026-12-11
+
+Slashes Pi startup latency and idle memory usage with lazy TUI/command loading, explicit MathJax TeX imports, on-demand math worker startup, and smarter settings refresh.
+
+### Changed
+
+- Load TUI renderer modules lazily on interactive `session_start` and defer `/rich` command/UI modules until invoked, dramatically reducing cold startup latency (especially in non-TUI/RPC/subagent runs).
+- Import only the 13 configured MathJax TeX packages in `src/math-worker.mjs` instead of `AllPackages.js`, and start the math worker on first formula render rather than prewarming on every TUI startup.
+- Skip redundant full-TUI repaints in `#refreshSettings()` when Pi's image and Mermaid settings have not changed.
+- Standardized Pi package catalog metadata (`homepage`, `bugs`, `keywords`, and `pi.image` gallery preview URL in `package.json`) and added package badges to both READMEs.
+
+## 0.0.21 — 2026-12-08
+
+### Fixed
+
+- `/rich preview` and `/rich export` failed with "Preview could not be generated" when an answer opened with display math (`$$…$$` or `\[…\]`) and also had footnotes. The footnote extension now reads the first block, as it requires.
+
+### Changed
+
+- Thumbnails render 12% faster. Formula rendering and answer redraws perform as before; typing assistance takes an extra 0.6 µs per key.
+
+### Upgrading from 0.0.20
+
+- Run `pi update npm:@orbit-labs-ai/pi-rich-content` or `/rich update`, then `/reload`.
+
+## 0.0.20 — 2026-12-07
+
+A documentation fix.
+
+### Fixed
+
+- Fixed the link to the architecture notes in the guide.
+
+## 0.0.19 — 2026-12-07
+
+Rich Markdown is now **Pi Rich Content**: the plugin covers what you read and what you send, so it is named for content rather than Markdown.
+
+### Added
+
+- Typed attachment chips. Pasted, dropped or Ctrl+V files of any type become `[Image #N]`, `[PDF #N]`, `[Word #N]`, `[Sheet #N]`, `[Slides #N]`, `[Archive #N]`, `[Audio #N]`, `[Video #N]`, `[Folder #N]` or `[File #N]` chips instead of paths. Files other than images are sent as references to their local paths, which the transcript hides behind their chips; `attachments.files` turns this off.
+- Image compression before sending, through Pi's own image pipeline: `attachments.compress` chooses `balanced` (default, 2000 px and 1.5 MB), `high` (2576 px and 4.5 MB), `small` (1568 px and 600 KB) or `off`. Results are cached by content, GIFs stay untouched, and sending waits for a compression still in progress.
+- HTML in answers (`render.html`): inline tags are styled in place, block HTML is drawn like Markdown, and `<sup>`/`<sub>` use Unicode superscripts and subscripts where possible. Scripts and styles never run.
+- `/rich copy [all|last|<n>]` copies the last answer, a code block, a table or a display formula to the clipboard without frames or terminal colors.
+- `render.frames`: code and text panels are open by default (no side borders), so selecting them in the terminal copies only their content; `boxed` keeps full boxes.
+- The attachment viewer opens the selected attachment in its default app with `o` (macOS, Linux and Windows).
+- `/rich help`.
+
+### Changed
+
+- The npm package is `@orbit-labs-ai/pi-rich-content`, the command is `/rich` and data lives in `~/.pi/agent/pi-rich-content/`. The first start moves `~/.pi/agent/rich-markdown/` there, and sessions keep rendering their old demo entries.
+- Settings use schema 3 with one naming scheme: `paste.*` became `attachments.*` (`paste.attach` is now `attachments.sendImages`) and `render.cjkLabels` became `render.cjkBold`. Existing files convert on start.
+- Shortcuts follow the platform. macOS defaults to ⌃⇧V (viewer), ⌃⇧I (approve images) and ⌃⇧A (attachments), because Option types characters in macOS terminals; Linux and Windows keep Ctrl+Alt+V, Ctrl+Alt+I and Ctrl+Alt+P. Every hint is shown in the platform's notation. Shortcuts you set yourself are kept.
+- CJK bold follows the CJK-friendly emphasis amendment: `**…**` pairs that CommonMark rejects next to CJK letters or full-width punctuation, such as `**“引用”**正文`, render as bold, while code, URLs and escapes stay literal.
+- Completion of `/rich` no longer offers the word already typed, so Enter runs a complete command.
+
+### Upgrading from 0.0.18
+
+- Run `pi install npm:@orbit-labs-ai/pi-rich-content` and `pi remove npm:@orbit-labs-ai/pi-rich-markdown`, then `/reload`. Settings and the version record move automatically. `@orbit-labs-ai/pi-rich-markdown` receives no further releases.
+
+## 0.0.18 — 2026-12-07
+
+### Added
+
+- A start-up warning when settings still register the earlier unscoped package, which would load a second copy; the warning names the `pi remove` command.
+
+### Fixed
+
+- To upgrade an existing installation, run `pi update npm:@orbit-labs-ai/pi-rich-content`, then `/reload`.
+
+## 0.0.17 — 2026-12-07
+
+### Added
+
+- Image paste is built in. Pasted, dropped and Ctrl+V image files become `[Image #N]` chips that delete as one unit, and sending attaches their bytes (or their local paths for models without image input). Thumbnails appear above the editor and below sent messages, including resumed sessions; Ctrl+Alt+P opens a full-size viewer and `/rich-markdown attachments [clear]` manages them. This replaces the standalone image-paste extension.
+- One settings model for every feature: `/rich-markdown settings` opens Pi's settings list, `set <key> <value>` changes a value and `reset <key>|all` restores defaults. New switches cover Mermaid mode, answer images, layout, CJK label repair, Kitty placeholders, the browser path, image paste and all three shortcuts. The command completes subcommands, keys and values.
+- `/rich-markdown update` upgrades in place through Pi's package manager and reloads; `update.check` optionally looks for a new release once a day.
+- `/rich-markdown uninstall` removes the package registration, settings, the version record, files left by older releases and leftover temp directories, and offers to remove the Ghostty that `setup install` installed.
+
+### Changed
+
+- The npm package is `@orbit-labs-ai/pi-rich-markdown`; `/rich-markdown update` moves registrations from the old name.
+- Settings live in `~/.pi/agent/rich-markdown/config.json` and only changed values are stored. `rich-markdown.json` from earlier releases is converted on the first start: `draft` became `input.dock`, `math unicode` became `render.math text`.
+- `/rich-markdown math`, `input`, `assist`, `draft`, `prompt` and `images on|off` are replaced by `set`; use Pi's /settings for Show images. `clear-images` is now `repaint`.
+- Invalid setting values fall back to their defaults with a warning instead of turning the renderer off.
+- The README and `docs/architecture.md` describe the current features, settings and architecture.
+
+### Fixed
+
+- The lockfile takes DOMPurify 3.5.1 for Mermaid, which fixes GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j.
+
+### Removed
+
+- The guided installer (`install.sh`, `npm run setup`). The next start deletes its copies under `~/.pi/agent/local/rich-markdown-*` and its settings backups unless a copy is still registered.
+
+### Upgrading from 0.0.16
+
+- Run `pi install npm:@orbit-labs-ai/pi-rich-content`, then `/reload`. Settings migrate automatically.
+- Delete `~/.pi/agent/extensions/image-paste.ts` and `~/.pi/agent/local/image-paste/` if you used the standalone extension; while it is present the built-in paste stays off, so images are not attached twice.
+
+## 0.0.16 — 2026-12-03
+
+- The formula and thumbnail caches share one worker queue (`src/worker-queue.ts`); output is unchanged.
+
+## 0.0.15 — 2026-12-02
+
+- `npm run link-host-types` links the Pi SDK and TUI into `node_modules/` for editors and language servers.
+- `ws` 8.23.1 for the headless-browser driver fixes GHSA-37g9-w4hg-h9qr.
+
+## 0.0.14 — 2026-12-02
+
+- Static-analysis cleanup across every module, worker and script, without output changes.
+
+## 0.0.13 — 2026-12-02
+
+- Direct Rex sessions use Kitty Unicode placeholders for math, Mermaid and images, and `/rich-markdown setup` recognizes Rex.
+- Rich input leaves blocks with `[Image #N]` markers as source.
+
+## 0.0.12 — 2026-11-27
+
+- Repaints reuse Pi's cached rows.
+
+## 0.0.11 — 2026-11-06
+
+- Pi 1.5.0 and later are accepted; compatibility comes from runtime API and hook-ownership checks instead of a version list.
+
+## 0.0.10 — 2026-10-29
+
+- The license names Orbit Labs as the copyright holder.
+
+## 0.0.9 — 2026-10-28
+
+- First public npm package with an exact file list and a package-local MIT license.
+- Math, thumbnail and visual workers load from `node_modules`.
+
+## 0.0.8 — 2026-10-23
+
+- Pi 1.4.0 support for rendering, rich input and typing assistance.
+
+## 0.0.7 — 2026-10-19
+
+- Full Mermaid 12.2.0 rendering through an installed Chrome or Chromium, fitted local images, `/rich-markdown view` and the Ctrl+Alt+V zoom viewer.
+- Live Markdown and LaTeX inside the input field, typing assistance (lists, paired delimiters, LaTeX completion) and the optional draft dock with Ctrl+Alt+I approval of outside images.
+
+## 0.0.6 — 2026-10-18
+
+- Status overlay with diagnostics; `/rich-markdown setup install` installs Ghostty through Homebrew after confirmation.
+
+## 0.0.5 — 2026-10-18
+
+- Inline and display LaTeX as Kitty placeholder images on Ghostty and Kitty, also while streaming.
+- LaTeX prompt guideline and the `setup` and `source` commands.
+
+## 0.0.4 — 2026-10-17
+
+- Added structured text math, colored cards, Markdown layouts, terminal Mermaid, local thumbnails, CJK label repair and HTML previews.
+
+## 0.0.3 — pre-release
+
+- Full-row colored backgrounds, terminal Mermaid and local raster thumbnails.
+
+## 0.0.2 — pre-release
+
+- Richer Markdown layouts and private browser previews.
+
+## 0.0.1 — pre-release
+
+- Added terminal rendering and MathJax formulas.

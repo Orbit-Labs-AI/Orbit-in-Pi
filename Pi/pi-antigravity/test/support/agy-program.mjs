@@ -1,0 +1,328 @@
+import { spawn } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { runCommand } from "./agy-commands.mjs";
+import { answer, AgyData, prompt as promptStep, RUNNING, toolCall } from "./agy-data.mjs";
+
+// `agy` for tests: it speaks ACP as AGY 1.6.1 does and plays the scenario in the file it is given.
+
+const [, , scenarioFile, ...argv] = process.argv;
+const scenario = JSON.parse(readFileSync(scenarioFile, "utf8"));
+const { version = "1.6.1" } = scenario;
+const flag = (name) => argv[argv.indexOf(name) + 1];
+const profile = argv.includes("--agent") ? "strict" : "orchestration";
+
+const readLog = () =>
+  readFileSync(scenario.log, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+const log = (method, params = {}) =>
+  appendFileSync(
+    scenario.log,
+    `${JSON.stringify({ method, params, profile, pid: process.pid, home: process.env.HOME })}\n`,
+  );
+
+if (argv[0] !== "acp") {
+  const command = argv.join(" ");
+  log("cli", { command });
+  const { stdout = "", stderr = "", code = 0 } = await runCommand(command, { version, answers: scenario.cli });
+  process.stdout.write(stdout);
+  process.stderr.write(stderr);
+  process.exit(code);
+}
+
+if (scenario.failStrict && profile === "strict") {
+  process.stderr.write("mock strict carrier failed\n");
+  process.exit(2);
+}
+
+const commands =
+  scenario.commands?.[profile] ??
+  (profile === "strict" ? ["plan", "learn"] : ["swarm", "boost", "teamwork", "goal", "compact", "plan"]);
+const sessions = new Map();
+/** Sessions AGY closed by itself: only opening one again brings it back. */
+const closed = new Set();
+const running = new Map();
+let sessionCount = 0;
+/** Answers to what this agy has asked Pi. */
+const waiting = new Map();
+/** How many times opening a conversation fails because its database is busy. */
+let lockedCalls = scenario.locked ?? 0;
+
+const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+const update = (sessionId, payload) => {
+  send({ method: "session/update", params: { sessionId, update: payload } });
+  if (payload.sessionUpdate === "available_commands_update") log("sent", payload);
+};
+/** The message of AGY's that is being written, by which a fork can be made after it. */
+let messageCount = 0;
+const say = (sessionId, text) =>
+  update(sessionId, {
+    sessionUpdate: "agent_message_chunk",
+    messageId: `message-${messageCount}`,
+    content: { type: "text", text },
+  });
+
+const data = new AgyData(
+  join(profile === "strict" ? flag("--gemini-dir") : join(process.env.HOME, ".gemini"), "antigravity-cli"),
+);
+/** With `database`, conversations are stored as AGY does: a prompt when it arrives, a tool call with its result. */
+const store = (sessionId, step) => (scenario.database && step ? data.write(sessionId, step) : undefined);
+
+log("spawn", { argv, env: process.env });
+
+/** Something AGY starts that does not end when it is asked to. */
+if (scenario.helper) {
+  const { stdout } = spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1_000);"],
+    {
+      stdio: ["ignore", "pipe", "ignore"],
+    },
+  ).on("spawn", function started() {
+    stdout.once("data", () => log("helper", { pid: this.pid }));
+  });
+}
+
+const OPTIONS = {
+  model: ["gemini-4-neon", "gemini-4-hydrogen"],
+  thought_level: ["low", "medium", "high", "xhigh"],
+  mode: ["default", "accept-edits", "auto", "plan"],
+};
+
+const configOptions = (state) =>
+  Object.entries(OPTIONS).map(([id, values]) => ({
+    id,
+    currentValue: state[id],
+    options: (scenario.options?.[id] ?? values).map((value) => ({ value })),
+  }));
+
+const stateOf = (sessionId) => {
+  if (!sessions.has(sessionId))
+    sessions.set(sessionId, { model: "gemini-4-neon", thought_level: "high", mode: "default" });
+  return sessions.get(sessionId);
+};
+
+function open(id, sessionId) {
+  closed.delete(sessionId);
+  const tier = { name: "Example Plan", id: "example-tier", upgradeUri: "" };
+  send({
+    id,
+    result: { sessionId, configOptions: configOptions(stateOf(sessionId)), _meta: { antigravity: { tier } } },
+  });
+  update(sessionId, {
+    sessionUpdate: "available_commands_update",
+    availableCommands: commands.map((name) => ({ name })),
+  });
+}
+
+/** What AGY 1.6.1 says of a conversation it does not have (`gone`), or whose database another process holds (`locked`). */
+function openFailure(method, sessionId) {
+  const isGone = scenario.gone === true;
+  const isLocked = !isGone && lockedCalls > 0;
+  if (!isGone && !isLocked) return undefined;
+  if (isLocked) lockedCalls--;
+  if (method === "session/resume")
+    return { code: -32603, message: `Failed to read session ${sessionId}; retry, or load it with session/load` };
+  if (isGone) return { code: -32002, message: `Session not found: ${sessionId}` };
+  return { code: -32603, message: `Failed to load session ${sessionId}: database is locked` };
+}
+
+async function play(sessionId, steps) {
+  for (const { delayMs = 0, text, ...payload } of steps) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (text !== undefined) say(sessionId, text);
+    if (payload.sessionUpdate) update(sessionId, payload);
+  }
+}
+
+/** Pi's tools: a carrier has their server in its home, the other profile gets it with the session. */
+function bridgeOf(sessionId) {
+  if (profile === "strict")
+    return JSON.parse(readFileSync(join(flag("--gemini-dir"), "config", "mcp_config.json"), "utf8")).mcpServers[
+      "pi-bridge"
+    ];
+  const { url, headers } = stateOf(sessionId).mcpServers[0];
+  return { url, headers: Object.fromEntries(headers.map(({ name, value }) => [name, value])) };
+}
+
+/** Calls a tool of Pi's over HTTP, as AGY does. */
+async function callTool(sessionId, name, args, signal) {
+  const { url, headers } = bridgeOf(sessionId);
+  const rpc = async (method, params, id) => {
+    const response = await fetch(url, {
+      method: "POST",
+      signal,
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", ...(id === undefined ? {} : { id }), method, params }),
+    });
+    const text = await response.text();
+    const frames = text.startsWith("{")
+      ? [JSON.parse(text)]
+      : text.split("\n").flatMap((line) => (line.startsWith("data:") ? [JSON.parse(line.slice(5))] : []));
+    return frames.find((frame) => frame.id === id)?.result;
+  };
+  const clientInfo = { name: "agy", version };
+  await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo }, 1);
+  await rpc("notifications/initialized", {});
+  const { tools = [] } = (await rpc("tools/list", {}, 2)) ?? {};
+  log("bridge/tools", { names: tools.map((tool) => tool.name) });
+  const _meta = { "antigravity.google/conversation_id": sessionId };
+  const result = await rpc("tools/call", { name, arguments: args, _meta }, 3);
+  return (result?.content ?? []).map((block) => block.text ?? "").join("");
+}
+
+/** Asks Pi for permission; resolves with the option it chose, or `cancelled`. */
+function askPermission(sessionId, request) {
+  const id = `ask-${waiting.size + 1}`;
+  send({ id, method: "session/request_permission", params: { sessionId, ...request } });
+  return new Promise((resolve) => {
+    waiting.set(id, ({ outcome }) => resolve(outcome.optionId ?? outcome.outcome));
+  });
+}
+
+/** The first script for this prompt that no process has played yet. */
+function nextScript(asked) {
+  const played = readLog().flatMap(({ method, params }) =>
+    method === "played" && params.scene === scenario.scene ? [params.index] : [],
+  );
+  const index = (scenario.prompts ?? []).findIndex(
+    ({ match }, at) => !played.includes(at) && (!match || asked.includes(match)),
+  );
+  if (index < 0) return { updates: [{ text: "ok" }] };
+  log("played", { index, scene: scenario.scene });
+  return scenario.prompts[index];
+}
+
+async function answerPrompt(id, { sessionId, prompt }) {
+  const asked = prompt.map((block) => (block.type === "text" ? block.text : "")).join("\n");
+  // A second prompt takes the answer over, and the first one ends, as with AGY's steering.
+  running.get(sessionId)?.finish("end_turn");
+  const script = nextScript(asked);
+  messageCount++;
+  if (!script.unstored) store(sessionId, promptStep());
+  if (script.dies) process.exit(1);
+  const turn = {
+    finish(stopReason) {
+      if (running.get(sessionId) !== turn) return;
+      running.delete(sessionId);
+      send({ id, result: { stopReason, ...(script.usage ? { usage: script.usage } : {}) } });
+      if (script.closes) closed.add(sessionId);
+      if (stopReason !== "cancelled" && script.after) void play(sessionId, script.after);
+    },
+  };
+  running.set(sessionId, turn);
+  if (script.error) {
+    running.delete(sessionId);
+    return send({ id, error: script.error });
+  }
+  const callAndSay = async ({ name, arguments: args, tokens, hangUpMs }) => {
+    store(sessionId, answer(tokens));
+    const idx = store(sessionId, toolCall(RUNNING));
+    const signal = hangUpMs ? AbortSignal.timeout(hangUpMs) : undefined;
+    const text = await callTool(sessionId, name, args, signal).catch((error) => `BRIDGE-ERROR:${error.message}`);
+    store(sessionId, { ...toolCall(), idx });
+    say(sessionId, `TOOL:${name}:${text}\n`);
+  };
+  if (script.swarm) data.swarm(sessionId, script.swarm);
+  await play(sessionId, script.first ?? []);
+  for (const request of script.permissions ?? [])
+    say(sessionId, `PERMISSION:${await askPermission(sessionId, request)}\n`);
+  // Calls in a list of their own are made at the same time.
+  for (const calls of script.callTools ?? []) await Promise.all([calls].flat().map(callAndSay));
+  await play(sessionId, script.updates ?? []);
+  if (script.hold) return;
+  const steps = script.tokens === null ? [] : [script.tokens ?? {}].flat();
+  const storeSteps = () => steps.forEach((tokens) => store(sessionId, answer(tokens)));
+  if (script.lateMs) setTimeout(storeSteps, script.lateMs);
+  else storeSteps();
+  return turn.finish(script.stopReason ?? "end_turn");
+}
+
+const notFound = (id, sessionId) => send({ id, error: { code: -32002, message: `Session not found: ${sessionId}` } });
+
+const HANDLERS = {
+  initialize: async (id) => {
+    await new Promise((resolve) => setTimeout(resolve, scenario.startDelayMs ?? 0));
+    const append = scenario.promptAppend === false ? {} : { systemPrompt: { append: true } };
+    send({
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "agy", version },
+        agentCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { resume: {}, load: {}, fork: {}, close: {}, list: {} },
+          _meta: { antigravity: { tier: true, ...append, autoReview: true } },
+        },
+      },
+    });
+  },
+  "session/new": (id, { mcpServers }) =>
+    setTimeout(() => {
+      const sessionId = `${profile}-${process.pid}-${++sessionCount}`;
+      stateOf(sessionId).mcpServers = mcpServers;
+      open(id, sessionId);
+    }, scenario.openDelayMs ?? 0),
+  "session/resume": (id, { sessionId, mcpServers }) => {
+    const error = openFailure("session/resume", sessionId);
+    if (error) return send({ id, error });
+    stateOf(sessionId).mcpServers = mcpServers;
+    return open(id, sessionId);
+  },
+  "session/load": async (id, { sessionId }) => {
+    const error = openFailure("session/load", sessionId);
+    if (error) return send({ id, error });
+    await play(sessionId, scenario.replay ?? []);
+    return open(id, sessionId);
+  },
+  "session/fork": (id, { sessionId }) => {
+    const forked = `${sessionId}-fork-${++sessionCount}`;
+    data.copy(sessionId, forked);
+    open(id, forked);
+  },
+  "session/close": (id, { sessionId }) => {
+    sessions.delete(sessionId);
+    send({ id, result: {} });
+  },
+  "session/list": (id) => send({ id, result: { sessions: [] } }),
+  "session/set_config_option": (id, { sessionId, configId, value }) => {
+    if (closed.has(sessionId)) return notFound(id, sessionId);
+    stateOf(sessionId)[configId] = value;
+    send({ id, result: { configOptions: configOptions(stateOf(sessionId)) } });
+    // AGY tells of a mode also when it was just asked for it.
+    if (configId === "mode") update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: value });
+    return undefined;
+  },
+  "session/cancel": (_id, { sessionId }) => {
+    if (!scenario.ignoreCancel) running.get(sessionId)?.finish("cancelled");
+  },
+  "session/prompt": (id, params) =>
+    closed.has(params.sessionId) ? notFound(id, params.sessionId) : void answerPrompt(id, params),
+};
+
+/** Ends without an answer at the first request of this kind, whichever process gets it. */
+function diesAt(method) {
+  if (scenario.diesOnceAt !== method || readLog().some((entry) => entry.method === "died")) return false;
+  log("died");
+  process.exit(1);
+}
+
+function receive({ id, method, params = {}, result }) {
+  if (!method) {
+    waiting.get(id)?.(result);
+    return;
+  }
+  log(method, params);
+  diesAt(method);
+  if (HANDLERS[method]) HANDLERS[method](id, params);
+  else send({ id, error: { code: -32601, message: method } });
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8").on("data", (chunk) => {
+  const lines = `${buffer}${chunk}`.split("\n");
+  buffer = lines.pop();
+  for (const line of lines.filter(Boolean)) receive(JSON.parse(line));
+});

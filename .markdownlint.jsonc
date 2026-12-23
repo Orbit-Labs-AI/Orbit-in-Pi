@@ -1,0 +1,17 @@
+// Markdown lint settings of the Orbit Labs repositories, adapted to bilingual GitHub docs.
+// MD010: a tab inside a code block is part of the example.
+// MD013: prose lines are not wrapped.
+// MD024: changelogs repeat their section headings (Added, Fixed) under every version.
+// MD028: adjacent GitHub alerts and quotes stay separate blocks.
+// MD029: an ordered list may continue the numbering of an earlier list, so that "item 5" keeps its number.
+// MD033: allow the HTML that GitHub renders in READMEs: line breaks, folding, images and keys.
+// MD060: compact table spacing; CJK characters make aligned pipes impossible.
+{
+  "MD010": { "code_blocks": false },
+  "MD013": false,
+  "MD024": { "siblings_only": true },
+  "MD028": false,
+  "MD029": false,
+  "MD033": { "allowed_elements": ["br", "details", "summary", "img", "picture", "source", "kbd", "sub", "sup"] },
+  "MD060": { "style": "compact" }
+}

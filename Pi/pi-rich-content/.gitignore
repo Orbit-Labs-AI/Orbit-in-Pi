@@ -1,0 +1,6 @@
+node_modules/
+.pi/
+coverage/
+*.log
+*.tmp
+rich-markdown.json

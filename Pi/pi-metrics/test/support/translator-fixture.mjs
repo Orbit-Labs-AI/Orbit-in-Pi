@@ -1,0 +1,20 @@
+export const translatorReceipt = (overrides = {}) => ({
+  version: 1,
+  requestId: "synthetic-attempt-1",
+  provider: "fixture",
+  model: "translator-model",
+  usage: {
+    input: 100,
+    output: 40,
+    cacheRead: 10,
+    cacheWrite: 5,
+    totalTokens: 155,
+    reasoning: 15,
+    cacheWrite1h: 2,
+    cost: { input: 0.001, output: 0.002, cacheRead: 0.0005, cacheWrite: 0.0005, total: 0.004 },
+  },
+  status: "translated",
+  direction: "input",
+  nativeAccounting: false,
+  ...overrides,
+});

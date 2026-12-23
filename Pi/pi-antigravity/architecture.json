@@ -1,0 +1,123 @@
+{
+  "layers": [
+    {
+      "name": "entry",
+      "modules": [
+        "src/extension.ts"
+      ]
+    },
+    {
+      "name": "commands",
+      "modules": [
+        "src/commands.ts",
+        "src/commands"
+      ]
+    },
+    {
+      "name": "plugin",
+      "modules": [
+        "src/plugin.ts",
+        "src/start-notes.ts",
+        "src/runtime"
+      ]
+    },
+    {
+      "name": "turns",
+      "modules": [
+        "src/turns"
+      ]
+    },
+    {
+      "name": "processes",
+      "modules": [
+        "src/pool",
+        "src/carrier",
+        "src/bridge"
+      ]
+    },
+    {
+      "name": "beside the reply",
+      "modules": [
+        "src/panes",
+        "src/dialogs",
+        "src/transcript",
+        "src/metrics",
+        "src/telemetry",
+        "src/host.ts"
+      ]
+    },
+    {
+      "name": "session",
+      "modules": [
+        "src/sessions",
+        "src/history",
+        "src/entries.ts"
+      ]
+    },
+    {
+      "name": "protocol",
+      "modules": [
+        "src/acp",
+        "src/accounts",
+        "src/swarm"
+      ]
+    },
+    {
+      "name": "agy",
+      "modules": [
+        "src/models",
+        "src/agy"
+      ]
+    },
+    {
+      "name": "base",
+      "modules": [
+        "src/settings.ts",
+        "src/state",
+        "src/system",
+        "src/text",
+        "src/values.ts",
+        "src/identity.ts"
+      ]
+    }
+  ],
+  "uses": {
+    "src/commands.ts": [
+      "src/commands"
+    ],
+    "src/plugin.ts": [
+      "src/runtime"
+    ],
+    "src/pool": [
+      "src/bridge",
+      "src/carrier"
+    ],
+    "src/carrier": [
+      "src/bridge"
+    ],
+    "src/metrics": [
+      "src/telemetry"
+    ],
+    "src/sessions": [
+      "src/history"
+    ],
+    "src/history": [
+      "src/entries.ts"
+    ],
+    "src/models": [
+      "src/agy"
+    ],
+    "src/settings.ts": [
+      "src/state",
+      "src/identity.ts"
+    ],
+    "src/state": [
+      "src/text",
+      "src/values.ts",
+      "src/identity.ts"
+    ],
+    "src/text": [
+      "src/values.ts"
+    ]
+  }
+}

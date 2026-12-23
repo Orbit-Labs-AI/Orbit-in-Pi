@@ -1,0 +1,19 @@
+{
+  "layers": [
+    { "name": "extension", "modules": ["src/extension.ts"] },
+    { "name": "entry points", "modules": ["src/commands.ts", "src/tools", "src/dashboard"] },
+    { "name": "session", "modules": ["src/session"] },
+    { "name": "features", "modules": ["src/completions", "src/panes"] },
+    { "name": "transcript", "modules": ["src/transcript"] },
+    { "name": "tasks", "modules": ["src/tasks"] },
+    { "name": "resources", "modules": ["src/output", "src/records", "src/terminal", "src/runner.mjs"] },
+    {
+      "name": "base",
+      "modules": ["src/settings.ts", "src/identity.ts", "src/protocol.mjs", "src/async.ts"]
+    }
+  ],
+  "uses": {
+    "src/commands.ts": ["src/dashboard"],
+    "src/output": ["src/records"]
+  }
+}

@@ -1,0 +1,90 @@
+{
+  "name": "@orbit-labs-ai/pi-background-task",
+  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "description": "Run builds, tests and dev servers in the background of Pi, in real tmux terminals it can read and type into. Orbit Labs' fork of pi-background-task.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "background-task",
+    "background-jobs",
+    "tmux",
+    "terminal",
+    "pty",
+    "rex",
+    "agent-tools"
+  ],
+  "author": "Orbit Labs AI",
+  "contributors": [
+    "liming (original pi-background-task)"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/pi-background-task#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/pi-background-task"
+  },
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "files": [
+    "index.ts",
+    "src",
+    "LICENSE",
+    "assets",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-background-task/assets/screen.dark.png"
+  },
+  "orbit": {
+    "commandAliases": [
+      "bg-tasks",
+      "bg-attach",
+      "bg-clear",
+      "bg-panes"
+    ]
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs .",
+    "link-host-types": "node ../../scripts/pi/link-host-types.mjs ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  }
+}

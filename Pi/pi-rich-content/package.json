@@ -1,0 +1,121 @@
+{
+  "name": "@orbit-labs-ai/pi-rich-content",
+  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "files": [
+    "package.json",
+    "index.ts",
+    "src",
+    "vendor/xlcalc/LICENSE",
+    "vendor/xlcalc/xlcalc.mjs",
+    "vendor/*/THIRD_PARTY_NOTICES",
+    "README.md",
+    "assets",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md",
+    "docs/architecture.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "description": "Open PDF, Word, Excel, PowerPoint and web pages beside the chat in Pi, typeset formulas, diagrams and tables in the terminal, and use interactive artifacts.",
+  "author": "Orbit Labs AI",
+  "license": "MIT",
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/pi-rich-content#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/pi-rich-content"
+  },
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "markdown",
+    "latex",
+    "html",
+    "mermaid",
+    "artifacts",
+    "attachments",
+    "image-paste",
+    "image-compression",
+    "terminal",
+    "pdf-viewer",
+    "office-viewer"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-rich-content/assets/screen.dark.png"
+  },
+  "orbit": {
+    "vendor": {
+      "mermaid": [
+        "LICENSE",
+        "dist/mermaid.min.js"
+      ],
+      "pdfjs-dist": [
+        "LICENSE",
+        "build/pdf.min.mjs",
+        "build/pdf.worker.min.mjs",
+        "web/pdf_viewer.mjs",
+        "web/pdf_viewer.css",
+        "web/images",
+        "cmaps",
+        "standard_fonts",
+        "iccs",
+        "wasm"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs --tool .",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs .",
+    "link-host-types": "node ../../scripts/pi/link-host-types.mjs ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "@silurus/ooxml": "0.91.2",
+    "@silurus/ooxml-legacy-office": "0.91.2",
+    "@silurus/ooxml-opendocument": "0.91.2",
+    "@xmldom/xmldom": "0.9.12",
+    "entities": "9.0.0",
+    "github-slugger": "2.0.0",
+    "grok-mermaid": "0.2.3",
+    "highlight.js": "11.13.0",
+    "katex": "0.19.1",
+    "marked": "18.4.2",
+    "marked-cjk-friendly": "0.1.4",
+    "marked-footnote": "1.4.0",
+    "mathjax-full": "3.2.2",
+    "puppeteer-core": "26.2.0"
+  },
+  "overrides": {
+    "@xmldom/xmldom": "0.9.12"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "@xterm/headless": "6.0.0",
+    "esbuild": "0.28.2",
+    "mermaid": "12.4.1",
+    "pdfjs-dist": "6.5.438",
+    "xlcalc": "0.93.0"
+  }
+}

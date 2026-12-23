@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import xterm from "@xterm/headless";
+import { checkFigures, drawFigures } from "../figures/draw.mjs";
+import { renderFigure, validateSvg } from "../figures/render.mjs";
+import { screenPage } from "../figures/screen-page.mjs";
+import { measureText, wrapText } from "../figures/text.mjs";
+import { tempDir, writeFiles } from "./support.mjs";
+
+const DRAW = fileURLToPath(new URL("../figures/draw.mjs", import.meta.url));
+/** The outline and the colors of Orbit's mark, as the file on the front page has them. */
+const markOf = (theme) =>
+  readFileSync(new URL(`../../../assets/orbit.${theme}.svg`, import.meta.url), "utf8").match(
+    /<stop [^>]+>| d="[^"]+"/g,
+  );
+
+function sampleTool(t) {
+  return writeFiles(tempDir(t), {
+    "package.json": { name: "@orbit-labs-ai/pi-sample", version: "0.0.1" },
+    "docs/figures.mjs": `export const figures = [
+  {
+    id: "flow",
+    width: 840,
+    height: 300,
+    title: { en: "Input becomes a structured view & stays local", zh: "输入经本地处理后直接呈现" },
+    subtitle: { en: "One description draws both languages and themes", zh: "一份描述同时生成中英双语与浅深两套配色" },
+    render({ arrow, banner, chip, windowFrame }) {
+      return [
+        windowFrame({ x: 32, y: 104, width: 320, height: 132, title: "/login" }),
+        chip({ x: 48, cy: 170, value: "[PDF #1]" }),
+        arrow({ from: [362, 170], to: [430, 170], label: { en: "click", zh: "点击" } }),
+        banner({ x: 440, y: 140, width: 260, title: "Pi · harbor", body: { en: "Ready for input", zh: "等待你的输入" } }),
+      ];
+    },
+  },
+];
+`,
+  });
+}
+
+test("drawFigures generates bilingual light and dark SVGs that pass static safety checks", async (t) => {
+  const dir = sampleTool(t);
+  const { written } = await drawFigures(dir);
+  assert.equal(written.length, 4);
+
+  const enLight = readFileSync(join(dir, "assets", "flow.en.light.svg"), "utf8");
+  const enDark = readFileSync(join(dir, "assets", "flow.en.dark.svg"), "utf8");
+  const zhLight = readFileSync(join(dir, "assets", "flow.zh-CN.light.svg"), "utf8");
+  const zhDark = readFileSync(join(dir, "assets", "flow.zh-CN.dark.svg"), "utf8");
+
+  assert.match(enLight, /lang="en"/);
+  assert.match(enLight, /Input becomes a structured view &amp; stays local/);
+  assert.match(zhLight, /lang="zh-CN"/);
+  assert.match(zhLight, /输入经本地处理后直接呈现/);
+  assert.notEqual(enLight, enDark);
+  assert.notEqual(zhLight, zhDark);
+
+  for (const svg of [enLight, enDark, zhLight, zhDark]) {
+    validateSvg(svg);
+    assert.doesNotMatch(svg, /<script/i);
+  }
+});
+
+test("every drawing and every screenshot carries Orbit's mark in its own outline and colors", async (t) => {
+  const { outputs } = await drawFigures(sampleTool(t));
+  const terminal = new xterm.Terminal({ cols: 20, rows: 4, allowProposedApi: true });
+  const graphics = { pictures: new Map(), grids: new Map(), ids: new Map(), placed: [] };
+  for (const theme of ["light", "dark"]) {
+    const drawings = outputs.filter(({ filename }) => filename.includes(theme)).map(({ svg }) => svg);
+    assert.equal(drawings.length, 2);
+    for (const picture of [...drawings, screenPage({ terminal, graphics, theme, title: "pi" })])
+      for (const part of markOf(theme)) assert.ok(picture.includes(part), part);
+  }
+});
+
+test("--check passes on fresh drawings and names one that is missing, changed or no longer drawn", async (t) => {
+  const dir = sampleTool(t);
+  execFileSync(process.execPath, [DRAW, dir]);
+  execFileSync(process.execPath, [DRAW, dir, "--check"]);
+  const asset = (name) => join(dir, "assets", name);
+  unlinkSync(asset("flow.en.dark.svg"));
+  writeFileSync(asset("flow.zh-CN.light.svg"), "<svg/>");
+  writeFileSync(asset("old.en.light.svg"), "<svg/>");
+  writeFileSync(asset("photo.svg"), "<svg/>");
+  const { problems } = await checkFigures(dir);
+  assert.deepEqual(problems.map((problem) => problem.split(" ")[0]).sort(), [
+    "assets/flow.en.dark.svg",
+    "assets/flow.zh-CN.light.svg",
+    "assets/old.en.light.svg",
+  ]);
+  assert.throws(() => execFileSync(process.execPath, [DRAW, dir, "--check"], { stdio: "pipe" }), /flow\.en\.dark/);
+});
+
+test("validateSvg refuses scripts and external network URLs", () => {
+  assert.throws(() => validateSvg("<svg><title>t</title><script>alert(1)</script></svg>"), /<script/);
+  assert.throws(
+    () =>
+      validateSvg(
+        '<svg xmlns="http://www.w3.org/2000/svg"><title>t</title><image href="https://example.com/a.png"/></svg>',
+      ),
+    /external URLs/,
+  );
+});
+
+test("measureText and wrapText estimate Latin, monospace and CJK generously", () => {
+  assert.ok(measureText("中文标题", 14) > measureText("Test", 14));
+  assert.ok(measureText("code", 13, { mono: true }) > measureText("iiii", 13));
+  const enLines = wrapText("One short line that wraps cleanly at spaces", 120, 13);
+  assert.ok(enLines.length >= 2);
+  const zhLines = wrapText("一段需要在有限宽度内自动换行的中文说明文字", 120, 13);
+  assert.ok(zhLines.length >= 2);
+});
+
+test("a line that leaves its place is refused, with the drawing and the words", () => {
+  const figure = (room) => ({
+    id: "wide",
+    title: { en: "Wide", zh: "太宽" },
+    render: ({ text }) => [text({ x: 700, cy: 120, room, value: "No room at the edge" })],
+  });
+  assert.throws(() => renderFigure(figure()), /wide\.en\.light\.svg: text wider than its place.*No room at the edge/);
+  assert.throws(() => renderFigure(figure(60)), /wide\.en\.light\.svg/);
+});
+
+test("renderFigure refuses widow trailing lines (<4 chars) and text taller than its box", () => {
+  assert.throws(
+    () =>
+      renderFigure(
+        {
+          id: "widow-zh",
+          width: 480,
+          height: 220,
+          title: { en: "Widow check", zh: "孤字检查" },
+          render: ({ textBox }) => [
+            textBox({
+              x: 24,
+              y: 80,
+              width: 140,
+              height: 80,
+              size: 14,
+              value: { en: "Keep doing real work while it runs", zh: "后台运行命令时继续做别事" },
+            }),
+          ],
+        },
+        { tool: "pi-background-task", locale: "zh-CN", theme: "light" },
+      ),
+    (err) => {
+      assert.match(err.message, /widow-zh\.zh-CN\.light\.svg/);
+      assert.match(err.message, /后台运行命令时继续做别事/);
+      return true;
+    },
+  );
+
+  assert.throws(
+    () =>
+      renderFigure(
+        {
+          id: "widow-en",
+          width: 480,
+          height: 220,
+          title: { en: "Widow check", zh: "孤字检查" },
+          render: ({ textBox }) => [
+            textBox({
+              x: 24,
+              y: 80,
+              width: 180,
+              height: 80,
+              size: 14,
+              value: { en: "Keep working while Pi runs it", zh: "后台运行命令时继续工作" },
+            }),
+          ],
+        },
+        { tool: "pi-background-task", locale: "en", theme: "light" },
+      ),
+    (err) => {
+      assert.match(err.message, /widow-en\.en\.light\.svg/);
+      assert.match(err.message, /Keep working while Pi runs it/);
+      return true;
+    },
+  );
+
+  assert.throws(
+    () =>
+      renderFigure(
+        {
+          id: "overflow-case",
+          width: 480,
+          height: 200,
+          title: { en: "Overflow check", zh: "溢出检查" },
+          render: ({ textBox }) => [
+            textBox({
+              x: 24,
+              y: 80,
+              width: 220,
+              height: 28,
+              size: 14,
+              value: {
+                en: "First line fits inside the box\nSecond line crosses bottom",
+                zh: "第一行文字勉强放得下\n第二行文字超出了底边",
+              },
+            }),
+          ],
+        },
+        { tool: "pi-background-task", locale: "en", theme: "light" },
+      ),
+    (err) => {
+      assert.match(err.message, /overflow-case\.en\.light\.svg/);
+      assert.match(err.message, /Second line crosses bottom/);
+      return true;
+    },
+  );
+});

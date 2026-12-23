@@ -1,0 +1,476 @@
+{
+ "summary": {
+  "requests": 5,
+  "measuredRequests": 5,
+  "meanTtftMs": 900,
+  "outputTps": 76.25,
+  "runCount": 2,
+  "meanRunTtftMs": 750,
+  "totals": {
+   "input": 13000,
+   "output": 700,
+   "cacheRead": 15000,
+   "cacheWrite": 1000,
+   "cost": 0.0845,
+   "equivalentCost": 0.0845
+  },
+  "unattributedChildCost": 0,
+  "grandCost": 0.0845,
+  "hit": 75,
+  "errors": [],
+  "agentRequests": 0,
+  "delegations": 0,
+  "rejected": 0
+ },
+ "native": {
+  "input": 13000,
+  "output": 700,
+  "reasoning": 340,
+  "imageOutput": 0,
+  "cacheRead": 15000,
+  "cacheWrite": 1000,
+  "cacheWrite1h": 0,
+  "totalTokens": 29700,
+  "cost": 0.0845,
+  "equivalentCost": 0.0845
+ },
+ "unattributed": {
+  "input": 0,
+  "output": 0,
+  "reasoning": 0,
+  "imageOutput": 0,
+  "cacheRead": 0,
+  "cacheWrite": 0,
+  "cacheWrite1h": 0,
+  "totalTokens": 0,
+  "cost": 0
+ },
+ "grand": {
+  "input": 13000,
+  "output": 700,
+  "reasoning": 340,
+  "imageOutput": 0,
+  "cacheRead": 15000,
+  "cacheWrite": 1000,
+  "cacheWrite1h": 0,
+  "totalTokens": 29700,
+  "cost": 0.0845,
+  "equivalentCost": 0.0845
+ },
+ "translator": {
+  "attempts": 0,
+  "reported": 0,
+  "unreported": 0,
+  "totals": null,
+  "invalid": 0,
+  "duplicates": 0,
+  "conflicts": 0
+ },
+ "perModel": [
+  {
+   "provider": "fixture-plan",
+   "model": "meadow",
+   "requests": 2,
+   "input": 8000,
+   "output": 300,
+   "reasoning": 140,
+   "cacheRead": 6000,
+   "cacheWrite": 0,
+   "costUsd": 0.0505,
+   "cacheMissExtraUsd": 0.024,
+   "rates": {
+    "input": 5,
+    "output": 15,
+    "cacheRead": 1,
+    "cacheWrite": 5
+   },
+   "equivalentCost": 0.0505
+  },
+  {
+   "provider": "fixture-plan",
+   "model": "orchard",
+   "requests": 3,
+   "input": 5000,
+   "output": 400,
+   "reasoning": 200,
+   "cacheRead": 9000,
+   "cacheWrite": 1000,
+   "costUsd": 0.034,
+   "cacheMissExtraUsd": 0,
+   "rates": {
+    "input": 2,
+    "output": 10,
+    "cacheRead": 1,
+    "cacheWrite": 3
+   },
+   "equivalentCost": 0.034
+  }
+ ],
+ "cacheHealth": {
+  "latestHitPct": 75,
+  "cumulativeHitPct": 51.724137931,
+  "prefixHitPct": 75,
+  "savingsUsd": 0.037,
+  "withoutCacheUsd": 0.112,
+  "wasteTokens": 6000,
+  "wasteUsd": 0.024,
+  "hitSteps": 3,
+  "eligibleSteps": 4,
+  "lastCallAtMs": 946728023000,
+  "cacheTtlMs": 300000,
+  "evictions": 0,
+  "partialMisses": 0,
+  "idleExpiries": 0,
+  "modelSwitches": 1
+ },
+ "latency": {
+  "activeTtftMs": null,
+  "liveObsTps": null,
+  "effTps": 76.25,
+  "latestTtftMs": 500,
+  "meanTtftMs": 900,
+  "p50TtftMs": 1000,
+  "p95TtftMs": 1500,
+  "minTtftMs": 500,
+  "maxTtftMs": 1500,
+  "cachedAvgTtftMs": 1000,
+  "uncachedAvgTtftMs": 750,
+  "retainedEffTps": 65,
+  "tpotMs": 13.114754098,
+  "coveredRequests": 5,
+  "totalRequests": 5,
+  "wallSplit": {
+   "ttftMs": 4500,
+   "streamMs": 8000,
+   "compactionMs": 0,
+   "toolMs": 3000
+  }
+ },
+ "httpErrors": [],
+ "turns": [
+  [
+   0,
+   "e4",
+   "system",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   true
+  ],
+  [
+   1,
+   "e5",
+   "user",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   false
+  ],
+  [
+   2,
+   "reply-1",
+   "assistant",
+   "fixture-plan",
+   "orchard",
+   "toolUse",
+   {
+    "input": 3000,
+    "output": 200,
+    "reasoning": 100,
+    "cacheRead": 0,
+    "cacheWrite": 1000
+   },
+   0.011,
+   1000,
+   2000,
+   100,
+   "fresh",
+   1,
+   false
+  ],
+  [
+   3,
+   "reply-2",
+   "assistant",
+   "fixture-plan",
+   "orchard",
+   "toolUse",
+   {
+    "input": 1000,
+    "output": 100,
+    "reasoning": 50,
+    "cacheRead": 4000,
+    "cacheWrite": 0
+   },
+   0.007,
+   500,
+   1000,
+   50,
+   "cached",
+   1,
+   false
+  ],
+  [
+   4,
+   "reply-3",
+   "assistant",
+   "fixture-plan",
+   "orchard",
+   "stop",
+   {
+    "input": 1000,
+    "output": 100,
+    "reasoning": 50,
+    "cacheRead": 5000,
+    "cacheWrite": 0
+   },
+   0.016,
+   1500,
+   1000,
+   100,
+   "cached",
+   0,
+   false
+  ],
+  [
+   5,
+   "e38",
+   "user",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   false
+  ],
+  [
+   6,
+   "reply-4",
+   "assistant",
+   "fixture-plan",
+   "meadow",
+   "toolUse",
+   {
+    "input": 6000,
+    "output": 100,
+    "reasoning": 40,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0.0315,
+   500,
+   2000,
+   30,
+   "model_switch",
+   1,
+   false
+  ],
+  [
+   7,
+   "reply-5",
+   "assistant",
+   "fixture-plan",
+   "meadow",
+   "toolUse",
+   {
+    "input": 2000,
+    "output": 200,
+    "reasoning": 100,
+    "cacheRead": 6000,
+    "cacheWrite": 0
+   },
+   0.019,
+   1000,
+   2000,
+   100,
+   "cached",
+   1,
+   false
+  ]
+ ],
+ "points": [
+  [
+   0,
+   "reply-1",
+   0.011,
+   0,
+   3000,
+   1000,
+   200,
+   1000,
+   100,
+   "fresh",
+   "orchard"
+  ],
+  [
+   1,
+   "reply-2",
+   0.007,
+   4000,
+   1000,
+   0,
+   100,
+   500,
+   50,
+   "cached",
+   "orchard"
+  ],
+  [
+   2,
+   "reply-3",
+   0.016,
+   5000,
+   1000,
+   0,
+   100,
+   1500,
+   100,
+   "cached",
+   "orchard"
+  ],
+  [
+   3,
+   "reply-4",
+   0.0315,
+   0,
+   6000,
+   0,
+   100,
+   500,
+   30,
+   "model_switch",
+   "meadow"
+  ],
+  [
+   4,
+   "reply-5",
+   0.019,
+   6000,
+   2000,
+   0,
+   200,
+   1000,
+   100,
+   "cached",
+   "meadow"
+  ]
+ ],
+ "events": [
+  [
+   "model_switch",
+   "Model → fixture-plan/meadow",
+   "info",
+   3
+  ]
+ ],
+ "codemode": [
+  [
+   "call-1",
+   1000,
+   1300,
+   2,
+   "ok",
+   2,
+   0,
+   null,
+   2
+  ],
+  [
+   "call-2",
+   500,
+   0,
+   1,
+   "error",
+   0,
+   0,
+   null,
+   0
+  ],
+  [
+   "call-5",
+   1000,
+   1300,
+   2,
+   "ok",
+   2,
+   0,
+   null,
+   2
+  ]
+ ],
+ "agents": {
+  "totalAgents": 1,
+  "activeAgents": 0,
+  "byMode": [
+   [
+    "main",
+    1,
+    0,
+    0,
+    1,
+    8,
+    0.0845,
+    true
+   ]
+  ],
+  "nodes": [
+   [
+    "main",
+    null,
+    "main",
+    "interrupted",
+    13000,
+    700,
+    0.0845,
+    true
+   ]
+  ]
+ },
+ "latest": [
+  "reply-5",
+  "meadow-run",
+  "interrupted",
+  3,
+  0,
+  false,
+  null,
+  65
+ ]
+}

@@ -1,0 +1,9 @@
+# yamllint settings of the Orbit Labs repositories.
+# GitHub workflow keys such as "on" are not booleans, and workflow files carry no document marker.
+extends: default
+rules:
+  document-start: disable
+  truthy:
+    check-keys: false
+  line-length:
+    max: 120

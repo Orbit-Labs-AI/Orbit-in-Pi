@@ -1,0 +1,76 @@
+{
+  "name": "@orbit-labs-ai/pi-models",
+  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "description": "Several accounts for one provider in Pi, signed in through /login and picked by name in /model. Keeps stored keys and tokens out of tool results.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "models",
+    "accounts",
+    "multi-account",
+    "oauth",
+    "subscriptions",
+    "decisions",
+    "classifier",
+    "gemini",
+    "gemini-decision-1",
+    "api-key-pool",
+    "credentials",
+    "redaction"
+  ],
+  "author": "Orbit Labs AI",
+  "license": "MIT",
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/pi-models#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/pi-models"
+  },
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "LICENSE",
+    "README.md",
+    "assets",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-models/assets/screen.dark.png"
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs --tool .",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs .",
+    "link-host-types": "node ../../scripts/pi/link-host-types.mjs ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    }
+  }
+}

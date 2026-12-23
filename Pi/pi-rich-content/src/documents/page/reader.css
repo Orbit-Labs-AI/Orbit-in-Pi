@@ -1,0 +1,44 @@
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; margin: 0; background: var(--desk); color: var(--fg); font: 14px/1.4 var(--sans); }
+
+/* One row at every width: below 560 px the search takes the place of the other controls while it is open. */
+header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 5px 10px; background: var(--bar); border-bottom: 1px solid var(--line); }
+.group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.group[hidden] { display: none; }
+
+/* A terminal cell is about 8 by 17 px: with this size and gap no cell lies on two buttons. */
+button { min-width: 34px; height: 34px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--fg); font: 500 16px/1 var(--sans); cursor: pointer; }
+button:hover, button:focus-visible { background: var(--code); color: var(--accent); outline: none; }
+.scale { min-width: 60px; font-size: 13px; font-variant-numeric: tabular-nums; }
+input { height: 34px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--fg); font: 14px/1 var(--sans); padding: 0 9px; outline: none; }
+input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+input[aria-invalid="true"] { border-color: light-dark(#c94a4a, #e88); }
+.at { min-width: 42px; padding: 0 4px; text-align: center; font-variant-numeric: tabular-nums; }
+.of, output { padding: 0 4px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+output { min-width: 34px; text-align: right; }
+.note { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.find { flex: 1 1 200px; justify-content: flex-end; min-width: 0; }
+.find input { flex: 1 1 100px; min-width: 84px; max-width: 260px; }
+.toggle, .done { display: none; }
+@media (max-width: 559px) {
+  .toggle { display: block; }
+  header:not([data-finding]) .find, header[data-finding] > :not(.find) { display: none; }
+  header[data-finding] .find input { max-width: none; }
+  header[data-finding] .done { display: block; }
+}
+
+#stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+#stage > canvas { display: block; width: 100%; height: 100%; }
+.scroller { position: absolute; inset: 0; overflow: auto; }
+.layer { position: absolute; inset: 0; }
+.waiting { visibility: hidden; }
+[tabindex]:focus { outline: none; }
+.pdfViewer { padding: 14px 0; }
+.pdfViewer .page { border: 0 !important; margin: 0 auto 14px !important; box-shadow: 0 0 0 1px var(--page-ring), var(--page-shadow); }
+
+.card { position: absolute; inset: 0; margin: auto; width: min(440px, calc(100% - 32px)); height: fit-content; padding: 26px 28px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); text-align: center; }
+.card h1 { margin: 0 0 6px; font-size: 16px; line-height: 1.4; overflow-wrap: anywhere; }
+.card p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.card form { display: flex; gap: 8px; margin-top: 16px; }
+.card input { flex: 1; min-width: 0; }
+.card button { background: var(--accent); color: light-dark(#fff, #0d1119); font-size: 14px; padding: 0 16px; }

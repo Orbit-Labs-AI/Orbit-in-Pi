@@ -1,0 +1,83 @@
+{
+  "name": "@orbit-labs-ai/pi-metrics",
+  "private": true,
+  "version": "0.1.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "LICENSE",
+    "assets",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CHANGELOG.zh-CN.md"
+  ],
+  "description": "See in Pi how fast the model answers, what every turn and subagent costs, what the prompt cache saves and how much context is left, in a live footer and dashboard.",
+  "author": "Orbit Labs AI",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/tree/main/Pi/pi-metrics#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Orbit-Labs-AI/Orbit-in-Pi.git",
+    "directory": "Pi/pi-metrics"
+  },
+  "bugs": {
+    "url": "https://github.com/Orbit-Labs-AI/Orbit-in-Pi/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "orbit-in-pi",
+    "metrics",
+    "telemetry",
+    "ttft",
+    "tps",
+    "tokens",
+    "cost",
+    "cache",
+    "subagents",
+    "rex"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-metrics/assets/screen.dark.png"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "test": "node ../../scripts/pi/test.mjs --tool .",
+    "typecheck": "node ../../scripts/pi/typecheck.mjs .",
+    "link-host-types": "node ../../scripts/pi/link-host-types.mjs .",
+    "bench": "node scripts/bench.mjs"
+  },
+  "orbit": {
+    "entries": [
+      "src/agent-bridge.ts",
+      "src/agents.ts"
+    ]
+  }
+}

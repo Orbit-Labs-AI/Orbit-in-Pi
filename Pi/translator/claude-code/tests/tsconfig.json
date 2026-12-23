@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "strict": false,
+    "noUncheckedIndexedAccess": false
+  },
+  "include": ["*.ts", "../types"]
+}

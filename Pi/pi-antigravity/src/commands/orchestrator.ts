@@ -1,0 +1,65 @@
+import { AgyOwnSettings, type Role, type RoleModel } from "../agy/settings.ts";
+import { EFFORTS, isEffort } from "../agy/types.ts";
+import { UsageError } from "../kit/command/hub.ts";
+import { modelOn } from "../models/choice.ts";
+import { orchestratorChoices } from "../models/orchestrator.ts";
+import type { CommandCall } from "./call.ts";
+
+const ROLES: readonly Role[] = ["planner", "executor"];
+
+const labelOf = ({ model, effort }: RoleModel): string => (effort ? `${model} (${effort})` : model);
+
+export async function orchestrator(call: CommandCall): Promise<void> {
+  const [action = "status", model = "", effort = ""] = call.words.map((word) => word.toLowerCase());
+  const role = ROLES.find((name) => name === action);
+  if (action === "status") showStatus(call);
+  else if (role) setRole(call, role, model, effort);
+  else await usePreset(call, action);
+}
+
+function showStatus(call: CommandCall): void {
+  const { account, runtime, ctx } = call;
+  const { models, presets } = orchestratorChoices(runtime.catalog.entries);
+  const own = new AgyOwnSettings(account.appDataDir);
+  const roles = ROLES.map((role) => {
+    const chosen = own.role(role);
+    return `  ${`${role}:`.padEnd(16)} ${chosen ? labelOf(chosen) : "(AGY preset default)"}`;
+  });
+  call.say(
+    [
+      "AGY Orchestrator Configuration:",
+      `  active Pi model: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)"}`,
+      ...roles,
+      `  presets:         /agy orchestrator [${[...presets.keys()].join(" | ")}]`,
+      ...ROLES.map(
+        (role) => `  ${`${role}s:`.padEnd(16)} /agy orchestrator ${role} <${models[role].join("|")}> [effort]`,
+      ),
+    ].join("\n"),
+  );
+}
+
+function setRole(call: CommandCall, role: Role, model: string, effort: string): void {
+  const choices = orchestratorChoices(call.runtime.catalog.entries).models[role];
+  if (!choices.includes(model))
+    throw new UsageError(`Usage: /agy orchestrator ${role} <${choices.join("|")}> [${EFFORTS.join("|")}]`);
+  if (effort && !isEffort(effort)) throw new UsageError(`Invalid effort "${effort}". Use: ${EFFORTS.join(" | ")}`);
+  const own = new AgyOwnSettings(call.account.appDataDir);
+  const saved = own.setRole(role, model, isEffort(effort) ? effort : undefined);
+  call.say(`Updated AGY orchestrator ${role} in settings.json -> ${saved ? labelOf(saved) : model}.`);
+}
+
+async function usePreset(call: CommandCall, name: string): Promise<void> {
+  const { runtime, account, ctx } = call;
+  const { presets } = orchestratorChoices(runtime.catalog.entries);
+  const wanted = presets.get(name);
+  if (!wanted)
+    throw new UsageError(
+      `Usage: /agy orchestrator [status | ${[...presets.keys()].join(" | ")} | ${ROLES.map((role) => `${role} <model> [effort]`).join(" | ")}]`,
+    );
+  const model = modelOn(ctx.modelRegistry.getAvailable(), [account.id, ...runtime.accounts.ids], [wanted]);
+  if (model?.id !== wanted)
+    throw new UsageError(`Orchestrator model ${account.id}/${wanted} is not in the current catalog.`);
+  if (!(await runtime.host.pi.setModel(model)))
+    throw new UsageError(`Failed to switch to ${model.provider}/${model.id}.`);
+  call.say(`Switched to ${model.name} (${model.provider}/${model.id}) — runs natively under strict codemode carrier.`);
+}

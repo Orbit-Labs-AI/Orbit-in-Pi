@@ -1,0 +1,522 @@
+{
+ "summary": {
+  "requests": 2,
+  "measuredRequests": 2,
+  "meanTtftMs": 950,
+  "outputTps": 83.333333333,
+  "runCount": 1,
+  "meanRunTtftMs": 800,
+  "totals": {
+   "input": 14300,
+   "output": 1041,
+   "cacheRead": 10500,
+   "cacheWrite": 500,
+   "cost": 0.3866
+  },
+  "unattributedChildCost": 0.25,
+  "grandCost": 0.6366,
+  "hit": 90,
+  "errors": [
+   [
+    429,
+    1
+   ]
+  ],
+  "agentRequests": 2,
+  "delegations": 1,
+  "rejected": 0
+ },
+ "native": {
+  "input": 14300,
+  "output": 1041,
+  "reasoning": 100,
+  "imageOutput": 0,
+  "cacheRead": 10500,
+  "cacheWrite": 500,
+  "cacheWrite1h": 100,
+  "totalTokens": 26341,
+  "cost": 0.3866
+ },
+ "unattributed": {
+  "input": 4030,
+  "output": 500,
+  "reasoning": 100,
+  "imageOutput": 0,
+  "cacheRead": 1010,
+  "cacheWrite": 4,
+  "cacheWrite1h": 0,
+  "totalTokens": 5544,
+  "cost": 0.25,
+  "equivalentCost": 0.05
+ },
+ "grand": {
+  "input": 18330,
+  "output": 1541,
+  "reasoning": 200,
+  "imageOutput": 0,
+  "cacheRead": 11510,
+  "cacheWrite": 504,
+  "cacheWrite1h": 100,
+  "totalTokens": 31885,
+  "cost": 0.6366,
+  "equivalentCost": 0.05
+ },
+ "translator": {
+  "attempts": 1,
+  "reported": 1,
+  "unreported": 0,
+  "totals": {
+   "input": 100,
+   "output": 40,
+   "cacheRead": 10,
+   "cacheWrite": 5,
+   "cost": 0.004
+  },
+  "invalid": 0,
+  "duplicates": 0,
+  "conflicts": 0
+ },
+ "perModel": [
+  {
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "requests": 3,
+   "input": 12000,
+   "output": 601,
+   "reasoning": 50,
+   "cacheRead": 6000,
+   "cacheWrite": 500,
+   "costUsd": 0.2625,
+   "cacheMissExtraUsd": 0,
+   "rates": {
+    "input": 5,
+    "output": 25,
+    "cacheRead": 0.5,
+    "cacheWrite": 6.25
+   }
+  },
+  {
+   "provider": "anthropic",
+   "model": "claude-opus-5-5-20261101",
+   "requests": 1,
+   "input": 500,
+   "output": 300,
+   "reasoning": 50,
+   "cacheRead": 4500,
+   "cacheWrite": 0,
+   "costUsd": 0.12,
+   "cacheMissExtraUsd": 0,
+   "rates": null
+  },
+  {
+   "provider": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "requests": 1,
+   "input": 800,
+   "output": 120,
+   "reasoning": 0,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "costUsd": 0.004,
+   "cacheMissExtraUsd": 0,
+   "rates": {
+    "input": 3,
+    "output": 15,
+    "cacheRead": 0.3,
+    "cacheWrite": 3.75
+   }
+  },
+  {
+   "provider": "other",
+   "model": "tool and summary usage",
+   "requests": 1,
+   "input": 1000,
+   "output": 20,
+   "reasoning": 0,
+   "cacheRead": 0,
+   "cacheWrite": 0,
+   "costUsd": 0.0001,
+   "cacheMissExtraUsd": 0,
+   "rates": null
+  }
+ ],
+ "cacheHealth": {
+  "latestHitPct": 90,
+  "cumulativeHitPct": 57.894736842,
+  "prefixHitPct": 90,
+  "savingsUsd": 0.03,
+  "withoutCacheUsd": 0.03,
+  "wasteTokens": 0,
+  "wasteUsd": 0,
+  "evictions": 0,
+  "partialMisses": 0,
+  "idleExpiries": 0,
+  "modelSwitches": 0,
+  "hitSteps": 1,
+  "eligibleSteps": 1,
+  "lastCallAtMs": 1796119214999.9998,
+  "cacheTtlMs": 300000
+ },
+ "latency": {
+  "activeTtftMs": null,
+  "latestTtftMs": 800,
+  "meanTtftMs": 950,
+  "p50TtftMs": 900,
+  "p95TtftMs": 1000,
+  "minTtftMs": 900,
+  "maxTtftMs": 1000,
+  "cachedAvgTtftMs": 950,
+  "uncachedAvgTtftMs": null,
+  "liveObsTps": null,
+  "effTps": 83.333333333,
+  "retainedEffTps": null,
+  "tpotMs": 12,
+  "coveredRequests": 2,
+  "totalRequests": 2,
+  "wallSplit": {
+   "ttftMs": 1900,
+   "streamMs": 6000,
+   "compactionMs": 0,
+   "toolMs": 1200
+  }
+ },
+ "httpErrors": [
+  {
+   "status": 429,
+   "count": 1
+  }
+ ],
+ "turns": [
+  [
+   0,
+   "e002",
+   "system",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   true
+  ],
+  [
+   1,
+   "e003",
+   "user",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   false
+  ],
+  [
+   2,
+   "e006",
+   "assistant",
+   "anthropic",
+   "claude-opus-5-5",
+   "toolUse",
+   {
+    "input": 3000,
+    "output": 200,
+    "reasoning": 50,
+    "cacheRead": 1000,
+    "cacheWrite": 500
+   },
+   0.21,
+   900,
+   3000,
+   66.666666667,
+   "cached",
+   2,
+   false
+  ],
+  [
+   3,
+   "e017",
+   "assistant",
+   "anthropic",
+   "claude-opus-5-5-20261101",
+   "stop",
+   {
+    "input": 500,
+    "output": 300,
+    "reasoning": 50,
+    "cacheRead": 4500,
+    "cacheWrite": 0
+   },
+   0.12,
+   1000,
+   3000,
+   100,
+   "cached",
+   0,
+   false
+  ],
+  [
+   4,
+   "e020",
+   "compactionSummary",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0.05,
+   null,
+   null,
+   null,
+   "fresh",
+   0,
+   true
+  ],
+  [
+   5,
+   "e021",
+   "user",
+   null,
+   null,
+   null,
+   {
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0
+   },
+   0,
+   null,
+   null,
+   null,
+   "unknown",
+   0,
+   false
+  ]
+ ],
+ "points": [
+  [
+   0,
+   "e006",
+   0.21,
+   1000,
+   3000,
+   500,
+   200,
+   900,
+   66.666666667,
+   "cached",
+   "claude-opus-5-5"
+  ],
+  [
+   1,
+   "e017",
+   0.12,
+   4500,
+   500,
+   0,
+   300,
+   1000,
+   100,
+   "cached",
+   "claude-opus-5-5-20261101"
+  ]
+ ],
+ "events": [
+  [
+   "retry_http",
+   "HTTP 429",
+   "warn",
+   0
+  ],
+  [
+   "model_switch",
+   "Model → anthropic/claude-opus-5-5-20261101",
+   "info",
+   1
+  ],
+  [
+   "compaction",
+   "Compaction",
+   "info",
+   1
+  ]
+ ],
+ "codemode": [
+  [
+   "call-code",
+   400,
+   380,
+   2,
+   "ok",
+   0,
+   1,
+   0.0001,
+   1
+  ]
+ ],
+ "agents": {
+  "totalAgents": 7,
+  "activeAgents": 0,
+  "byMode": [
+   [
+    "main",
+    1,
+    0,
+    1,
+    0,
+    6,
+    0.3825,
+    true
+   ],
+   [
+    "swarm",
+    1,
+    0,
+    1,
+    0,
+    1,
+    0.05,
+    false
+   ],
+   [
+    "subagent",
+    3,
+    0,
+    3,
+    0,
+    4,
+    0.204,
+    false
+   ],
+   [
+    "codemode",
+    1,
+    0,
+    1,
+    0,
+    1,
+    0.0001,
+    true
+   ],
+   [
+    "translator",
+    1,
+    0,
+    1,
+    0,
+    1,
+    0.004,
+    false
+   ]
+  ],
+  "nodes": [
+   [
+    "main",
+    null,
+    "main",
+    "complete",
+    12500,
+    901,
+    0.3825,
+    true
+   ],
+   [
+    "usage:subagent\u0000reviewer",
+    "main",
+    "subagent",
+    "complete",
+    800,
+    120,
+    0.004,
+    true
+   ],
+   [
+    "child:call-sub\u00001\u0000worker\u0000e006",
+    "main",
+    "subagent",
+    "complete",
+    30,
+    200,
+    0.2,
+    false
+   ],
+   [
+    "agent:fixture\u0000worker-1",
+    "main",
+    "subagent",
+    "complete",
+    0,
+    200,
+    0,
+    false
+   ],
+   [
+    "agent:antigravity-swarm\u0000worker-a",
+    "main",
+    "swarm",
+    "complete",
+    4000,
+    300,
+    0.05,
+    false
+   ],
+   [
+    "codemode:models",
+    "main",
+    "codemode",
+    "complete",
+    1000,
+    20,
+    0.0001,
+    true
+   ],
+   [
+    "translator:receipts",
+    "main",
+    "translator",
+    "complete",
+    100,
+    40,
+    0.004,
+    false
+   ]
+  ]
+ },
+ "latest": [
+  "e017",
+  "run-1",
+  "settled",
+  2,
+  0,
+  true,
+  83.333333333,
+  null
+ ]
+}

@@ -1,0 +1,5 @@
+// markdownlint-cli2 scope: GitHub templates are not documentation (the pull request template starts with a
+// level-two heading on purpose), and a skill file (SKILL.md) is a prompt that the agent reads, not a page.
+{
+  "ignores": [".github/**", "**/SKILL.md"]
+}

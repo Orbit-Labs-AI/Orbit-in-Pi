@@ -1,0 +1,177 @@
+import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
+import type { DefaultTextStyle, Image, MarkdownOptions, MarkdownTheme } from "@earendil-works/pi-tui";
+import type { MathImage, MathRequest } from "../pictures/math-cache.ts";
+import type { Thumbnail } from "../pictures/thumbnails.ts";
+import type { VisualSource } from "../pictures/visual-types.ts";
+import type { ImageScope } from "../terminal/image-layers.ts";
+import type { SequenceSink } from "../terminal/kitty.ts";
+import type { sampleBackground } from "./background.ts";
+import type { Paint, Token } from "./layout.ts";
+import type { RowRole } from "./selection.ts";
+
+export type Tui = typeof import("@earendil-works/pi-tui");
+export interface NativeMarkdown {
+  text: string;
+  paddingX: number;
+  paddingY: number;
+  theme: MarkdownTheme;
+  defaultTextStyle?: DefaultTextStyle;
+  options: MarkdownOptions;
+  cachedLines?: readonly string[];
+  cachedText?: string;
+  cachedWidth?: number;
+  cachedTokens?: WeakRef<{ source: string }>;
+  /** Pi's rendered blocks by source: while an answer streams, only blocks that changed go through renderToken again. */
+  blocks?: WeakRef<object>;
+  render(width: number): readonly string[];
+  invalidate(): void;
+  applyDefaultStyle(text: string): string;
+  renderToken(token: Token, width: number, next?: string, style?: unknown): string[];
+  renderInlineTokens(tokens: Token[], style?: unknown): string;
+}
+export interface Formula {
+  marker: string;
+  source: string;
+  raw: string;
+  image?: Image;
+  imageData?: MathImage;
+}
+export interface Frame {
+  readonly component: NativeMarkdown;
+  draft: boolean;
+  input: boolean;
+  generation: number;
+  depth: number;
+  context?: MarkdownTransformContext;
+  formulas: Map<string, Formula>;
+  images: number;
+  visuals: number;
+  inlineWidth: number;
+  inlineCells: number;
+  inlineDisabled: boolean;
+  parent: Surface;
+  surfaceKey: string;
+  colored: boolean;
+  inBox: boolean;
+  canvas?: [number, number, number];
+  /** What rows stand for when a fullscreen selection copies them. Shared with the next frame while Pi reuses blocks. */
+  copyRoles: RowRole[];
+}
+export interface AdapterOptions {
+  enabled(): boolean;
+  images(): boolean;
+  foreground(context: MarkdownTransformContext): string;
+  visible?(component: object): boolean;
+  math(request: MathRequest, visible: () => boolean): MathImage | undefined;
+  /** Separate bounded worker/cache for transient, never-transcript drafts. */
+  draftMath?(request: MathRequest): MathImage | undefined;
+  placeholders?(): boolean;
+  sequence?: SequenceSink;
+  /** The rows on screen in fullscreen mode, where the user sees no others; undefined elsewhere. */
+  screen?(): readonly string[] | undefined;
+  /** The oldest formula images went for newer ones: draw everything again. */
+  gaveUp?(): void;
+  surface?(): string;
+  environmentChanged?(): void;
+  hint?(): void;
+  background?(text: string): string;
+  /** The address of a link in a component whose theme resolves none (cards, the input field). */
+  resolveLink?(href: string): string | undefined;
+  fileLinks?(): boolean;
+  diagrams?(streaming?: boolean): boolean;
+  /** Rows for a diagram or image; `pending` is called while the visual is still being produced. */
+  visual?(
+    source: VisualSource,
+    width: number,
+    scope: ImageScope,
+    pending: () => void,
+    visible: () => boolean,
+  ): string[];
+  openVisual?(color: number): boolean;
+  clearVisual?(scope: "draft" | "input"): void;
+  thumbnail?(href: string, columns: number, cellAspect: number, visible: () => boolean): Thumbnail | undefined;
+  layout?(): boolean;
+  cjkBold?(): boolean;
+  html?(): boolean;
+  frames?(): "open" | "boxed";
+  answerImages?(): boolean;
+  warn(): void;
+}
+export type Surface = ReturnType<typeof sampleBackground>;
+export type CellSize = ReturnType<Tui["getCellDimensions"]>;
+
+export interface NativeMethods {
+  render: NativeMarkdown["render"];
+  renderToken: NativeMarkdown["renderToken"];
+  renderInline: NativeMarkdown["renderInlineTokens"];
+  invalidate: NativeMarkdown["invalidate"];
+}
+
+export interface BlockRender {
+  component: NativeMarkdown;
+  frame: Frame;
+  token: Token;
+  width: number;
+  next?: string;
+  style?: unknown;
+  topLevel: boolean;
+}
+
+export interface RenderHost {
+  readonly tui: Tui;
+  readonly options: AdapterOptions;
+  readonly native: NativeMethods;
+  frameOf(component: NativeMarkdown): Frame | undefined;
+  wait(component: NativeMarkdown): void;
+  paint(component: NativeMarkdown): Paint;
+}
+
+export const spaceAfter = (lines: string[], next?: string): string[] =>
+  next && next !== "space" ? [...lines, ""] : lines;
+
+export function visualScope(frame: Frame): ImageScope {
+  if (frame.input) return "input";
+  if (frame.draft) return "draft";
+  return "transcript";
+}
+
+export function freeMarker(source: string, formulas: ReadonlyMap<string, Formula>): string | undefined {
+  for (let codepoint = 0xe000 + formulas.size; codepoint < 0xf800; codepoint++) {
+    const marker = String.fromCharCode(codepoint);
+    if (!source.includes(marker) && !formulas.has(marker)) return marker;
+  }
+  return undefined;
+}
+
+export function createFrame(
+  component: NativeMarkdown,
+  width: number,
+  kind: Pick<Frame, "draft" | "input" | "generation" | "surfaceKey" | "inBox">,
+  [own, parent]: [Surface, Surface],
+): Frame {
+  return {
+    ...kind,
+    component,
+    depth: 0,
+    formulas: new Map(),
+    images: 0,
+    visuals: 0,
+    parent,
+    inlineWidth: Math.max(1, width - component.paddingX * 2),
+    inlineCells: 0,
+    inlineDisabled: false,
+    copyRoles: [],
+    colored: Boolean(own?.code || parent?.code),
+    canvas: own?.rgb ?? parent?.rgb,
+    // Custom cards may never call a message transformer; render them as finished answers unless told otherwise.
+    context: { messageType: "assistant", isStreaming: false, availableWidth: width },
+  };
+}
+
+// Fallback glyphs can overflow after substitution. Never truncate a native image reservation.
+export function clampRows(tui: Tui, lines: readonly string[], width: number): readonly string[] {
+  const overflow = (line: string) =>
+    !line.includes("\x1b_G") && !line.includes("\x1b]1337;") && tui.visibleWidth(line) > width;
+  if (!lines.some(overflow)) return lines;
+  return lines.map((line) => (overflow(line) ? tui.truncateToWidth(line, Math.max(0, width), "") : line));
+}
