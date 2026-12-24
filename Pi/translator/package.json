@@ -1,6 +1,6 @@
 {
   "name": "@orbit-labs-ai/translator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Write prompts in Chinese and send them in English in Pi or Claude Code. Read Simplified Chinese translations below the original answers without adding them to the model’s context.",

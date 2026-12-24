@@ -5,9 +5,9 @@ import { isRecord, readJsonRecord, HOST_JSON_BYTES } from "../json.ts";
 import { lazy, loadRest } from "../lazy.ts";
 import type { PackageIdentity } from "../package.ts";
 import { processState } from "../process-state.ts";
-import { changelogBetween } from "./changelog.ts";
+import { changelogBetween, releaseOrder } from "./changelog.ts";
 import { changelogKey, changelogRecords } from "./sources.ts";
-import { compareVersions, npmName } from "./versions.ts";
+import { npmName } from "./versions.ts";
 
 /** Shown in the transcript only; it never reaches the model. */
 export const CHANGELOG_ENTRY = "orbit.lifecycle.changelog.v1";
@@ -47,18 +47,16 @@ function missedNotes(agentDir: string, identity: PackageIdentity): MissedNotes |
   const [source, ...others] = userSources(settings).filter(owns);
   const records = changelogRecords(settings);
   if (!source || others.length || records[changelogKey({ source, scope: "user" })] !== undefined) return undefined;
-  const from = Object.entries(records)
-    .flatMap(([key, value]) => recordedVersion(key, value, owns) ?? [])
-    .sort(compareVersions)
-    .at(-1);
-  if (!from || compareVersions(identity.version, from) <= 0) return undefined;
+  const seen = Object.entries(records).flatMap(([key, value]) => recordedVersion(key, value, owns) ?? []);
+  if (!seen.length) return undefined;
   let text: string;
   try {
     text = readFileSync(join(identity.root, "CHANGELOG.md"), "utf8");
   } catch {
     return undefined;
   }
-  const markdown = changelogBetween(text, from, identity.version, identity.packageName);
+  const from = seen.sort(releaseOrder(text)).at(-1);
+  const markdown = from && changelogBetween(text, from, identity.version, identity.packageName);
   return markdown ? { from, to: identity.version, markdown } : undefined;
 }
 

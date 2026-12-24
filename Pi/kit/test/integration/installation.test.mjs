@@ -8,9 +8,9 @@ import { readJson, setEnv, tempDir, writeFiles } from "../../../../scripts/pi/te
 import { pluginEntry } from "../../src/entry.ts";
 import { PackageLifecycle } from "../../src/lifecycle/lifecycle.ts";
 import { changelogKey } from "../../src/lifecycle/sources.ts";
-import { CHANGELOG, installed, RECORD, sample, SOURCE } from "../support/sample.mjs";
+import { CHANGELOG, installed, RECORD, RESET_CHANGELOG, sample, SOURCE } from "../support/sample.mjs";
 
-test("reinstalling a lower version keeps the data and does not announce an upgrade", async (t) => {
+test("reinstalling a lower version after a version reset keeps the data, shows its notes and announces no upgrade", async (t) => {
   const agent = tempDir(t);
   const before = "0.1.10";
   const version = "0.1.0";
@@ -20,6 +20,7 @@ test("reinstalling a lower version keeps the data and does not announce an upgra
     extensionChangelogVersions: { [changelogKey({ scope: "user", source: source(before) })]: before },
   };
   const data = installed(agent, settings);
+  writeFiles(agent, { "pkg/CHANGELOG.md": RESET_CHANGELOG });
   writeFiles(data, {
     "state.json": { ...RECORD, version: before, extraField: 42 },
     "settings.json": { enabled: false },
@@ -30,7 +31,11 @@ test("reinstalling a lower version keeps the data and does not announce an upgra
   const { ctx, record } = recordingContext(agent);
   assert.deepEqual(lifecycle.log.start(), { firstRun: false });
   await host.emit("session_start", { reason: "startup" }, ctx);
-  assert.deepEqual([...host.entries, ...record.notices], []);
+  assert.deepEqual(
+    host.entries.map(({ data: shown }) => shown.markdown),
+    ["## @orbit-labs-ai/pi-sample 0.1.0 — 2026-12-24\n\n- The reset."],
+  );
+  assert.deepEqual(record.notices, []);
   assert.deepEqual(lifecycle.log.read().extra, { extraField: 42 });
   assert.equal(lifecycle.log.read().version, version);
   assert.equal(lifecycle.log.read().installedAt, RECORD.installedAt);

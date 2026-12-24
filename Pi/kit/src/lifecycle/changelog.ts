@@ -7,6 +7,14 @@ interface ChangelogSection {
 }
 
 const HEADING = /^##\s+\[?(\d+\.\d+\.\d+)\]?/;
+/** A release from before the numbers started again lower. Under a `## ` heading, Pi would show it at every start. */
+const BEFORE_RESET = /^###\s+\[?(\d+\.\d+\.\d+)\]?/gm;
+
+/** Compares two releases by age: those from before a version reset are older, although their numbers are higher. */
+export function releaseOrder(text: string): typeof compareVersions {
+  const old = new Set([...text.matchAll(BEFORE_RESET)].map(([, version]) => version));
+  return (a, b) => Number(old.has(b)) - Number(old.has(a)) || compareVersions(a, b);
+}
 
 /** The sections as Pi reads them: from a `## x.y.z` heading to the next `## ` heading. */
 export function changelogSections(text: string): ChangelogSection[] {
@@ -18,8 +26,9 @@ export function changelogSections(text: string): ChangelogSection[] {
 
 /** The notes of the releases after `from` up to `to`, with the package name in each heading as Pi shows them. */
 export function changelogBetween(text: string, from: string, to: string, packageName: string): string {
+  const compare = releaseOrder(text);
   return changelogSections(text)
-    .filter(({ version }) => compareVersions(version, from) > 0 && compareVersions(version, to) <= 0)
+    .filter(({ version }) => compare(version, from) > 0 && compare(version, to) <= 0)
     .map(({ markdown }) => markdown.replace(/^##\s+/, `## ${packageName} `))
     .join("\n\n");
 }

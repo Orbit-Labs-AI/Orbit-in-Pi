@@ -1,6 +1,6 @@
 {
   "name": "translator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Isolated prompt translation and display-only Chinese answers with local bilingual records",
   "author": {
     "name": "Orbit Labs AI",

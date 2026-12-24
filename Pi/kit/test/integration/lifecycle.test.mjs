@@ -8,7 +8,7 @@ import { readJson, setEnv, tempDir, writeFiles } from "../../../../scripts/pi/te
 import { CHANGELOG_ENTRY } from "../../src/lifecycle/changelog-notice.ts";
 import { PackageLifecycle } from "../../src/lifecycle/lifecycle.ts";
 import { changelogKey } from "../../src/lifecycle/sources.ts";
-import { CHANGELOG, installed, RECORD, sample, SOURCE } from "../support/sample.mjs";
+import { CHANGELOG, installed, RECORD, RESET_CHANGELOG, sample, SOURCE } from "../support/sample.mjs";
 
 const LATEST = SOURCE.replace("0.0.3", "0.0.4");
 const NPM_ANSWERS = async () => ({ code: 0, stdout: '"0.0.4"', stderr: "", killed: false });
@@ -267,21 +267,26 @@ test("a shared changelog entry has one renderer per session even when several pa
   assert.ok(hosts[1].renderers.has(CHANGELOG_ENTRY));
 });
 
+const pinned = (version) => SOURCE.replace("0.0.3", version);
+const key = (version) => changelogKey({ source: pinned(version), scope: "user" });
+
+/** What the package shows by itself when Pi starts twice after an update by hand, with these records of Pi's. */
+async function startAfterUpdate(t, records, { version = "0.0.5", changelog = CHANGELOG, entries = [] } = {}) {
+  const agentDir = tempDir(t);
+  writeFiles(agentDir, {
+    "pkg/CHANGELOG.md": changelog,
+    "pi-sample/state.json": RECORD,
+    "settings.json": { packages: [pinned(version)], extensionChangelogVersions: records },
+  });
+  const api = recordingPi();
+  new PackageLifecycle(api.pi, agentDir, sample(join(agentDir, "pkg"), { version })).register(api.pi);
+  const { ctx } = recordingContext(agentDir, { branch: entries });
+  for (let time = 0; time < 2; time++) await api.emit("session_start", { reason: "startup" }, ctx);
+  return api.entries;
+}
+
 test("notes that Pi skips after a manual update are shown once, in a new session, and never when Pi shows them", async (t) => {
-  const key = (version) => changelogKey({ source: SOURCE.replace("0.0.3", version), scope: "user" });
-  const start = async (records, entries = []) => {
-    const agentDir = tempDir(t);
-    writeFiles(agentDir, {
-      "pkg/CHANGELOG.md": CHANGELOG,
-      "pi-sample/state.json": RECORD,
-      "settings.json": { packages: [SOURCE.replace("0.0.3", "0.0.5")], extensionChangelogVersions: records },
-    });
-    const api = recordingPi();
-    new PackageLifecycle(api.pi, agentDir, sample(join(agentDir, "pkg"), { version: "0.0.5" })).register(api.pi);
-    const { ctx } = recordingContext(agentDir, { branch: entries });
-    for (let time = 0; time < 2; time++) await api.emit("session_start", { reason: "startup" }, ctx);
-    return api.entries;
-  };
+  const start = (records, entries) => startAfterUpdate(t, records, { entries });
   const [shown, ...more] = await start({ [key("0.0.4")]: "0.0.4", [key("0.0.3")]: "0.0.3" });
   assert.deepEqual([shown.customType, shown.data.from, shown.data.to, more], [CHANGELOG_ENTRY, "0.0.4", "0.0.5", []]);
   assert.match(shown.data.markdown, /pi-sample 0\.0\.5/);
@@ -289,6 +294,17 @@ test("notes that Pi skips after a manual update are shown once, in a new session
   assert.deepEqual(await start({ [key("0.0.5")]: "0.0.3" }), [], "Pi has a record for this source and shows them");
   assert.deepEqual(await start({}), [], "a first install");
   assert.deepEqual(await start({ [key("0.0.4")]: "0.0.4" }, [{ type: "message" }]), [], "a resumed session");
+});
+
+test("after a version reset, a manual update shows what is new since the last release seen, not since the highest number", async (t) => {
+  const releases = async (...seen) => {
+    const records = Object.fromEntries(seen.map((version) => [key(version), version]));
+    const shown = await startAfterUpdate(t, records, { version: "0.1.1", changelog: RESET_CHANGELOG });
+    return shown.map(({ data }) => [data.from, ...data.markdown.match(/\d+\.\d+\.\d+/g)]);
+  };
+  assert.deepEqual(await releases("0.1.10", "0.1.0"), [["0.1.0", "0.1.1"]]);
+  assert.deepEqual(await releases("0.1.10", "0.1.9"), [["0.1.10", "0.1.1", "0.1.0"]]);
+  assert.deepEqual(await releases("0.1.0", "0.1.12"), [], "a downgrade");
 });
 
 test("uninstall resolves user and project registrations where Pi stored each one, never against cwd", async (t) => {

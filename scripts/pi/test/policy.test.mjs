@@ -279,6 +279,20 @@ test("both languages have the same sections, link each other and name what exist
   assert.match(said(found(tool, "docs")), /README\.zh-CN\.md is missing/);
 });
 
+test("no release stands below a lower version, since Pi would show it as new at every start", (t) => {
+  const tool = plugin(t);
+  const log = (...headings) => ["# Changelog", "## 0.1.0 — 2026-12-24", ...headings].join("\n\n") + "\n";
+  writeFiles(tool, {
+    "CHANGELOG.md": log("## 0.1.10 — 2026-12-22", "## 0.1.9 — 2026-12-21"),
+    "CHANGELOG.zh-CN.md": log("## 0.0.9 — 2026-12-01", "## 0.0.10 — 2026-12-02"),
+  });
+  assert.deepEqual(places(found(tool, "docs/changelog")), ["CHANGELOG.md", "CHANGELOG.zh-CN.md"]);
+  assert.match(said(found(tool, "docs/changelog")), /0\.1\.10 stands below 0\.1\.0[^]*0\.0\.10 stands below 0\.0\.9/);
+  const moved = log("## Before 0.1.0", "### 0.1.10 — 2026-12-22", "### 0.1.9 — 2026-12-21");
+  writeFiles(tool, { "CHANGELOG.md": moved, "CHANGELOG.zh-CN.md": moved });
+  assert.deepEqual(found(tool, "docs/changelog"), []);
+});
+
 test("anchors are those GitHub makes, also for Chinese, code and repeated headings", (t) => {
   assert.deepEqual(["What's new?", "`npm test` and [links](./a.md)", "安装 与 更新"].map(slug), [
     "whats-new",

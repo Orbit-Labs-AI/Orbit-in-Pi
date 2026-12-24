@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { formatKey } from "../../../Pi/kit/src/keys.ts";
+import { changelogSections } from "../../../Pi/kit/src/lifecycle/changelog.ts";
+import { compareVersions } from "../../../Pi/kit/src/lifecycle/versions.ts";
 import { violation } from "./tool.mjs";
 
 const PAIRS = [
@@ -71,6 +73,16 @@ export function docs(tool) {
     say("docs/changelog", "CHANGELOG.md", 'The top section is "## Unreleased" or "## x.y.z — YYYY-MM-DD".');
   if (tops[0]?.replace("—", "-") !== tops[1]?.replace("—", "-"))
     say("docs/changelog", "CHANGELOG.zh-CN.md", "Both changelogs start with the same section.");
+  for (const file of PAIRS[1]) {
+    const versions = changelogSections(tool.read(file) ?? "").map(({ version }) => version);
+    const at = versions.findIndex((version, index) => index && compareVersions(version, versions[index - 1]) >= 0);
+    if (at > 0)
+      say(
+        "docs/changelog",
+        file,
+        `${versions[at]} stands below ${versions[at - 1]}, so Pi shows it as new at every start. After a version reset, list it as "### ${versions[at]}" under a heading without a number.`,
+      );
+  }
   for (const file of tool.files.filter(
     (name) => name.endsWith(".md") && !/^(?:CHANGELOG|test\/|vendor\/|skills\/)/.test(name),
   )) {

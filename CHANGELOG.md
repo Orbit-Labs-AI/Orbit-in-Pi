@@ -2,6 +2,28 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.1 — 2026-12-24
+
+### Pi Background Task 0.1.1
+
+#### Fixed
+
+- Pi no longer shows the notes of 0.1.2 to 0.1.10 at every start. The first start after an update from one of them shows what is new since then, once.
+
+#### Upgrading from 0.1.10 or earlier
+
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@0.1.1` once, then `/reload`.
+
+### Translator 0.1.1
+
+#### Fixed
+
+- Pi no longer shows the notes of 0.5.0 to 0.7.5 at every start.
+
+#### Upgrading from 0.7.5 or earlier
+
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/translator@0.1.1` once, then `/reload`. For Claude Code, see [Install](./README.md#install).
+
 ## 0.1.0 — 2026-12-24
 
 - Install all Orbit plugins with one Pi package. Update them together or uninstall one plugin without removing the others.

@@ -2,6 +2,28 @@
 
 [English](./CHANGELOG.md) | 简体中文
 
+## 0.1.1 — 2026-12-24
+
+### Pi Background Task 0.1.1
+
+#### 修复
+
+- Pi 不再每次启动都显示 0.1.2 至 0.1.10 的更新说明。从这些版本更新后，首次启动会显示此后的新内容，且只显示一次。
+
+#### 从 0.1.10 及更早版本升级
+
+Pi 不会把编号更小的版本当作更新。请运行一次 `pi install npm:@orbit-labs-ai/pi-background-task@0.1.1`，再运行 `/reload`。
+
+### Translator 0.1.1
+
+#### 修复
+
+- Pi 不再每次启动都显示 0.5.0 至 0.7.5 的更新说明。
+
+#### 从 0.7.5 及更早版本升级
+
+Pi 不会把编号更小的版本当作更新。请运行一次 `pi install npm:@orbit-labs-ai/translator@0.1.1`，再运行 `/reload`。Claude Code 的升级方法见[安装](./README.zh-CN.md#安装)。
+
 ## 0.1.0 — 2026-12-24
 
 - 一个 Pi 包就能安装全部 Orbit 插件。可一起更新，也可单独卸载一个插件，其他插件不受影响。

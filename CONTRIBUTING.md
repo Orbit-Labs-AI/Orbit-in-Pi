@@ -108,7 +108,7 @@ Run `npm ci` once in the repository's root for the tools these use.
 - **Defaults.** Put the key in the first column and its default in the column headed `Default`, `默认值` or `默认`. For shortcuts show macOS and other platforms, in that order, e.g. `⌃⇧V · Ctrl+Alt+V`. A reload requirement does not exempt a setting.
 - **Two languages.** Every tool has `README.md` (English) and `README.zh-CN.md` (Simplified Chinese) with the same sections, linked near the top and changed together. So have the changelogs. Everything else is in English: names, comments, messages, technical documents, commit messages.
 - **A README answers in this order:** what it does for the reader, with a picture; how to install it; how each feature is used; commands and settings; how it works, with a diagram; files, network and privacy; limits; how to remove it. Text says what a person can do, not how much work went into it.
-- **The changelog is for users.** Every change they notice gets a line under `## Unreleased`, in both files.
+- **The changelog is for users.** Every change they notice gets a line under `## Unreleased`, in both files. Pi shows every `## x.y.z` section with a higher number than the version it showed last, so these numbers only go down the page. Releases from before a version reset stand as `### x.y.z` under a heading without a number.
 
 ## Adding a tool
 

@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { brokenLinks } from "../../../scripts/pi/rules/docs.mjs";
+import { changelogSections } from "../../kit/src/lifecycle/changelog.ts";
+import { compareVersions } from "../../kit/src/lifecycle/versions.ts";
 import { COMMAND, DEFAULTS, FEATURES } from "../shared/features.mjs";
 
 for (const language of ["", ".zh-CN"]) {
@@ -21,5 +23,14 @@ for (const language of ["", ".zh-CN"]) {
       const url = new URL(`../${name}${language}.md`, import.meta.url);
       assert.deepEqual(brokenLinks(fileURLToPath(url)), [], name);
     }
+  });
+  test(`no release in the notes${language} stands below a lower version, since Pi would show it as new at every start`, () => {
+    const text = readFileSync(new URL(`../CHANGELOG${language}.md`, import.meta.url), "utf8");
+    const versions = changelogSections(text).map(({ version }) => version);
+    assert.ok(versions.length);
+    assert.deepEqual(
+      versions,
+      versions.toSorted((a, b) => compareVersions(b, a)),
+    );
   });
 }

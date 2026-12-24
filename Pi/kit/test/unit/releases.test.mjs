@@ -10,7 +10,7 @@ import { NpmPackage, npmViewValues } from "../../src/lifecycle/npm.ts";
 import { VersionLog } from "../../src/lifecycle/record.ts";
 import { legacySources, ownSources } from "../../src/lifecycle/sources.ts";
 import { compareVersions, npmName, pinnedVersion } from "../../src/lifecycle/versions.ts";
-import { CHANGELOG, RECORD, sample } from "../support/sample.mjs";
+import { CHANGELOG, RECORD, RESET_CHANGELOG, sample } from "../support/sample.mjs";
 
 const NAME = "@orbit-labs-ai/pi-sample";
 
@@ -65,6 +65,21 @@ test("changelog sections and the notes between two versions are those Pi would s
     "0.0.5 — 2026-12-18\nFixed\n- Five. A fix in five.\n0.0.4 — 2026-12-17\nAdded\n- Four.",
   );
   assert.match(condensedNotes(notes, 2), /^0\.0\.5 — 2026-12-18\nFixed\n… 4 more in CHANGELOG\.md$/);
+});
+
+test("releases from before a version reset are older than the ones after it, although their numbers are higher", () => {
+  const since = (from, to) =>
+    changelogSections(changelogBetween(RESET_CHANGELOG, from, to, NAME).replaceAll(`## ${NAME} `, "## ")).map(
+      ({ version }) => version,
+    );
+  assert.deepEqual(
+    changelogSections(RESET_CHANGELOG).map(({ version }) => version),
+    ["0.1.1", "0.1.0"],
+  );
+  assert.deepEqual(since("0.1.10", "0.1.1"), ["0.1.1", "0.1.0"]);
+  assert.deepEqual(since("0.1.9", "0.1.0"), ["0.1.0"]);
+  assert.deepEqual(since("0.1.0", "0.1.1"), ["0.1.1"]);
+  assert.deepEqual(since("0.1.12", "0.1.1"), [], "a downgrade within the new numbers");
 });
 
 test("npm is asked through Pi's npmCommand, and answers as a value or as npm 12's array", async (t) => {

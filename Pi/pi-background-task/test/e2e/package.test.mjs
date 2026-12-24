@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
+import { readJson, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { packedTool } from "../../../../scripts/pi/testkit/packed.mjs";
 import { answered, e2e, piWithTasks, PLUGIN, rpcMode } from "../support/pi.mjs";
 
@@ -43,6 +43,36 @@ test(
     assert.deepEqual([pi.settings.packages ?? [], servers()], [[], []]);
     assert.equal(tasks()[0].result.status, "cancelled");
     await ui.exit();
+  },
+);
+
+test(
+  "the first start after 0.1.10 shows what this release brings, and later starts show no older one",
+  e2e,
+  async (t) => {
+    const { pi } = await piWithTasks(t);
+    const { name, version } = readJson(join(PLUGIN, "package.json"));
+    const source = (pin) => `npm:${name}@${pin}`;
+    cpSync(packedTool(PLUGIN), join(pi.agentDir, "npm", "node_modules", name), { recursive: true });
+    writeFiles(pi.agentDir, {
+      "settings.json": {
+        ...pi.settings,
+        packages: [source(version)],
+        extensionChangelogVersions: { [JSON.stringify({ source: source("0.1.10"), scope: "user" })]: "0.1.10" },
+      },
+    });
+    const start = async () => {
+      const ui = pi.terminal(t, { installed: true, rows: 200 });
+      await ui.see("fixture");
+      ui.send("/bg help");
+      const view = await ui.see("List every subcommand");
+      await ui.exit();
+      return view;
+    };
+    const first = await start();
+    assert.match(first, new RegExp(`Extension Updates\\s+${name} ${version} —`));
+    assert.doesNotMatch(first, /0\.1\.10 —/);
+    assert.doesNotMatch(await start(), /Extension Updates/);
   },
 );
 

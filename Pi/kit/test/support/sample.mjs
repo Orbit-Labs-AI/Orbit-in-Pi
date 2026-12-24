@@ -38,6 +38,28 @@ export const CHANGELOG = `# Changelog
 - Three.
 `;
 
+/** The numbers started again at 0.1.0, so the releases before it have higher ones. */
+export const RESET_CHANGELOG = `# Changelog
+
+## 0.1.1 — 2026-12-26
+
+- After the reset.
+
+## 0.1.0 — 2026-12-24
+
+- The reset.
+
+## Before 0.1.0
+
+### 0.1.10 — 2026-12-22
+
+- Ten.
+
+### 0.1.9 — 2026-12-21
+
+- Nine.
+`;
+
 export const RECORD = {
   schema: 1,
   version: "0.0.3",
