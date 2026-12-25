@@ -54,11 +54,11 @@ test(
       assert.deepEqual(openedOutside(pi), [pdf]);
     }
     ui.key("Up");
-    await ui.see((view) => view.split("Read [PDF #1]").length === 3, "the prompt comes back");
+    await ui.see("Read [PDF #2]", "the prompt comes back with a fresh number");
     ui.key("Enter");
     await ui.see("Received 2.");
     const prompts = pi.model.requests.map(({ messages }) => textOf(messages.findLast((m) => m.role === "user")));
-    assert.equal(prompts[0], prompts[1]);
+    assert.equal(prompts[0].replaceAll("PDF #1", "PDF #2"), prompts[1]);
     assert.ok(prompts[0].includes("[PDF #1: " + pdf + "]"));
     assert.match(prompts[0], /Attached files stay as they are/);
     await ui.exit();
@@ -80,23 +80,79 @@ test("reload keeps the sent PDF clickable and the draft PDF attached to its own 
   await ui.see("Ready to reload");
   ui.type("Next ");
   paste(ui, draft);
-  await ui.see("Next [PDF #1]");
+  await ui.see("Next [PDF #2]");
   ui.type("\x18");
   await ui.see(/Reload complete|Reloaded/);
   await ui.see(
-    (view) => view.includes("[PDF #1] sent.pdf") && view.includes("[PDF #1] draft.pdf"),
+    (view) => view.includes("[PDF #1] sent.pdf") && view.includes("[PDF #2] draft.pdf"),
     "both captions survive reload",
     3000,
   );
   await openAndClose(ui, /First \[PDF #1\]/, "sent.pdf", 7);
-  await openAndClose(ui, /Next \[PDF #1\]/, "draft.pdf", 7);
+  await openAndClose(ui, /Next \[PDF #2\]/, "draft.pdf", 7);
   ui.key("Enter");
   await ui.see("Received 2.");
   const prompt = textOf(pi.model.requests.at(-1).messages.findLast((m) => m.role === "user"));
-  assert.ok(prompt.includes("[PDF #1: " + draft + "]"));
+  assert.ok(prompt.includes("[PDF #2: " + draft + "]"));
   assert.ok(!prompt.includes(sent));
   await ui.exit();
 });
+
+test(
+  "a clicked image opens at its own session number and the viewer reaches earlier and draft images",
+  tty,
+  async (t) => {
+    const pi = await richPi(t, {
+      env: graphics,
+      model: { input: ["text", "image"] },
+      respond: (_, n) => "Seen " + n + ".",
+    });
+    const ui = pi.terminal(t, { columns: 180, rows: 66, session: "pictures" });
+    await ui.see("Fixture ready");
+    for (const n of [1, 2, 3]) {
+      const path = join(pi.project, "view-" + n + ".png");
+      writeFileSync(path, noisePng(60 + n, 32));
+      ui.type("Inspect ");
+      paste(ui, path);
+      await ui.see("Inspect [Image #" + n + "]");
+      if (n === 3) break;
+      ui.key("Enter");
+      await ui.see("Seen " + n + ".");
+    }
+    const check = (n) =>
+      ui.see(
+        (view) =>
+          view
+            .split("\n")
+            .some(
+              (line) => line.includes("│ [Image #" + n + "]") && line.includes(n + "/3") && line.includes("Close"),
+            ) && view.includes(60 + n + "×32"),
+        "display image " + n + " of 3",
+        5000,
+      );
+    ui.clickOn("[Image #2]");
+    await check(2);
+    ui.clickOn("‹");
+    await check(1);
+    ui.clickOn("›");
+    await check(2);
+    ui.clickOn("›");
+    await check(3);
+    ui.clickOn("Close");
+    await ui.see((view) => !panel.test(view), "return to the draft");
+    ui.key("Enter");
+    await ui.see("Seen 3.");
+    ui.send("/reload");
+    await ui.see("load 2", "the session is restored");
+    ui.send("/rich view");
+    await check(3);
+    ui.clickOn("›");
+    await check(1);
+    ui.clickOn("Close");
+    await ui.see((view) => !panel.test(view), "the viewer closes");
+    await ui.exit();
+  },
+);
 
 test("both thumbnails of a draft and a sent prompt open the picture that was clicked", tty, async (t) => {
   const pi = await richPi(t, { env: graphics, model: { input: ["text", "image"] } });
@@ -124,7 +180,8 @@ test("both thumbnails of a draft and a sent prompt open the picture that was cli
       const column = 2;
       ui.click(column, row);
       await ui.see(
-        (view) => view.split("\n").some((line) => line.includes("│ " + name) && line.includes("Close")),
+        (view) =>
+          view.split("\n").some((line) => line.includes("│ [Image #") && line.includes(name) && line.includes("Close")),
         name + " opens in the viewer",
         4000,
       );

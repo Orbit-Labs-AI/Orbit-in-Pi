@@ -153,6 +153,35 @@ test("the shortcut opens the latest picture, then hides and restores the selecte
   assert.match(f.view()[0], /^ plan\.png .*1\/3/, "the selection comes back, not the new last picture");
 });
 
+test("switching from a small screenshot to a multi-part one leaves the new picture visible", async (t) => {
+  setEnv(t, { SSH_CONNECTION: undefined, SSH_TTY: undefined, SSH_CLIENT: undefined });
+  const large = noisePng(260, 220).toString("base64");
+  const entries = [large, PICTURE].map((data, i) => result(String(i), "read", [image(data)]));
+  const f = fixture(t, { entries });
+  f.viewer.toggle();
+  await f.until(/40×30/);
+  f.terminal.writes.length = 0;
+  f.terminal.input("\x1b[D");
+  await waitFor(() => {
+    f.view();
+    return f.terminal.writes.some((text) => text.includes("a=p,"));
+  }, "the first picture is placed");
+  const commands = [...f.terminal.writes.join("").matchAll(/\x1b_G([^;\x1b]+)(?:;([^\x1b]*))?\x1b\\/g)];
+  const start = commands.findIndex(([, controls]) => controls.startsWith("a=t,"));
+  assert.notEqual(start, -1);
+  assert.match(commands[start][1], /,m=1$/);
+  const id = commands[start][1].match(/,i=(\d+)/)[1];
+  const chunks = [commands[start][2]];
+  for (let i = start + 1; commands[i - 1][1].includes("m=1"); i++) {
+    assert.match(commands[i][1], /^m=/, "no other graphics command interrupts a chunked upload");
+    chunks.push(commands[i][2]);
+  }
+  assert.ok(chunks.join("") === large, "the terminal received the complete PNG");
+  assert.ok(commands.some(([, controls]) => controls.startsWith("a=p,") && controls.includes(",i=" + id + ",")));
+  f.terminal.input("\x1b[C");
+  await f.until(/40×30/);
+});
+
 test("once Pi has left fullscreen mode, the panel that was beside the chat counts as closed", async (t) => {
   const f = fixture(t);
   f.branch.push({

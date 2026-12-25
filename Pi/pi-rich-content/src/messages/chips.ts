@@ -79,6 +79,52 @@ export function renumber(text: string, numbers: ReadonlyMap<string, Chip>): stri
   });
 }
 
+export interface NumberedAttachments {
+  readonly body: string;
+  readonly references: readonly Reference[];
+  readonly imageIds: readonly number[];
+}
+
+/** A saved prompt may predate session numbering. Only real attachments reserve numbers, never mentions in prose. */
+export class AttachmentNumbers {
+  readonly #taken = new Set<number>();
+  #last = 0;
+
+  get last(): number {
+    return this.#last;
+  }
+
+  assign(body: string, references: readonly Reference[], count: number): NumberedAttachments {
+    if (!count && !references.length) return { body, references, imageIds: [] };
+    const images = uniqueChips(body).filter(({ kind }) => kind === "image");
+    const fresh = images.filter(({ id }) => !this.#taken.has(id));
+    const matched = (fresh.length === count ? fresh : images).slice(0, count);
+    const numbers = new Map<string, Chip>();
+    const take = (chip: Chip): number => {
+      const label = chipText(chip);
+      const known = numbers.get(label);
+      if (known) return known.id;
+      const valid = Number.isSafeInteger(chip.id) && chip.id > 0 && chip.id < Number.MAX_SAFE_INTEGER;
+      const id = valid && !this.#taken.has(chip.id) ? chip.id : this.#last + 1;
+      this.#taken.add(id);
+      this.#last = Math.max(this.#last, id);
+      numbers.set(label, { kind: chip.kind, id });
+      return id;
+    };
+    for (const chip of [...matched, ...references].sort((a, b) => a.id - b.id)) take(chip);
+    const imageIds = matched.map(take);
+    while (imageIds.length < count) {
+      this.#taken.add(++this.#last);
+      imageIds.push(this.#last);
+    }
+    return {
+      body: renumber(body, numbers),
+      references: references.map((ref) => ({ ...ref, id: take(ref) })),
+      imageIds,
+    };
+  }
+}
+
 /** An absolute local path: no URL scheme, no UNC or protocol-relative prefix, no control characters. */
 function isLocalPath(path: string): boolean {
   if (CONTROL.test(path) || /^(?:[\\/]{2}|[a-z][a-z0-9+.-]*:\/\/)/i.test(path)) return false;

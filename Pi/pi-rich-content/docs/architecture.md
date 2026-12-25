@@ -101,7 +101,10 @@ never adopt document nodes or load their URLs. Use [generated fixtures](../test/
    when enabled and supported, image blocks. A queued batch stays bound until its own message starts.
    Recall reconstructs those bindings from the selected message, even when another prompt has the same text.
 3. A [chip group](../src/attachments/chip-links.ts) identifies the occurrence in the draft or a sent message.
-   A plain click opens the group at that item beside the chat. Command-click (Ctrl-click outside macOS)
+   The [numbering sequence](../src/messages/chips.ts) reserves numbers for real attachments, not quoted
+   mentions. It replays the active branch to disambiguate older labels without rewriting stored prompts.
+   A click opens that label in the session gallery, with unsent attachments at the end. Repeated paths
+   and identical images keep distinct positions. Command-click (Ctrl-click outside macOS)
    requests the system app. Viewing does not create a working copy.
 4. On Pi’s `edit` or `write` event, [WorkingCopies](../src/attachments/working-copies.ts) checks references
    on the current branch. For an attached document or outside-project file it blocks the original write
@@ -142,8 +145,9 @@ only checked bytes over stdin—never a path—validates bitstream bounds and Ex
 fitted PNG preview or a requested upright crop. [TerminalPicture](../src/viewer/terminal-picture.ts) holds
 the fitted preview in the terminal during zoom and pan gestures, then replaces its placement with the sharp
 original crop 80 ms after movement stops. Hiding, switching items or closing disposes the decoder and deletes
-both terminal placements. [PngCache](../src/attachments/png-cache.ts) reuses `Photo` at 768×768 for
-attachment thumbnails.
+both terminal placements. [PngCache](../src/attachments/png-cache.ts) gives attachment thumbnails
+the pixel budget of a 768×768 square, up to 1024 pixels on the long side. Small PNGs that fit pass
+through unchanged. Multi-part uploads begin after Pi finishes clearing the old placement.
 
 ### A document or artifact, from click to Chrome and back
 

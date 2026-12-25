@@ -13,7 +13,7 @@ import { displayName, displayPath } from "../files/names.ts";
 import { patchMethods, type MethodPatch } from "../host/patch.ts";
 import type { SessionScope } from "../host/scope.ts";
 import { plural } from "../kit/text.ts";
-import { chipText, uniqueChips, type Reference } from "../messages/chips.ts";
+import { AttachmentNumbers, chipText, type NumberedAttachments, type Reference } from "../messages/chips.ts";
 import { imagesOf, textOf, type Content, type SentImage } from "../messages/content.ts";
 import { imageSize } from "../pictures/fit-picture.ts";
 import { repliedIn, type Replied } from "../replies/replied.ts";
@@ -53,16 +53,18 @@ const MAX_PENDING = 16;
 const WIDTH = 52;
 const ROWS = { alone: 14, among: 8 };
 
-/**
- * The attachments of a message, from what the session holds of it. The numbers are those the text uses (a deleted chip
- * leaves a gap), not positions.
- */
-export function attachmentsOf(text: string, images: readonly SentImage[], replied?: Replied): SentAttachments {
-  const { body, quotes, references } = partsOf(text, replied);
-  const ids = uniqueChips(body).flatMap(({ id, kind }) => (kind === "image" ? [id] : []));
+type Labels = NumberedAttachments & Pick<ReturnType<typeof partsOf>, "quotes">;
+
+function numbered(numbers: AttachmentNumbers, text: string, images: readonly SentImage[], replied?: Replied): Labels {
+  const { body, references, quotes } = partsOf(text, replied);
+  return { ...numbers.assign(body, references, images.length), quotes };
+}
+
+function attachmentsOf(text: string, { images, replied, labels }: Brought): SentAttachments {
+  const { body, references, imageIds, quotes } = labels ?? numbered(new AttachmentNumbers(), text, images, replied);
   const pictures = images.map((image, index): NumberedPicture => {
     const { data, mimeType } = image;
-    const id = ids[index] ?? index + 1;
+    const id = imageIds[index]!;
     const known = sentPrompts().picture(image);
     const path = references.find((item) => item.kind === "image" && item.id === id)?.path ?? known?.path;
     return {
@@ -82,7 +84,7 @@ export function attachmentsOf(text: string, images: readonly SentImage[], replie
   return { body, pictures, files, replies };
 }
 
-export const itemsOf = ({ files, pictures }: Pick<SentAttachments, "files" | "pictures">): AttachmentItem[] => [
+const itemsOf = ({ files, pictures }: Pick<SentAttachments, "files" | "pictures">): AttachmentItem[] => [
   ...pictures.map(pictureItemOf),
   ...files.map(referenceItem),
 ];
@@ -104,6 +106,7 @@ class ClickablePicture extends Image {
 
 /** What came with a message and does not stand in its text. */
 interface Brought {
+  readonly labels?: Labels | undefined;
   readonly images: readonly SentImage[];
   readonly replied?: Replied | undefined;
 }
@@ -116,6 +119,8 @@ interface TranscriptOptions {
 
 export class SentChips {
   readonly #options: TranscriptOptions;
+  readonly #numbers = new AttachmentNumbers();
+  readonly #labels = new Map<string, Labels>();
   readonly #patch: MethodPatch | undefined;
   /** For messages whose component Pi makes before their entry is in the session. */
   readonly #pending: (Brought & { readonly text: string })[] = [];
@@ -128,6 +133,16 @@ export class SentChips {
 
   constructor(options: TranscriptOptions) {
     this.#options = options;
+    const { sessionManager } = options.scope.ctx;
+    for (const entry of sessionManager.getBranch()) {
+      if (entry.type !== "message" || entry.message.role !== "user") continue;
+      const { content } = entry.message;
+      const text = textOf(content);
+      const images = imagesOf(content);
+      if (!images.length && !text.includes(" #")) continue;
+      const labels = numbered(this.#numbers, text, images, repliedIn(sessionManager, entry));
+      if (images.length || labels.references.length) this.#labels.set(entry.id, labels);
+    }
     // SAFETY: rebuild is a private method of Pi's component; patchMethods replaces it only when it is there.
     const prototype = UserMessageComponent.prototype as unknown as UserMessage;
     const show = (message: UserMessage, rebuild: () => void) => this.#rebuild(message, rebuild);
@@ -145,9 +160,32 @@ export class SentChips {
     }));
   }
 
+  get lastNumber(): number {
+    return this.#numbers.last;
+  }
+
+  latest(): AttachmentItem[] {
+    const { sessionManager } = this.#options.scope.ctx;
+    for (const entry of sessionManager.getBranch().toReversed()) {
+      if (entry.type !== "message" || entry.message.role !== "user") continue;
+      const { content } = entry.message;
+      const items = itemsOf(
+        attachmentsOf(textOf(content), {
+          images: imagesOf(content),
+          replied: repliedIn(sessionManager, entry),
+          labels: this.#labels.get(entry.id),
+        }),
+      );
+      if (items.length) return items;
+    }
+    return [];
+  }
+
   messageStart(content: Content, replied?: Replied): void {
     const images = imagesOf(content);
-    if (images.length || replied) this.#pending.push({ text: textOf(content), images, replied });
+    const text = textOf(content);
+    const labels = numbered(this.#numbers, text, images, replied);
+    if (images.length || replied || labels.references.length) this.#pending.push({ text, images, replied, labels });
     if (this.#pending.length > MAX_PENDING) this.#pending.shift();
   }
 
@@ -174,8 +212,7 @@ export class SentChips {
       rebuild();
       return;
     }
-    const { images, replied } = this.#broughtBy(message);
-    const sent = attachmentsOf(text, images, replied);
+    const sent = attachmentsOf(text, this.#broughtBy(message));
     // The chips are shown, not the appended paths; the model still gets those.
     message.text = sent.body;
     try {
@@ -239,7 +276,7 @@ export class SentChips {
       ...(replies ? [plural(replies, "reply", "replies")] : []),
       ...(attachments ? [plural(attachments, "attachment")] : []),
       ...(scope.surface.fullscreen ? ["click a label to view it"] : []),
-      ...(key && attachments ? [`${key} for the latest`] : []),
+      ...(key && attachments ? [`${key} for the gallery`] : []),
     ];
     return ways.join(" · ");
   }
@@ -251,8 +288,13 @@ export class SentChips {
     const entry = message.messageId ? sessionManager.getEntry(message.messageId) : undefined;
     let brought: Brought = { images: [] };
     if (entry?.type === "message" && entry.message.role === "user")
-      brought = { images: imagesOf(entry.message.content), replied: repliedIn(sessionManager, entry) };
-    const waiting = brought.images.length ? -1 : this.#pending.findIndex(({ text }) => text === message.text);
+      brought = {
+        images: imagesOf(entry.message.content),
+        replied: repliedIn(sessionManager, entry),
+        labels: this.#labels.get(entry.id),
+      };
+    const waiting =
+      brought.labels || brought.images.length ? -1 : this.#pending.findIndex(({ text }) => text === message.text);
     if (waiting >= 0) brought = this.#pending.splice(waiting, 1)[0] ?? brought;
     this.#brought.set(message, brought);
     return brought;

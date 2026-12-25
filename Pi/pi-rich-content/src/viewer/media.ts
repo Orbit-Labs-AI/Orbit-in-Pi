@@ -7,8 +7,8 @@ import { ARTIFACT_TOOL, type ArtifactDetails } from "../artifacts/report.ts";
 import { displayName, displayPath } from "../files/names.ts";
 import { fileType } from "../files/types.ts";
 import { formatBytes } from "../kit/text.ts";
-import { splitReferences } from "../messages/chips.ts";
-import { textOf, type Content } from "../messages/content.ts";
+import { AttachmentNumbers, chipText, splitReferences } from "../messages/chips.ts";
+import { imagesOf, textOf, type Content } from "../messages/content.ts";
 import { detectImageMime } from "../pictures/assets.ts";
 import { photoStamp, type PhotoFile } from "../pictures/photo.ts";
 import { PHOTO_LIMITS } from "../pictures/raster.mjs";
@@ -95,7 +95,7 @@ const TEMPORARY = /^pi-(?:codemode|clipboard)-[0-9a-f-]{8,}\./i;
 const MAY_HOLD_VISUALS = /!\[|<img\b|mermaid/i;
 
 /** The pictures among a message's content, each named by `title` unless the text before it names a file. */
-function pictures(id: string, content: Content, title: (index: number) => string, attached = false): InlinePicture[] {
+function pictures(id: string, content: Content, title: (index: number) => string): InlinePicture[] {
   if (typeof content === "string") return [];
   const found: InlinePicture[] = [];
   let before = "";
@@ -112,7 +112,6 @@ function pictures(id: string, content: Content, title: (index: number) => string
       data: block.data,
       mimeType: block.mimeType,
       ...(path ? { path } : {}),
-      ...(attached ? { attached } : {}),
     });
     before = "";
   }
@@ -134,22 +133,31 @@ function artifactOf(id: string, details: unknown, content: Content): PageItem | 
   return { kind: "page", key: `page:${path}`, title, path, pictures: shown, generated: generated === true };
 }
 
-/** The pictures and files the user attached to a message, under the numbers of their chips. */
-function attachedMedia(id: string, content: Content, replied: Replied | undefined): MediaItem[] {
+/** The same labels identify a clicked chip and its position in the gallery, even for identical files. */
+function attachedMedia(content: Content, replied: Replied | undefined, numbers: AttachmentNumbers): MediaItem[] {
   const { body, references } = splitReferences(textOf(content));
-  // A passage the user answers to may name pictures of its own.
-  const chips = [...withoutPassages(body, replied).matchAll(/\[Image #\d+\]/g)].map(([chip]) => chip);
-  return [
-    ...pictures(id, content, (index) => chips[index] ?? `[Image #${index + 1}]`, true),
-    ...references.filter(({ kind }) => kind !== "image").map(({ path }) => documentItem(path)),
-  ];
+  const images = imagesOf(content);
+  const numbered = numbers.assign(withoutPassages(body, replied), references, images.length);
+  const media = new Map<number, MediaItem>();
+  images.forEach(({ data, mimeType }, index) => {
+    const id = numbered.imageIds[index]!;
+    const key = chipText({ kind: "image", id });
+    const path = numbered.references.find((ref) => ref.kind === "image" && ref.id === id)?.path;
+    media.set(id, { kind: "picture", key, title: key, data, mimeType, attached: true, ...(path ? { path } : {}) });
+  });
+  for (const ref of numbered.references) {
+    if (media.has(ref.id)) continue;
+    const key = chipText(ref);
+    media.set(ref.id, documentItem(ref.path, `${key} ${displayName(ref.path)}`, key));
+  }
+  return [...media.keys()].sort((a, b) => a - b).map((id) => media.get(id)!);
 }
 
-function entryMedia(entry: SessionEntry, replied: Replied | undefined): MediaItem[] {
+function entryMedia(entry: SessionEntry, replied: Replied | undefined, numbers: AttachmentNumbers): MediaItem[] {
   if (entry.type === "custom_message") return pictures(entry.id, entry.content, () => entry.customType);
   if (entry.type !== "message") return [];
   const { message } = entry;
-  if (message.role === "user") return attachedMedia(entry.id, message.content, replied);
+  if (message.role === "user") return attachedMedia(message.content, replied, numbers);
   if (message.role === "assistant")
     return message.content.flatMap((block, index) =>
       block.type === "text" ? markdownMedia(`${entry.id}:${index}`, block.text) : [],
@@ -163,9 +171,10 @@ function entryMedia(entry: SessionEntry, replied: Replied | undefined): MediaIte
 /** Everything the session has shown, in order. An artifact stands once, where it was shown last. */
 export function sessionMedia(entries: readonly SessionEntry[]): MediaItem[] {
   const items = new Map<string, MediaItem>();
+  const numbers = new AttachmentNumbers();
   const known = new Map(entries.map((entry) => [entry.id, entry]));
   const session = { getEntry: (id: string) => known.get(id) };
-  for (const item of entries.flatMap((entry) => entryMedia(entry, repliedIn(session, entry)))) {
+  for (const item of entries.flatMap((entry) => entryMedia(entry, repliedIn(session, entry), numbers))) {
     const earlier = items.get(item.key);
     items.delete(item.key);
     const again = item.kind === "page" && earlier?.kind === "page";

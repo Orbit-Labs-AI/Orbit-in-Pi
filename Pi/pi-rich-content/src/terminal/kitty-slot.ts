@@ -12,6 +12,7 @@ interface Placement {
   height: number;
 }
 
+const PART_BYTES = 48 * 1024;
 const synchronized = (text: string): string => `\x1b[?2026h${text}\x1b[?2026l`;
 
 export class KittySlot {
@@ -22,7 +23,7 @@ export class KittySlot {
   readonly #lost: () => void;
   readonly #file: KittyFile | undefined;
   #command: { controls: string; data: string | Buffer } | undefined;
-  #writing: NodeJS.Immediate | undefined;
+  #writing: { next: NodeJS.Immediate; start: number } | undefined;
   #hidden = false;
   #missing = false;
   #virtual: string | undefined;
@@ -111,27 +112,39 @@ export class KittySlot {
     const start = performance.now();
     if (!this.#file?.send(controls, data)) {
       const inline = controls + ",q=2";
-      if (typeof data === "string") this.#output(synchronized(graphicsCommand(inline, data)));
-      else this.#part(inline, data, 0);
+      if (typeof data === "string" || data.length <= PART_BYTES) {
+        const png = typeof data === "string" ? data : data.toString("base64");
+        this.#output(synchronized(graphicsCommand(inline, png)));
+      } else {
+        // Neither a late file probe nor Pi clearing the previous placement may split a Kitty upload.
+        this.#file?.dispose();
+        this.#part(inline, data, 0);
+      }
     }
     return performance.now() - start;
   }
 
   // A TTY write on macOS is synchronous. Yield between complete groups of Kitty chunks on an inline connection.
   #part(controls: string, bytes: Buffer, start: number): void {
-    const end = start + 48 * 1024;
-    const more = end < bytes.length;
-    const part = graphicsCommand(controls, bytes.toString("base64", start, end), more);
-    this.#output(start || more ? part : synchronized(part));
-    this.#writing = more ? setImmediate(() => this.#part("", bytes, end)) : undefined;
-    if (start && !more) this.#lost();
+    const next = setImmediate(() => {
+      const end = start + PART_BYTES;
+      const more = end < bytes.length;
+      this.#output(graphicsCommand(controls, bytes.toString("base64", start, end), more));
+      if (more) this.#part("", bytes, end);
+      else {
+        this.#writing = undefined;
+        this.#lost();
+      }
+    });
+    this.#writing = { next, start };
   }
 
   #interrupt(): void {
     if (!this.#writing) return;
-    clearImmediate(this.#writing);
+    const { next, start } = this.#writing;
+    clearImmediate(next);
     this.#writing = undefined;
-    this.#output("\x1b_Gm=0,q=2;\x1b\\");
+    if (start) this.#output("\x1b_Gm=0,q=2;\x1b\\");
   }
 
   #output(text: string): void {

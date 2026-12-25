@@ -225,7 +225,8 @@ for (const mode of ["fullscreen", "regular"])
       const title = "Prompt " + index;
       ui.type(title + " $a+b$ ");
       paste(ui, file);
-      await ui.see((view) => view.includes(title) && view.includes("[Image #1] diagram.png"), "one draft chip");
+      const label = index === 1 ? "[Image #2]" : "[Image #1]";
+      await ui.see((view) => view.includes(title) && view.includes(label + " diagram.png"), "draft " + label);
       footerOnce(ui);
       if (width === 200) assert.match(ui.rows.join("\n"), /1 bg task/);
       ui.key("Enter");
@@ -233,13 +234,9 @@ for (const mode of ["fullscreen", "regular"])
         (view) => view.includes("Rendered " + (index + 1)) && view.includes("\u{10eeee}") && quiet(view),
         "formula and reply",
       );
-      assert.equal(
-        pi.model.requests
-          .findLast((request) => request.messages.at(-1).role === "user")
-          .messages.at(-1)
-          .content.filter((part) => part.type === "image_url").length,
-        1,
-      );
+      const sent = pi.model.requests.findLast((request) => request.messages.at(-1).role === "user").messages.at(-1);
+      assert.ok(textOf(sent).includes(label), "the model sees the same number across /reload and /new");
+      assert.equal(sent.content.filter((part) => part.type === "image_url").length, 1);
       footerOnce(ui);
       if (index === 1) {
         ui.send("/new");

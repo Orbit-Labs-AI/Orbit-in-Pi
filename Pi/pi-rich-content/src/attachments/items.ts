@@ -28,7 +28,7 @@ export function pictureItemOf({ id, data, path, ...facts }: NumberedPicture): At
     kind: "picture",
     key: label,
     label,
-    title: facts.name ?? label,
+    title: facts.name ? `${label} ${facts.name}` : label,
     data,
     mimeType: facts.mimeType,
     detail: describePicture(facts),
@@ -39,7 +39,7 @@ export function pictureItemOf({ id, data, path, ...facts }: NumberedPicture): At
 
 export function referenceItem({ path, ...chip }: Reference): AttachmentItem {
   const label = chipText(chip);
-  return { ...documentItem(path, displayName(path), `${label}:${path}`), label };
+  return { ...documentItem(path, `${label} ${displayName(path)}`, label), label };
 }
 
 export const itemOf = (item: ImageAttachment | FileAttachment): AttachmentItem =>

@@ -6,7 +6,7 @@ import { chipText, referenceLine, withoutReferences } from "../messages/chips.ts
 import { imagesOf, textOf, type Content } from "../messages/content.ts";
 import { imageSize } from "../pictures/fit-picture.ts";
 import { withPassages, type Quote, type WaitingQuote } from "../replies/quote.ts";
-import { REPLIED, repliedIn, saved } from "../replies/replied.ts";
+import { REPLIED, saved } from "../replies/replied.ts";
 import {
   isFile,
   isImage,
@@ -26,7 +26,7 @@ import { EditorChips } from "./prompt-editor.ts";
 import { PromptRecall } from "./recall.ts";
 import { sentPrompts } from "./sent.ts";
 import { AttachmentStore } from "./store.ts";
-import { attachmentsOf, itemsOf, SentChips } from "./transcript.ts";
+import { SentChips } from "./transcript.ts";
 import type { WorkingCopies } from "./working-copies.ts";
 
 /** A send waits this long at most for compression, then sends the pasted bytes. */
@@ -77,9 +77,13 @@ export class Attachments {
     const prompts = sentPrompts();
     const { draft } = prompts;
     prompts.draft = undefined;
+    this.#links = new ChipLinks(scope, options);
+    this.#sent = new SentChips({ scope, links: this.#links, pngs: this.#pngs });
+    this.#undo.add(() => this.#sent.dispose());
     const store = new AttachmentStore(
       {
         dimensions: imageSize,
+        lastNumber: () => this.#sent.lastNumber,
         maxBytes: () => settings.get("attachments.maxMB") * 1024 * 1024,
         files: () => settings.get("attachments.files"),
         compress: (item) => compressor.compress(item),
@@ -87,7 +91,6 @@ export class Attachments {
       draft && draft.session === scope.ctx.sessionManager.getSessionId() ? draft.entries : [],
     );
     this.#store = store;
-    this.#links = new ChipLinks(scope, options);
     this.#recall = new PromptRecall(scope, store, changed);
     this.widget = new DraftBar({ scope, pngs: this.#pngs, draft: () => this.#draft(scope.ctx.ui.getEditorText()) });
     this.#editor = new EditorChips({
@@ -98,8 +101,6 @@ export class Attachments {
       changed,
     });
     this.#undo.add(() => this.#editor.dispose());
-    this.#sent = new SentChips({ scope, links: this.#links, pngs: this.#pngs });
-    this.#undo.add(() => this.#sent.dispose());
     this.#undo.add(() => {
       this.widget.dispose();
       compressor.dispose();
@@ -112,18 +113,13 @@ export class Attachments {
     return this.#editor.ready ? stats : { ...stats, problem: "another extension owns the editor, or Pi changed it" };
   }
 
-  /** The draft's attachments, or else those of the latest message that has any. */
+  draftItems(): AttachmentItem[] {
+    return this.#store.active(this.#scope.ctx.ui.getEditorText()).filter(isFile).map(itemOf);
+  }
+
   items(): AttachmentItem[] {
-    const { ui, sessionManager } = this.#scope.ctx;
-    const draft = this.#store.active(ui.getEditorText()).filter(isFile).map(itemOf);
-    if (draft.length) return draft;
-    for (const entry of sessionManager.getBranch().toReversed()) {
-      if (entry.type !== "message" || entry.message.role !== "user") continue;
-      const { content } = entry.message;
-      const items = itemsOf(attachmentsOf(textOf(content), imagesOf(content), repliedIn(sessionManager, entry)));
-      if (items.length) return items;
-    }
-    return [];
+    const draft = this.draftItems();
+    return draft.length ? draft : this.#sent.latest();
   }
 
   /**

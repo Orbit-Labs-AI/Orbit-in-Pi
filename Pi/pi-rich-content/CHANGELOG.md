@@ -2,6 +2,12 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.2 — 2026-12-25
+
+- Attachments count up across messages, including after a reload or resume. Clicking a chip or thumbnail opens the session gallery at that attachment, with earlier files, pictures, artifacts and the current draft a step away. Repeated numbers in older chats are fixed for display without changing saved messages.
+- Switching from a small picture to a larger one no longer leaves the viewer blank when the terminal clears the previous picture during upload.
+- Wide screenshot previews keep more text detail within the same pixel budget. Small PNGs that fit are shown without resampling.
+
 ## 0.1.1 — 2026-12-25
 
 - **Viewer in a separate pane beside the chat.** In Rex (even outside fullscreen mode), tmux (with graphics passthrough), WezTerm and Kitty (with remote control), the viewer opens in its own terminal split beside the chat, or below it when narrower than 96 columns. Without a usable split, fullscreen Pi uses its built-in dock and plain terminals open a private Chrome window. Set `viewer.place` to choose directly; `/rich status` shows what was picked and why. The pane runs outside Pi, follows Pi's theme and keeps its state, waiting artifact and queued button presses across `/reload`. Resuming a saved session does not open the viewer; turning off Pi's **Show images** stops automatic opening while still letting `/rich view` or a file click open a private window on a local desktop; over SSH, `artifact` still reports pages to the model without opening a remote window.

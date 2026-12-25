@@ -253,12 +253,21 @@ test("a hidden or replaced photo cannot send late pixels, showing it again resum
   assert.match(hidden.stage.status(), /1600×800/);
 });
 
+test("a wide screenshot that fits the thumbnail budget keeps the original PNG", (t) => {
+  const cache = new PngCache(assert.fail);
+  t.after(() => cache.clear());
+  const data = png(960, 540).toString("base64");
+  assert.equal(cache.get(data, "image/png", assert.fail), data);
+});
+
 test("draft and sent previews never convert a whole large photo to a terminal PNG", async (t) => {
   const cache = new PngCache();
   t.after(() => cache.clear());
   for (const mime of ["image/jpeg", "image/png"]) {
     const data = (mime === "image/jpeg" ? jpeg() : panorama()).toString("base64");
     const shown = await until(() => cache.get(data, mime, () => {}), "the thumbnail");
-    assert.ok(size(Buffer.from(shown, "base64"))[0] <= 1024);
+    const [width, height] = size(Buffer.from(shown, "base64"));
+    assert.ok(width > 768 && width <= 1024, "a wide picture uses the extra width");
+    assert.ok(width * height <= 768 * 768, "the pixel budget stays the same");
   }
 });

@@ -36,7 +36,7 @@ test(
       view.includes("2 attachments") && view.includes("[PDF #1] report.pdf") && /\[Image #3\].*24×24/.test(view);
     await ui.see(both, "both live captions", 3000);
     ui.key("Up");
-    await ui.see((view) => view.split("Review [PDF #1] [Image #3]").length === 3, "up restores the draft");
+    await ui.see("Review [PDF #4] [Image #5]", "up restores the draft with fresh numbers");
     ui.key("Enter");
     await ui.see("Seen 2.");
     await ui.exit();
@@ -45,20 +45,20 @@ test(
     await again.see(both, "both resumed captions", 3000);
     again.key("Up");
     await again.see(
-      (view) => view.includes("click to view") && view.includes("Review [PDF #1] [Image #3]"),
+      (view) => view.includes("click to view") && view.includes("Review [PDF #6] [Image #7]"),
       "the resumed prompt returns",
       3000,
     );
     again.key("Enter");
     await again.see("Seen 3.");
     await again.exit();
-    for (const request of pi.model.requests) {
+    for (const [i, request] of pi.model.requests.entries()) {
       const { content } = request.messages.findLast((message) => message.role === "user");
       assert.deepEqual(
         content.map((part) => part.type),
         ["text", "image_url"],
       );
-      assert.ok(content[0].text.includes("[PDF #1: " + pdf + "]"));
+      assert.ok(content[0].text.includes(`[PDF #${[1, 4, 6][i]}: ${pdf}]`));
       assert.match(content[0].text, /Attached files stay/);
       assert.ok(content[1].image_url.url.endsWith(bytes.toString("base64")));
     }

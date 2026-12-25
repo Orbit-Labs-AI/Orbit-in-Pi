@@ -29,7 +29,17 @@ export class SessionViewer {
   #unseen: PageItem | undefined;
   #known: { leaf: string | null; latest: PageItem | undefined; items: readonly MediaItem[] } | undefined;
 
-  constructor(scope: SessionScope, display: (chat: ChatLink) => Display, quote: TakeQuote, waiting?: PageItem) {
+  readonly #draft: (() => readonly MediaItem[]) | undefined;
+  #combined: { saved: readonly MediaItem[]; text: string; items: readonly MediaItem[] } | undefined;
+
+  constructor(
+    scope: SessionScope,
+    display: (chat: ChatLink) => Display,
+    quote: TakeQuote,
+    waiting?: PageItem,
+    draft?: () => readonly MediaItem[],
+  ) {
+    this.#draft = draft;
     this.#scope = scope;
     this.#unseen = waiting;
     this.#outbox = new Outbox(scope, (text) => this.#display.notice(text));
@@ -96,7 +106,9 @@ export class SessionViewer {
     items: readonly MediaItem[],
     { by, start = items[0] }: { by: OpenedBy; start?: MediaItem | undefined },
   ): void | Promise<void> {
-    if (start) return this.#open(() => items, start, by);
+    if (!start) return;
+    const known = "label" in start && this.#items().some((item) => item.key === start.key);
+    return this.#open(known ? () => this.#items() : () => items, start, by);
   }
 
   /** A file the user clicked, wherever its link stood; one the session showed already is found among the rest. */
@@ -161,6 +173,19 @@ export class SessionViewer {
 
   /** Asked in every frame while the viewer is open, and as long as the session is where it was the answer stays. */
   #items(): readonly MediaItem[] {
+    const saved = this.#saved();
+    if (!this.#draft) return saved;
+    const text = this.#scope.ctx.ui.getEditorText();
+    if (this.#combined?.saved === saved && this.#combined.text === text) return this.#combined.items;
+    const draft = this.#draft();
+    const items = draft.length
+      ? [...saved, ...draft.filter((item) => !saved.some(({ key }) => key === item.key))]
+      : saved;
+    this.#combined = { saved, text, items };
+    return items;
+  }
+
+  #saved(): readonly MediaItem[] {
     const { sessionManager } = this.#scope.ctx;
     const leaf = sessionManager.getLeafId();
     const latest = this.#latest;

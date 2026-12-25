@@ -22,6 +22,7 @@ const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 interface AttachmentStoreOptions {
   dimensions?(base64: string, mime: string): ImageDimensions | undefined;
   maxBytes(): number;
+  lastNumber?(): number;
   /** Other files than images become chips too. */
   files(): boolean;
   compress?(item: ImageAttachment): Promise<void> | undefined;
@@ -111,25 +112,24 @@ export class AttachmentStore {
     return item && { ...item, id, ...(isImage(item) ? { mentioned: true } : {}) };
   }
 
-  /**
-   * Takes the attachments of an earlier prompt back and returns its text. A chip keeps its number unless another
-   * attachment has it, such as the unsent draft's or a queued prompt's. Then it gets a free one, also when its own
-   * attachment is gone: it would send the other one otherwise.
-   */
+  /** A recalled file is a new attachment. A missing chip must not take a draft or queued attachment with it. */
   restore(items: readonly Attachment[], text: string): { text: string; items: Attachment[] } {
     const chips = uniqueChips(text);
-    const taken = new Set([...this.#kept.keys(), ...chips.map(({ id }) => id)]);
+    const present = new Map(items.map((item) => [chipText(item), item]));
+    const taken = new Set(this.#kept.keys());
+    for (const chip of chips) if (chip.kind === "reply" || !present.has(chipText(chip))) taken.add(chip.id);
     const numbers = new Map<string, Chip>();
     const restored: Attachment[] = [];
+    let next = Math.max(this.#options.lastNumber?.() ?? 0, ...this.#kept.keys()) + 1;
     for (const chip of chips) {
+      const item = present.get(chipText(chip));
       let { id } = chip;
-      if (this.#kept.has(id)) {
-        id = 1;
-        while (taken.has(id)) id++;
+      if ((item && isFile(item)) || this.#kept.has(id)) {
+        while (taken.has(next)) next++;
+        id = next++;
       }
       taken.add(id);
       numbers.set(chipText(chip), { kind: chip.kind, id });
-      const item = items.find((known) => known.id === chip.id && known.kind === chip.kind);
       if (!item) continue;
       const copy = { ...item, id };
       this.#kept.set(id, { item: copy });
@@ -234,20 +234,17 @@ export class AttachmentStore {
   }
 
   #add<T extends Attachment>(item: T, draft: string): T {
-    const added = { ...item, id: this.#freeNumber(draft) };
+    const added = { ...item, id: this.#freeNumber(draft, isReply(item)) };
     this.#kept.set(added.id, { item: added });
     this.#evict(`${draft} ${chipText(added)}`);
     if (isImage(added)) this.#compress(added);
     return added;
   }
 
-  /**
-   * No number that something still stands for is given away: undo can bring a deleted chip back, and a queued prompt
-   * holds its own. They begin at 1 again once everything was sent.
-   */
-  #freeNumber(draft: string): number {
+  /** Undo and queued prompts still own their numbers. Replies are local to a prompt. */
+  #freeNumber(draft: string, reply: boolean): number {
     const written = new Set(chipsIn(draft).map(({ id }) => id));
-    let id = Math.max(0, ...this.#kept.keys()) + 1;
+    let id = Math.max(reply ? 0 : (this.#options.lastNumber?.() ?? 0), ...this.#kept.keys()) + 1;
     while (written.has(id)) id++;
     return id;
   }

@@ -115,15 +115,15 @@ test("↑ brings a prompt back with its replies, in this Pi and in one that resu
   const first = await send();
   assert.match(first, /^\[Reply #1\] to your answer:\n\n> It is \*\*positive\*\*\.\n\nwhy\?\n\[PDF #2\]\n\n\[PDF #2: /);
   key(UP);
-  assert.equal(editor.getText(), "[Reply #1] why?\n[PDF #2]");
-  assert.equal(await send(), first);
+  assert.equal(editor.getText(), "[Reply #1] why?\n[PDF #3]");
+  assert.equal(await send(), first.replaceAll("PDF #2", "PDF #3"));
   // Another process: it knows the prompt only as the session holds it, and Pi fills the history from there.
   sentPrompts().clear();
   editor.setText("");
   editor.addToHistory(first);
   key(UP);
-  assert.equal(editor.getText(), "[Reply #1] why?\n[PDF #2]");
-  assert.equal(await send(), first);
+  assert.equal(editor.getText(), "[Reply #1] why?\n[PDF #4]");
+  assert.equal(await send(), first.replaceAll("PDF #2", "PDF #4"));
   assert.deepEqual(notes, []);
 });
 

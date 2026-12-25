@@ -43,6 +43,25 @@ test("every picture of a session is found, named after its file where the text s
   assert.equal(new Set(items.map((item) => item.key)).size, items.length);
 });
 
+test("legacy numbers, repeated pixels and mentions do not collapse different attachments", () => {
+  const user = (...content) => entry({ role: "user", content });
+  const gallery = sessionMedia([
+    user(say("[Image #1]"), image("same")),
+    user(say("[Image #1] [Image #2]"), image("same"), image("third")),
+    user(say("What did [Image #90] show?")),
+    user(say("Compare [Image #1] with [Image #4]"), image("last")),
+  ]);
+  assert.deepEqual(
+    gallery.map(({ key, data }) => [key, data]),
+    [
+      ["[Image #1]", "same"],
+      ["[Image #2]", "same"],
+      ["[Image #3]", "third"],
+      ["[Image #4]", "last"],
+    ],
+  );
+});
+
 test("a picture beside a reply keeps its number, whatever the passage names", () => {
   const prompt = "[Reply #1] And [Image #2]?";
   const quotes = new Map([[1, { text: "As [Image #7] shows.", source: { kind: "answer", title: "your answer" } }]]);

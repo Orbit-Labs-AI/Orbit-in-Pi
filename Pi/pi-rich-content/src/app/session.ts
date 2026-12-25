@@ -213,7 +213,7 @@ export class RichSession {
   viewAttachments(): void {
     const items = this.attachments.items();
     if (items.length) this.view((viewer) => viewer.openItems(items, { by: "key" }));
-    else this.scope.notify("No attachments in the draft or the latest message.");
+    else this.scope.notify("No attachments in this session or the draft.");
   }
 
   async present(artifact: ArtifactPage, wants: { picture: boolean }): Promise<ArtifactReport> {
@@ -271,6 +271,7 @@ export class RichSession {
         {
           place: this.viewerPlace,
           measure: () => this.renderer?.measureCells(),
+          draft: () => this.attachments.draftItems(),
           quote: (quote, aside) => this.#quoted(quote, aside),
         },
         saved,

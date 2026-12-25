@@ -84,7 +84,7 @@ export function richCommands(host: CommandHost): Subcommand[] {
     ),
     inSession(
       "attachments",
-      "The attachments of the draft or the latest message",
+      "Open the session gallery at the draft or latest attachment",
       (session, argument) => {
         if (!argument) return session.viewAttachments();
         session.attachments.clear();

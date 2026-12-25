@@ -2,6 +2,14 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.3 — 2026-12-25
+
+### Pi Rich Content 0.1.2
+
+- Attachments count up across messages, including after a reload or resume. Clicking a chip or thumbnail opens the session gallery at that attachment, with earlier files, pictures, artifacts and the current draft a step away. Repeated numbers in older chats are fixed for display without changing saved messages.
+- Switching from a small picture to a larger one no longer leaves the viewer blank when the terminal clears the previous picture during upload.
+- Wide screenshot previews keep more text detail within the same pixel budget. Small PNGs that fit are shown without resampling.
+
 ## 0.1.2 — 2026-12-25
 
 ### Pi Rich Content 0.1.1

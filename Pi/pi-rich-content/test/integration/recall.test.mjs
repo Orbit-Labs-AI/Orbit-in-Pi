@@ -49,6 +49,7 @@ function fixture(t, { wide = false } = {}) {
       return scope.settings;
     },
     go: (id) => attachments.goingBack(id),
+    clear: () => attachments.clear(),
     chips: () => attachments.items().map((item) => item.detail),
     items: () => attachments.items(),
     guard: (path) => new WorkingCopies(ctx, dir).guard({ toolName: "edit", input: { path } }),
@@ -100,6 +101,29 @@ function fixture(t, { wide = false } = {}) {
   };
 }
 
+test("attachment numbers continue after delivery, reload, clearing drafts and resume, but not in a new session", async (t) => {
+  const f = fixture(t);
+  f.paste("a.png");
+  assert.equal((await f.send()).text, "[Image #1]");
+  f.clear();
+  f.type("Just refer to [Image #99] in prose.");
+  await f.send();
+  f.paste("report.pdf");
+  f.paste("b.png");
+  assert.equal(f.editor.getText().trim(), "[PDF #2] [Image #3]");
+  f.replace(f.session, true);
+  const second = await f.send();
+  assert.match(second.text, /^\[PDF #2\] \[Image #3\]\n\n\[PDF #2: /);
+  assert.deepEqual(second.pictures, ["b.png"]);
+  f.replace(f.session);
+  sentPrompts().clear();
+  f.paste("a.png");
+  assert.equal((await f.send()).text, "[Image #4]");
+  f.replace();
+  f.paste("a.png");
+  assert.equal(f.editor.getText().trim(), "[Image #1]");
+});
+
 test("a prompt taken back with ↑ sends its file and picture again, and a chip never brings another prompt's", async (t) => {
   const f = fixture(t);
   f.paste("report.pdf");
@@ -110,20 +134,20 @@ test("a prompt taken back with ↑ sends its file and picture again, and a chip 
   f.type("and this");
   await f.send();
   f.key(UP);
-  assert.equal(f.editor.getText(), "[Image #1] and this");
+  assert.equal(f.editor.getText(), "[Image #4] and this");
   f.key(UP);
-  assert.equal(f.editor.getText(), "[PDF #1] [Image #2] compare");
+  assert.equal(f.editor.getText(), "[PDF #4] [Image #5] compare");
   f.type("Now ");
   const again = await f.send();
-  assert.equal(again.text, `Now ${first.text}`);
+  assert.equal(again.text, `Now ${first.text.replaceAll("PDF #1", "PDF #4").replace("Image #2", "Image #5")}`);
   assert.deepEqual(again.pictures, ["a.png"]);
   // An unsent draft keeps its own chips while the history is browsed.
   f.paste("c.png");
   f.type("draft");
   f.key(HOME, UP, UP);
-  assert.equal(f.editor.getText(), "[Image #2] and this", "the number that the draft uses is not given twice");
+  assert.equal(f.editor.getText(), "[Image #7] and this", "the number that the draft uses is not given twice");
   f.key(DOWN, DOWN);
-  assert.equal(f.editor.getText(), "[Image #1] draft");
+  assert.equal(f.editor.getText(), "[Image #6] draft");
   assert.deepEqual((await f.send()).pictures, ["c.png"]);
   // The same words with another picture: the history holds the latest.
   f.paste("a.png");
@@ -168,9 +192,12 @@ test("/tree and /fork bring the pictures of exactly the message gone back to, an
   f.editor.setText("");
   f.editor.addToHistory(last.text);
   f.key(UP);
-  assert.equal(f.editor.getText(), "[PDF #1] [Image #2] summary");
+  assert.equal(f.editor.getText(), "[PDF #3] [Image #4] summary");
   const resumed = await f.send();
-  assert.deepEqual([resumed.text, resumed.pictures], [last.text, ["c.png"]]);
+  assert.deepEqual(
+    [resumed.text, resumed.pictures],
+    [last.text.replaceAll("PDF #1", "PDF #3").replace("Image #2", "Image #4"), ["c.png"]],
+  );
   assert.deepEqual(f.notes, []);
 });
 
@@ -211,7 +238,7 @@ test("leaving history restores the draft that /tree brought back", async (t) => 
   f.go(first.id);
   f.editor.setText(first.text);
   f.key(HOME, UP, DOWN);
-  assert.equal(f.editor.getText(), first.text);
+  assert.equal(f.editor.getText(), "[Image #3] draft");
   assert.deepEqual((await f.send()).pictures, ["a.png"]);
 });
 
@@ -235,7 +262,7 @@ test("identical pixels do not swap file paths in sent labels or when going back 
   f.go(first.id);
   f.editor.setText(first.text);
   f.settings.set("attachments.sendImages", false);
-  assert.ok((await f.send()).text.includes("[Image #1: " + join(f.dir, "a.png") + "]"));
+  assert.ok((await f.send()).text.includes("[Image #5: " + join(f.dir, "a.png") + "]"));
 });
 
 test("a new paragraph beginning in brackets is not a file reference to an earlier prompt", async (t) => {
@@ -248,7 +275,7 @@ test("a new paragraph beginning in brackets is not a file reference to an earlie
   f.editor.setText(f.editor.getText() + "\n\n[second paragraph]");
   await f.send();
   f.key(UP, UP);
-  assert.equal(f.editor.getText(), "[Image #1] compare");
+  assert.equal(f.editor.getText(), "[Image #3] compare");
   assert.deepEqual((await f.send()).pictures, ["a.png"]);
 });
 
@@ -268,8 +295,8 @@ test("what cannot be brought back is named before the prompt goes out", async (t
   f.key(UP);
   f.settings.set("attachments.sendImages", false);
   f.notes.length = 0;
-  assert.equal((await f.send()).text, "[Image #1] look");
-  assert.deepEqual(f.notes, ["[Image #1] cannot be sent as a path: this picture has no file here."]);
+  assert.equal((await f.send()).text, "[Image #2] look");
+  assert.deepEqual(f.notes, ["[Image #2] cannot be sent as a path: this picture has no file here."]);
 });
 
 test("a chip without its attachment never takes the one of another draft", async (t) => {
@@ -291,7 +318,7 @@ test("a prompt that waits for the end of a compaction can be taken back with its
   f.options.idle = false;
   f.paste("a.png");
   f.type("look");
-  assert.equal(f.queue(), "[Image #1] look");
+  assert.equal(f.queue(), "[Image #2] look");
   f.key(UP);
   f.type("Again: ");
   assert.deepEqual((await f.send()).pictures, ["a.png"]);
@@ -375,10 +402,14 @@ test("an older session without a working-copy note restores both attachments and
   assert.equal(media.find((item) => item.kind === "picture").data, png);
   f.editor.addToHistory(text);
   f.key(UP);
-  assert.equal(f.editor.getText(), "Compare [PDF #1] [Image #2]");
+  assert.equal(f.editor.getText(), "Compare [PDF #3] [Image #4]");
   const sent = await f.send();
   assert.deepEqual(sent.pictures, ["a.png"]);
-  assert.ok(sent.text.startsWith(text + "\n[Attached files stay"));
+  assert.ok(
+    sent.text.startsWith(
+      text.replaceAll("PDF #1", "PDF #3").replace("Image #2", "Image #4") + "\n[Attached files stay",
+    ),
+  );
   assert.ok(f.guard("report.pdf")?.block);
 });
 
@@ -391,26 +422,30 @@ test("tree and fork restore a mixed message with a missing chip number, includin
   f.type("compare");
   const first = await f.send();
   assert.match(first.text, /^\[PDF #1\] \[Image #3\] compare/);
-  const verify = () => {
+  const verify = (doc, picture) => {
     const latest = f.items();
-    assert.deepEqual(latest.map((item) => item.label).sort(), ["[Image #3]", "[PDF #1]"]);
-    assert.equal(latest.find((item) => item.label === "[PDF #1]").path, join(f.dir, "report.pdf"));
-    assert.equal(latest.find((item) => item.label === "[Image #3]").data, noisePng(4, 4).toString("base64"));
+    const pdf = `[PDF #${doc}]`;
+    assert.deepEqual(latest.map((item) => item.label).sort(), [`[Image #${picture}]`, pdf]);
+    assert.equal(latest.find((item) => item.label === pdf).path, join(f.dir, "report.pdf"));
+    assert.equal(latest.find((item) => item.label !== pdf).data, noisePng(4, 4).toString("base64"));
     assert.ok(f.guard("report.pdf")?.block);
     assert.equal(f.guard("other.pdf"), undefined);
   };
-  verify();
+  verify(1, 3);
   f.replace(f.session);
   sentPrompts().clear();
-  verify();
-  for (const fork of [false, true]) {
+  verify(1, 3);
+  for (const [fork, doc, picture] of [
+    [false, 4, 5],
+    [true, 1, 2],
+  ]) {
     f.go(first.id);
     if (fork) f.replace();
     f.editor.setText(first.text);
-    assert.equal(f.editor.getText(), "[PDF #1] [Image #3] compare");
+    assert.equal(f.editor.getText(), `[PDF #${doc}] [Image #${picture}] compare`);
     const next = await f.send();
     assert.deepEqual(next.pictures, ["a.png"]);
-    assert.ok(next.text.includes("[PDF #1: " + join(f.dir, "report.pdf") + "]"));
-    verify();
+    assert.ok(next.text.includes(`[PDF #${doc}: ${join(f.dir, "report.pdf")}]`));
+    verify(doc, picture);
   }
 });

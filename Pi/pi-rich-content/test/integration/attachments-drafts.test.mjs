@@ -121,6 +121,43 @@ test("a repeated path belongs to the clicked caption's group, not the last group
   ]);
 });
 
+test("a resumed chat gives duplicate old chips distinct captions and click targets without rewriting history", (t) => {
+  const first = noisePng(8, 8).toString("base64");
+  const second = noisePng(9, 9).toString("base64");
+  const entries = [first, second].map((data, index) => ({
+    type: "message",
+    id: String(index),
+    message: {
+      role: "user",
+      content: [
+        { type: "text", text: "[Image #1]" },
+        { type: "image", data, mimeType: "image/png" },
+      ],
+    },
+  }));
+  const clicked = [];
+  const { attachments, paste, editor } = fixture(t, {
+    context: { sessionManager: { getEntry: (id) => entries[Number(id)], getBranch: () => entries } },
+    open: (_items, item) => clicked.push([item.key, item.data]),
+  });
+  for (const i of [1, 0]) {
+    const message = new sdk.UserMessageComponent("[Image #1]", undefined, 1, [], String(i));
+    const label = "[Image #" + (i + 1) + "]";
+    const rows = message.render(140).filter((row) => tui.stripTerminalSequences(row).includes(label));
+    assert.equal(rows.length, 2);
+    const at = tui.stripTerminalSequences(rows[0]).indexOf(label);
+    assert.ok(attachments.openLink(tui.getOsc8LinkAtColumn(rows[0], at), false));
+    assert.equal(entries[i].message.content[0].text, "[Image #1]");
+  }
+  assert.deepEqual(clicked, [
+    ["[Image #2]", second],
+    ["[Image #1]", first],
+  ]);
+  assert.equal(attachments.items()[0].key, "[Image #2]");
+  paste("photo.png");
+  assert.equal(editor.getText().trim(), "[Image #3]");
+});
+
 test("unchanged draft rows do not stat every file again on every frame", (t) => {
   const { dir, editor, attachments, paste } = fixture(t);
   const names = Array.from({ length: 16 }, (_, i) => `item${i}.pdf`);

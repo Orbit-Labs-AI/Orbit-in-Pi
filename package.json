@@ -1,6 +1,6 @@
 {
   "name": "@orbit-labs-ai/orbit-in-pi",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "publishConfig": {
     "access": "public",
