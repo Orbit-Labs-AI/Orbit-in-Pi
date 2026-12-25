@@ -4,6 +4,7 @@ import {
   defineTool,
   withFileMutationQueue,
   type ExtensionContext,
+  type MessageUpdateEvent,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { getCapabilities, hyperlink, Text } from "@earendil-works/pi-tui";
@@ -25,8 +26,10 @@ import { artifactFile, freeTitle, saveArtifact, shownFile } from "./store.ts";
 
 interface ArtifactToolHost {
   readonly agentDir: string;
-  /** How the user opens an artifact: a shortcut, and a click if the transcript shows a picture of it. */
+  /** How the user opens an artifact that waits: a shortcut, and a click if the transcript shows a picture of it. */
   opening(picture: boolean): string;
+  /** The line below an artifact in the transcript, on how to see it again. */
+  returning(picture: boolean): string;
   present(artifact: ArtifactPage, wants: { picture: boolean }): Promise<ArtifactReport>;
   pictures(): boolean;
   online(): boolean;
@@ -68,6 +71,21 @@ async function unlessAborted<T>(run: () => Promise<T>, signal: AbortSignal | und
   } finally {
     signal.removeEventListener("abort", stop);
   }
+}
+
+/** Pi also renders past calls with incomplete arguments. Only a live tool stream can start a viewer. */
+export function artifactStream(prepare: (generated: boolean) => void) {
+  let warming: string | undefined;
+  return (event: MessageUpdateEvent["assistantMessageEvent"]): void => {
+    if (event.type === "start") warming = undefined;
+    if (event.type !== "toolcall_start" && event.type !== "toolcall_delta" && event.type !== "toolcall_end") return;
+    const call = event.type === "toolcall_end" ? event.toolCall : event.partial.content[event.contentIndex];
+    if (call?.type !== "toolCall" || call.name !== ARTIFACT_TOOL || warming === call.id) return;
+    const generated = typeof call.arguments.html === "string";
+    if (!generated && typeof call.arguments.path !== "string") return;
+    warming = call.id;
+    prepare(generated);
+  };
 }
 
 /** The tool a model shows pages with. Only the model can call it: a script would have to quote a whole page in JavaScript. */
@@ -149,8 +167,8 @@ export function artifactTool(
         line.setText(theme.fg("toolOutput", plainText(said)));
         return line;
       }
-      const opening = host.opening(content.some((block) => block.type === "image"));
-      const { name, size, hint, problem } = resultLines(details, opening);
+      const hint = host.returning(content.some((block) => block.type === "image"));
+      const { name, size, problem } = resultLines(details);
       const url = getCapabilities().hyperlinks ? clickTarget(details.path) : undefined;
       const file = theme.fg("muted", `${url ? hyperlink(name, url) : name} · ${size}`);
       line.setText(`${file}\n${problem ? theme.fg("warning", problem) : theme.fg("dim", hint)}`);

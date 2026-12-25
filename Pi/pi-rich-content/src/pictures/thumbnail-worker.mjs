@@ -1,6 +1,7 @@
 import { parentPort } from "node:worker_threads";
 import { Resvg } from "@resvg/resvg-js";
 import { boundedRaster, RASTER_LIMITS, straightAlpha } from "./raster.mjs";
+import { answer, isBatch } from "./worker-messages.mjs";
 
 const MAX_BYTES = RASTER_LIMITS.bytes;
 const MAX_BASE64 = 4 * Math.ceil(MAX_BYTES / 3);
@@ -54,12 +55,17 @@ function thumbnail(request) {
   return { columns: widthPx, rows: Math.ceil(heightPx / 2), widthPx, heightPx, pixels };
 }
 
-parentPort?.on("message", ({ id, request }) => {
+parentPort?.on("message", (message) => {
+  if (!isBatch(message) || message.requests.length !== 1) return;
+  const {
+    id,
+    requests: [request],
+  } = message;
   try {
     const result = thumbnail(request);
-    parentPort.postMessage({ id, result }, [result.pixels.buffer]);
+    parentPort.postMessage(answer(id, 0, [{ result }]), [result.pixels.buffer]);
   } catch {
     // Never forward decoder diagnostics, source bytes, paths, or URLs.
-    parentPort.postMessage({ id });
+    parentPort.postMessage(answer(id, 0, [{}]));
   }
 });

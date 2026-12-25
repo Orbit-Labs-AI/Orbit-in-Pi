@@ -3,14 +3,15 @@ import { clickTarget } from "../files/open.ts";
 import { modifierHeld } from "../host/link-clicks.ts";
 import type { SessionScope } from "../host/scope.ts";
 import { chipText, replaceChips } from "../messages/chips.ts";
-import type { AttachmentItem } from "./items.ts";
+import type { Quote } from "../replies/quote.ts";
+import type { AttachmentItem, ChipTarget } from "./items.ts";
 
-/** Shows one of some attachments beside the chat; from there the others can be reached. */
-export type OpenItems = (items: readonly AttachmentItem[], start: AttachmentItem) => void;
-
-interface ChipTarget {
-  readonly label: string;
-  readonly path?: string | undefined;
+/** What a click on a chip does. */
+export interface ChipActions {
+  /** Shows one of some attachments beside the chat; from there the others can be reached. */
+  open(items: readonly AttachmentItem[], start: AttachmentItem): void;
+  /** Shows a passage where it stands. */
+  show(quote: Quote): void;
 }
 
 /** Marks an address as one of ours; the system opens a file without looking at this part. */
@@ -31,11 +32,13 @@ export class ChipGroup {
     this.#id = id;
   }
 
-  /** `items` makes what the viewer shows, in the order of the targets, once somebody clicks. */
+  /** `items` makes what the viewer shows of the files among the targets, once somebody clicks. */
   set(targets: readonly ChipTarget[], items: () => readonly AttachmentItem[]): this {
     this.#items = items;
-    const same = (target: ChipTarget, index: number): boolean =>
-      target.label === this.#targets[index]?.label && target.path === this.#targets[index]?.path;
+    const same = ({ label, path, quote }: ChipTarget, index: number): boolean => {
+      const last = this.#targets[index];
+      return label === last?.label && path === last.path && quote === last.quote;
+    };
     if (targets.length === this.#targets.length && targets.every(same)) return this;
     this.#targets = targets;
     this.#last = undefined;
@@ -62,11 +65,15 @@ export class ChipGroup {
   }
 
   open(index: number, outside = modifierHeld()): void {
-    const items = this.#items();
-    const path = this.#targets[index]?.path;
-    const item = items[index];
-    if (outside && path) this.#links.openOutside(path);
-    else if (item) this.#links.show(items, item);
+    const { label, path, quote } = this.#targets[index] ?? {};
+    const { actions } = this.#links;
+    if (quote) actions.show(quote);
+    else if (outside && path) this.#links.openOutside(path);
+    else {
+      const items = this.#items();
+      const item = items.find((other) => other.label === label);
+      if (item) actions.open(items, item);
+    }
   }
 }
 
@@ -75,15 +82,15 @@ export class ChipGroup {
  * shows the attachment beside the chat, Command+click opens the file itself in the user's application.
  */
 export class ChipLinks {
-  readonly show: OpenItems;
+  readonly actions: ChipActions;
   readonly #scope: SessionScope;
   readonly #groups = new Map<string, ChipGroup>();
   /** The addresses of files the system may open; undefined for those it must not. */
   readonly #addresses = new Map<string, string | undefined>();
 
-  constructor(scope: SessionScope, open: OpenItems) {
+  constructor(scope: SessionScope, actions: ChipActions) {
     this.#scope = scope;
-    this.show = open;
+    this.actions = actions;
   }
 
   /** The group of a message or the draft, the same for each time it is drawn. */

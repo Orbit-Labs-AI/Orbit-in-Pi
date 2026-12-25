@@ -4,14 +4,16 @@ import {
   getCellDimensions,
   Image,
   truncateToWidth,
+  visibleWidth,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { SessionScope } from "../host/scope.ts";
-import { formatKey } from "../kit/keys.ts";
+import { command } from "../identity.ts";
 import { chipText } from "../messages/chips.ts";
-import { isImage, type Attachment, type ImageAttachment } from "./attachment.ts";
+import { imageSize } from "../pictures/fit-picture.ts";
+import { isImage, isReply, type Attachment, type ImageAttachment } from "./attachment.ts";
 import type { ChipGroup } from "./chip-links.ts";
 import { describeAttachment } from "./describe.ts";
 import type { PngCache } from "./png-cache.ts";
@@ -85,19 +87,24 @@ export class DraftBar implements Component {
     const { theme } = this.#options.scope.ctx.ui;
     const label = chipText(item);
     const linked = group?.link(theme.fg("accent", label), label) ?? label;
-    const hint = first ? theme.fg("dim", `  · ${this.#hint()}`) : "";
-    return truncateToWidth(` ${linked} ${theme.fg("muted", describeAttachment(item))}${hint}`, width, "…");
+    const line = ` ${linked} ${theme.fg("muted", describeAttachment(item))}`;
+    const hint = first ? this.#hint(item) : "";
+    const whole = hint ? line + theme.fg("dim", `  · ${hint}`) : line;
+    // The rest of a passage says more than the hint.
+    return truncateToWidth(isReply(item) && visibleWidth(whole) > width ? line : whole, width, "…");
   }
 
-  #hint(): string {
-    const { settings, surface } = this.#options.scope;
-    const key = settings.get("keys.attachments");
+  #hint(item: Attachment): string {
+    const { scope } = this.#options;
+    const { surface } = scope;
+    if (isReply(item)) return surface.fullscreen ? "click to view" : "";
+    const key = scope.shortcut("keys.attachments") || command("attachments");
     const outside = process.platform === "darwin" ? "⌘-click" : "Ctrl+click";
     const ways = [
-      ...(surface.fullscreen ? ["click to view"] : key ? [`${formatKey(key)} to view`] : []),
+      surface.fullscreen ? "click to view" : `${key} to view`,
       ...(getCapabilities().hyperlinks ? [`${outside} opens the app`] : []),
     ];
-    return ways.join(", ") || "attached";
+    return ways.join(", ");
   }
 
   #picture(item: ImageAttachment, width: number, rows: number): string[] {
@@ -115,7 +122,16 @@ export class DraftBar implements Component {
       if (known) this.#delete(item.id, known.image);
       const look = { fallbackColor: (text: string) => theme.fg("dim", text) };
       const size = { maxWidthCells: columns, maxHeightCells: rows, filename: item.name };
-      known = { key, image: new Image(data, kitty ? "image/png" : item.mimeType, look, size, item.dimensions) };
+      known = {
+        key,
+        image: new Image(
+          data,
+          kitty ? "image/png" : item.mimeType,
+          look,
+          size,
+          kitty ? imageSize(data, "image/png") : item.dimensions,
+        ),
+      };
       this.#thumbnails.set(item.id, known);
     }
     return [...known.image.render(width)];

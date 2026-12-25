@@ -2,9 +2,9 @@
 import { FULL, split } from "../../../scripts/pi/figures/grid.mjs";
 
 const CHAT = 58;
-/** Where the viewer begins, the page in it, and what is written on the page. */
+/** Where the separate viewer pane begins, the page in it, and what is written on the page. */
 const VIEWER = 380;
-const PAPER = { x: 412, y: 196, width: 364 };
+const PAPER = { x: 412, y: 194, width: 364 };
 const TEXT = { x: 440, right: 700 };
 const REVENUE = [
   { name: { en: "North", zh: "北区" }, values: [4.3, 5.1, 6.2, 7.4], first: true },
@@ -12,41 +12,51 @@ const REVENUE = [
   { name: { en: "South", zh: "南区" }, values: [2.4, 2.9, 3.0, 3.3] },
 ];
 /** Millions of euros on the axis of the chart. */
-const revenueY = (value) => 410 - value * 12;
+const revenueY = (value) => 398 - value * 11;
 
-function chat({ card, chip, pal, pointer, text }) {
+function chat({ card, chip, pal, pointer, rule, text }) {
   const file = (cy, value, name) => [
     chip({ x: CHAT, cy, value }),
     text({ x: 156, cy, value: name, size: 13, color: pal.muted }),
   ];
   return [
-    card({ x: 44, y: 152, width: 324, height: 112, radius: 8, tone: "well" }),
+    text({ x: 46, cy: 158, value: "pi", size: 13, mono: true, bold: true, color: pal.ink }),
+    text({
+      x: VIEWER - 14,
+      cy: 158,
+      value: { en: "regular or fullscreen", zh: "常规或全屏" },
+      size: 12,
+      color: pal.muted,
+      anchor: "end",
+    }),
+    rule({ from: [33, 176], to: [VIEWER, 176] }),
+    card({ x: 44, y: 188, width: 324, height: 108, radius: 8, tone: "well" }),
     text({
       x: CHAT,
-      cy: 174,
+      cy: 210,
       value: { en: "Does the report match the sheet?", zh: "报告和表格里的数字一致吗？" },
       color: pal.ink,
     }),
-    file(206, "[Word #1]", "annual-report.docx"),
-    file(238, "[Sheet #2]", "revenue.xlsx"),
-    pointer({ x: 129, y: 212 }),
+    file(242, "[Word #1]", "annual-report.docx"),
+    file(274, "[Sheet #2]", "revenue.xlsx"),
+    pointer({ x: 129, y: 248 }),
     text({
       x: CHAT,
-      cy: 296,
+      cy: 324,
       value: { en: "Two of the three claims hold. The", zh: "三条结论里有两条成立，第三条的" },
     }),
     text({
       x: CHAT,
-      cy: 318,
+      cy: 346,
       value: [
         { en: "third is explained in ", zh: "依据在 " },
         { value: "summary.pdf", size: 13, mono: true, color: pal.accent },
         { en: ".", zh: " 里。" },
       ],
     }),
-    card({ x: 44, y: 372, width: 324, height: 40, radius: 8 }),
-    chip({ x: 52, cy: 392, value: "[PDF #1]" }),
-    text({ x: 136, cy: 392, value: { en: "Check appendix 2", zh: "检查附录二" }, color: pal.ink }),
+    card({ x: 44, y: 392, width: 324, height: 40, radius: 8 }),
+    chip({ x: 52, cy: 412, value: "[PDF #1]" }),
+    text({ x: 136, cy: 412, value: { en: "Check appendix 2", zh: "检查附录二" }, color: pal.ink }),
   ];
 }
 
@@ -73,16 +83,16 @@ function chart({ dot, pal, rule, text }) {
 }
 
 function page(parts) {
-  const { pal, text } = parts;
+  const { pal, rule, text } = parts;
   const { width, x, y } = PAPER;
   return [
     text({ x: 396, cy: 158, value: "annual-report.docx", size: 13, mono: true, bold: true, color: pal.ink }),
-    text({ x: 792, cy: 158, value: "‹ 1/2 ›   Full   Open   Close", size: 13, color: pal.muted, anchor: "end" }),
-    `<path d="M${VIEWER} 176H807.5V416q0 11.5-11.5 11.5H${VIEWER}z" fill="${pal.well}"/>`,
-    `<path d="M${x} 427.5V${y + 6}q0-6 6-6h${width - 12}q6 0 6 6V427.5" fill="${pal.card}" stroke="${pal.line}"/>`,
+    text({ x: 794, cy: 158, value: "‹ 1/2 ›  Reload  Open  Close", size: 12.5, color: pal.muted, anchor: "end" }),
+    `<rect x="${VIEWER}" y="176" width="${807.5 - VIEWER}" height="242" fill="${pal.well}"/>`,
+    `<path d="M${x} 418V${y + 6}q0-6 6-6h${width - 12}q6 0 6 6V418" fill="${pal.card}" stroke="${pal.line}"/>`,
     text({
       x: TEXT.x,
-      cy: 226,
+      cy: 222,
       value: { en: "Harbor Coffee: the year in numbers", zh: "港湾咖啡：这一年的数字" },
       size: 16,
       bold: true,
@@ -90,36 +100,39 @@ function page(parts) {
     }),
     text({
       x: TEXT.x,
-      cy: 251,
+      cy: 247,
       value: { en: "Revenue grew in every region.", zh: "每个地区的收入都有增长。" },
       size: 13,
     }),
     text({
       x: TEXT.x,
-      cy: 290,
+      cy: 284,
       value: { en: "Revenue by region, million euros", zh: "各地区收入，百万欧元" },
       size: 13,
       color: pal.muted,
     }),
     chart(parts),
+    rule({ from: [VIEWER, 418], to: [807, 418] }),
+    text({ x: 396, cy: 433, value: "harbor/annual-report.docx", size: 12, mono: true, color: pal.muted }),
+    text({ x: 794, cy: 433, value: "Esc back to the chat", size: 12, color: pal.muted, anchor: "end" }),
   ];
 }
 
 function viewer(parts) {
   const { arrow, key, pal, rule, text, windowFrame } = parts;
-  const note = (x, value) => text({ x, cy: 458, value, size: 13, color: pal.muted });
+  const note = (x, value) => text({ x, cy: 478, value, size: 13, color: pal.muted });
   return [
-    windowFrame({ x: 32, y: 104, width: 776, height: 324, title: "pi" }),
+    windowFrame({ x: 32, y: 104, width: 776, height: 344, title: "Rex" }),
     chat(parts),
     page(parts),
-    rule({ from: [VIEWER, 140], to: [VIEWER, 427] }),
+    rule({ from: [VIEWER, 140], to: [VIEWER, 447], color: pal.lineStrong, width: 1.5 }),
     rule({ from: [VIEWER, 176], to: [807, 176] }),
-    arrow({ from: [288, 206], to: [404, 206], color: pal.solid }),
-    key({ x: 32, cy: 458, value: "⌘" }),
-    note(66, { en: "and a click open the file in its default app", zh: "加单击，用系统默认的应用打开" }),
-    note(PAPER.x, {
-      en: "PDF, Word, Excel, PowerPoint, Markdown, code, media",
-      zh: "PDF、Word、Excel、PowerPoint、Markdown、代码、影音",
+    arrow({ from: [288, 242], to: [404, 242], color: pal.solid }),
+    key({ x: 32, cy: 478, value: "⌘" }),
+    note(66, { en: "and a click open the file in its default app", zh: "加单击，用默认应用打开" }),
+    note(VIEWER, {
+      en: "PDF, Office, CSV, SQLite, Parquet, notebooks, diffs, code, media",
+      zh: "PDF、Office、CSV、SQLite、Parquet、笔记本、补丁、代码、影音",
     }),
   ];
 }
@@ -210,14 +223,14 @@ function attachments({ arrow, card, chip, pal, rule, text, textBox }) {
 export const figures = [
   {
     id: "viewer",
-    height: 490,
+    height: 508,
     title: {
-      en: "Click any attachment or linked document to read it beside the chat",
-      zh: "点击附件标签或回答里的文档链接，直接在对话旁打开阅读",
+      en: "Click an attachment or link to open it in a viewer pane beside the chat",
+      zh: "点一下附件或文档链接，在对话旁单独开窗格查看",
     },
     subtitle: {
-      en: "The viewer reads the file where it lies and follows its changes",
-      zh: "查看器直接读取原文件，文件改动后内容跟着更新",
+      en: "Splits in Rex, tmux, WezTerm or Kitty; falls back to Pi's dock or a private Chrome window",
+      zh: "在 Rex、tmux、WezTerm 或 Kitty 里独立分屏；无法分屏时自动改用 Pi 内部停靠或独立浏览器窗口",
     },
     render: viewer,
   },

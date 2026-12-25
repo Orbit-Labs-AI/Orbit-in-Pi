@@ -1,9 +1,18 @@
 import type { Chrome, Params } from "./chrome.ts";
 import type { PageListeners } from "./page-events.ts";
+import { DRAWN, EXTENT } from "./page-script.ts";
+import { topOfPng } from "./png.ts";
 
+/** A page that does not answer for this long is stuck in a script. */
+export const HANG_MS = 5000;
 const EVALUATE_MS = 4000;
+const READER_MS = 20_000;
+const PICTURE_MS = 4000;
+const MIN_PICTURE = 120;
+/** Whether a command failed because the page never got to it. */
+export const unanswered = (error: unknown): boolean => /did not answer/.test(String(error));
 /** Our own scripts run in a world of their own, where nothing the page's scripts redefined applies. */
-const WORLD = "pi";
+export const WORLD = "pi";
 
 /**
  * The DevTools commands for one page. While the page waits for an answer to its `confirm()` it does nothing else:
@@ -15,6 +24,8 @@ export class PageSession {
   readonly #session: string;
   #waiting: { readonly over: Promise<void>; readonly end: () => void } | undefined;
   #ended: string | undefined;
+  #loading: ((loaded: boolean) => void) | undefined;
+  #drawn: Promise<unknown> | undefined;
 
   private constructor(chrome: Chrome, target: string, session: string) {
     this.#chrome = chrome;
@@ -24,19 +35,21 @@ export class PageSession {
 
   /** A window of its own: a tab behind another one is hidden, and Chrome draws no pictures of it. */
   static async open(chrome: Chrome): Promise<PageSession> {
-    const window = { url: "about:blank", newWindow: true };
-    const { targetId } = await chrome.call<{ targetId: string }>("Target.createTarget", window);
-    const attached = { targetId, flatten: true };
-    const { sessionId } = await chrome.call<{ sessionId: string }>("Target.attachToTarget", attached);
+    const { targetId, sessionId } = await chrome.openTarget({ newWindow: true });
     return new PageSession(chrome, targetId, sessionId);
   }
 
   listenTo(listeners: PageListeners): () => void {
     const known = new Map<string, unknown>(Object.entries(listeners));
-    return this.#chrome.listen(this.#session, (method, params) => {
+    const unlisten = this.#chrome.listen(this.#session, (method, params) => {
+      if (method === "Inspector.detached") {
+        this.end("The window was closed.");
+        unlisten();
+      }
       // SAFETY: Chrome's protocol pairs each method with these parameters.
       (known.get(method) as ((event: Params) => void) | undefined)?.(params);
     });
+    return unlisten;
   }
 
   get open(): boolean {
@@ -45,6 +58,55 @@ export class PageSession {
 
   get waiting(): boolean {
     return this.#waiting !== undefined;
+  }
+
+  /** frameStoppedLoading also comes for a page interrupted by a blocked navigation. */
+  loaded(): void {
+    this.#loading?.(true);
+  }
+
+  async navigate(url: string, timeout: number, probeAfter: number, responds: () => Promise<boolean>): Promise<boolean> {
+    const { promise, resolve, reject } = Promise.withResolvers<boolean>();
+    let probe: ReturnType<typeof setTimeout> | undefined;
+    this.#loading = resolve;
+    this.#drawn = undefined;
+    const timer = setTimeout(() => resolve(false), timeout);
+    try {
+      await this.call("Page.navigate", { url });
+      // A probe sent immediately can beat the first script to the renderer. Probe only a still-loading document.
+      probe = setTimeout(() => {
+        void responds().then((alive) => {
+          if (!alive) resolve(false);
+        }, reject);
+      }, probeAfter);
+      return await promise;
+    } finally {
+      clearTimeout(probe);
+      clearTimeout(timer);
+      if (this.#loading === resolve) this.#loading = undefined;
+    }
+  }
+
+  /** Reports share a completed paint until the next navigation. A missed deadline is not a completed paint. */
+  async drawn(reader: boolean): Promise<void> {
+    const drawn = (this.#drawn ??= reader
+      ? this.evaluate("globalThis.documentReady", READER_MS)
+      : this.evaluate(DRAWN));
+    await drawn.catch(() => {
+      if (this.#drawn === drawn) this.#drawn = undefined;
+    });
+  }
+
+  async picture(width: number, height: number, scale: number): Promise<string> {
+    const end = await this.inspect<number>(EXTENT).catch(() => 0);
+    const shot = {
+      format: "png",
+      captureBeyondViewport: false,
+      // Always the whole view: capturing a part would leave the pictures that show() sends stretched to that part.
+      clip: { x: 0, y: 0, width, height, scale: 1 / scale },
+    };
+    const { data } = await this.ask<{ data: string }>("Page.captureScreenshot", shot, PICTURE_MS);
+    return end > 0 ? topOfPng(data, Math.max(MIN_PICTURE, Math.ceil(end))) : data;
   }
 
   wait(): void {
@@ -64,6 +126,7 @@ export class PageSession {
   /** No command reaches the page any more; `reason` is what those get to hear. */
   end(reason: string): void {
     this.#ended ??= reason;
+    this.#loading?.(false);
     this.resume();
   }
 

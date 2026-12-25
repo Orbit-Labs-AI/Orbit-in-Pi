@@ -119,6 +119,15 @@ test("tables have closed borders, wrapped cells, alignment, and a readable narro
   assert.match(plain(markdown("| Name | Value |\n| --- | --- |").render(8)).join("\n"), /Name:/);
 });
 
+test("a short table cell with a hard break keeps both lines within aligned borders", (t) => {
+  const { markdown } = fixture(t);
+  const rows = plain(markdown("| a | b |\n|---|---|\n| line1<br>line2 | ok |").render(40));
+  assert.ok(rows.every((row) => !/[\r\n]/.test(row) && tui.visibleWidth(row) === tui.visibleWidth(rows[0])));
+  assert.match(rows[3], /│ line1 +│ ok +│/);
+  assert.match(rows[4], /│ line2 +│ +│/);
+  assert.equal(rows[3].indexOf("│", 1), rows[4].indexOf("│", 1));
+});
+
 test("links use OSC 8 when available, encode local paths, and reject executable schemes", (t) => {
   const { markdown } = fixture(t);
   tui.setCapabilities({ images: null, hyperlinks: true, trueColor: true });

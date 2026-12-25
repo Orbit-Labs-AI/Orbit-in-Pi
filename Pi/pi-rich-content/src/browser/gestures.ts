@@ -19,6 +19,7 @@ export class UserGestures {
   #target: Promise<Target> = Promise.resolve({ filled: false });
   readonly #spent = new Set<Act>();
   #touched = performance.now();
+  #hiddenAt: number | undefined;
   #used = false;
 
   /** The user did something since the page was loaded, which another load would lose. */
@@ -39,8 +40,15 @@ export class UserGestures {
     return this.#target;
   }
 
+  /** Out of sight a page stands still, and so does the time that its last click counts for. */
+  hidden(): void {
+    this.#hiddenAt ??= performance.now();
+  }
+
   shown(): void {
     this.#touched = performance.now();
+    if (this.#hiddenAt !== undefined) this.#at += this.#touched - this.#hiddenAt;
+    this.#hiddenAt = undefined;
   }
 
   touch(): void {

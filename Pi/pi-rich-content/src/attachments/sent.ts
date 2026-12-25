@@ -1,10 +1,14 @@
 import { displayName } from "../files/names.ts";
 import { processState } from "../kit/process-state.ts";
-import { referenceLine, splitReferences, uniqueChips } from "../messages/chips.ts";
+import { referenceLine, splitReferences, uniqueChips, type Reference } from "../messages/chips.ts";
 import type { SentImage } from "../messages/content.ts";
+import type { Quote } from "../replies/quote.ts";
+import { withoutPassages, type Replied } from "../replies/replied.ts";
 import {
   decodedSize,
   isImage,
+  isReply,
+  sameContent,
   type Attachment,
   type AttachmentMime,
   type ImageAttachment,
@@ -22,8 +26,10 @@ export interface SentPrompt {
 const MAX_PROMPTS = 100;
 const MAX_BYTES = 64 * 1024 * 1024;
 
-const bytesOf = ({ items }: SentPrompt): number =>
-  items.reduce((total, item) => total + (isImage(item) ? item.base64.length : 0), 0);
+function bytesOf({ items }: SentPrompt): number {
+  const held = items.map((item) => (isImage(item) ? item.base64 : isReply(item) && item.quote.text) || "");
+  return held.reduce((total, { length }) => total + length, 0);
+}
 
 /**
  * The prompts sent lately with attachments, for one that is taken back into the editor. Pi loads the extension anew for
@@ -45,11 +51,9 @@ class SentPrompts {
       known.items.length === prompt.items.length &&
       known.items.every((item, index) => {
         const next = prompt.items[index];
-        return (
-          next !== undefined &&
-          item.path === next.path &&
-          (!isImage(item) || (isImage(next) && item.base64 === next.base64))
-        );
+        if (!next || !sameContent(item, next)) return false;
+        // The same pixels may come from two files.
+        return isReply(item) || isReply(next) || item.path === next.path;
       });
     this.#prompts = [...this.#prompts.filter((known) => !same(known)), prompt];
     while (this.#prompts.length > MAX_PROMPTS || this.#bytes > MAX_BYTES) this.#prompts.shift();
@@ -114,12 +118,31 @@ interface AttachmentSources {
   file(path: string, id: number): Attachment | undefined;
 }
 
+interface SentParts {
+  readonly body: string;
+  readonly references: Reference[];
+  readonly quotes: ReadonlyMap<number, Quote>;
+}
+
+/** A sent message taken apart: the prompt as the user wrote it, the files it names and the passages it answers to. */
+export function partsOf(text: string, replied?: Replied): SentParts {
+  const { body: sent, references } = splitReferences(text);
+  const body = withoutPassages(sent, replied);
+  // A message that another extension changed is shown as the model got it.
+  return { body, references, quotes: replied && body !== sent ? replied.quotes : new Map() };
+}
+
 /**
  * A sent message as a prompt: its pictures from the message itself, in the order of their chips, and its files from their
  * reference lines. With another number of pictures than chips nobody can tell which is which, so none is taken.
  */
-export function promptOf(text: string, images: readonly SentImage[], sources: AttachmentSources): SentPrompt {
-  const { body, references } = splitReferences(text);
+export function promptOf(
+  text: string,
+  images: readonly SentImage[],
+  replied: Replied | undefined,
+  sources: AttachmentSources,
+): SentPrompt {
+  const { body, quotes, references } = partsOf(text, replied);
   const chips = uniqueChips(body);
   const pictures = chips.filter(({ kind }) => kind === "image");
   const items: Attachment[] =
@@ -144,6 +167,7 @@ export function promptOf(text: string, images: readonly SentImage[], sources: At
           };
         })
       : [];
+  for (const [id, quote] of quotes) items.push({ id, kind: "reply", quote });
   const found = new Set(items.map(({ id }) => id));
   for (const { id, kind, path } of references) {
     if (found.has(id) || !chips.some((chip) => chip.id === id && chip.kind === kind)) continue;

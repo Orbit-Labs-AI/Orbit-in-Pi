@@ -1,5 +1,3 @@
-import { watch, type FSWatcher } from "node:fs";
-import { basename, dirname } from "node:path";
 import {
   CURSOR_MARKER,
   decodeKittyPrintable,
@@ -17,10 +15,12 @@ import type { FilePage } from "../browser/page.ts";
 import type { PageBrowser } from "../browser/pages.ts";
 import { displayPath } from "../files/names.ts";
 import { plural } from "../kit/text.ts";
+import type { KittyFeedback } from "../terminal/kitty-file.ts";
 import { KittySlot } from "../terminal/kitty-slot.ts";
 import { markCell } from "../terminal/kitty.ts";
 import type { Area } from "./camera.ts";
 import { cellPixels, pageScale } from "./cells.ts";
+import { followFile } from "./follow-file.ts";
 import { PagePointer } from "./page-pointer.ts";
 import { messageRows, type Stage, type StageButton, type StageHost, type StageQuestion } from "./stage.ts";
 
@@ -28,12 +28,14 @@ interface PageStageOptions {
   readonly path: string;
   readonly terminal: { write(text: string): void; readonly kittyProtocolActive?: boolean };
   readonly pages: PageBrowser;
+  readonly feedback?: KittyFeedback;
+  /** The shortcuts for what is selected, the same as in the chat; empty for one the user took away. */
+  readonly keys: { readonly reply: string; readonly aside: string };
 }
 
 /** Frames stay below this many pixels; a larger screen shows them slightly enlarged. */
 const MAX_PIXELS = 6_000_000;
 const ZOOMS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 2] as const;
-const RELOAD_MS = 150;
 /** A terminal knows the cells of a page by numbers, and there are only so many. */
 const MAX_CELLS = 297;
 /** Who says yes with a key has had this long to read which address the page wants to open. */
@@ -76,10 +78,10 @@ function fitOf({ columns, rows }: Area, zoom: number): Fit {
 function whyNot(error: unknown): string {
   const said = error instanceof Error ? error.message : "";
   if (/browser is required|absolute path/.test(said))
-    return "Pages and documents need an installed Chrome or Chromium to show here.\nThe button above opens the file outside Pi instead.";
+    return "Pages and documents need an installed Chrome or Chromium to show here (or set render.browser).\nClick Open above to view the file outside Pi instead.";
   if (/does not respond/.test(said))
-    return "The page does not respond: a script may be running in an endless loop.\nReload tries it again.";
-  return "The page could not be opened. Reload tries it again.";
+    return "The page does not respond: a script may be running in an endless loop.\nClick Reload to try again.";
+  return "The page could not be opened. Click Reload to try again.";
 }
 
 /** A page in use: Chrome's frames fill the stage, and the mouse and keys go to the page. */
@@ -97,10 +99,13 @@ export class PageStage implements Stage {
   /** Opening, resizing and reloading happen one after another, each with the latest size. */
   #work: Promise<void> = Promise.resolve();
   #busy = false;
-  #watcher: FSWatcher | undefined;
-  #reload: ReturnType<typeof setTimeout> | undefined;
+  #unwatch: (() => void) | undefined;
   /** The first half of a character like an emoji: Pi hands typed text over in units of 16 bits. */
   #half = "";
+  /** A shortcut opens the field for a comment; what is typed right behind it is meant for that field. */
+  #answering: Promise<unknown> = Promise.resolve();
+  #documentKey: Promise<void> | undefined;
+  #opening = false;
   #disposed = false;
   #placed: () => void = () => undefined;
   /** Settles once the page was on screen, or could not be opened. */
@@ -111,8 +116,18 @@ export class PageStage implements Stage {
   constructor(host: StageHost, options: PageStageOptions) {
     this.#host = host;
     this.#options = options;
-    this.#slot = new KittySlot(options.terminal, () => host.changed());
+    // A click can start Chrome before the terminal gives the stage its first layout.
+    void options.pages.warm();
+    this.#slot = new KittySlot(options.terminal, () => host.changed(), options.feedback);
     this.#pointer = new PagePointer(host);
+  }
+
+  get inUse(): boolean {
+    return this.#page?.inUse === true;
+  }
+
+  get editing(): boolean {
+    return this.#page?.caret !== undefined || this.#opening || this.#pointer.pending;
   }
 
   /** A document has its zoom in its own toolbar. */
@@ -127,11 +142,13 @@ export class PageStage implements Stage {
     const fit = fitOf(page, this.#zoom);
     if (JSON.stringify(fit) !== JSON.stringify(this.#fit)) {
       this.#fit = fit;
-      this.#queue(() => this.#place());
+      this.#queue(async () => {
+        if (fit === this.#fit && (await this.#place())) this.#host.notice("Updated");
+      });
     }
     if (this.#message !== undefined) return messageRows(this.#host, area, this.#message);
     if (this.#page?.closed) {
-      const message = this.#busy ? "Opening…" : "The page stopped. Reload opens it again.";
+      const message = this.#busy ? "Opening…" : "The page stopped. Click Reload to open it again.";
       return messageRows(this.#host, area, message);
     }
     const key = `${area.columns}x${area.rows}`;
@@ -162,14 +179,20 @@ export class PageStage implements Stage {
     return { text, answer: (accept) => void page.answer(accept).catch(() => undefined) };
   }
 
+  get holdsEscape(): boolean {
+    return this.#opening || !!this.#documentKey || this.#page?.holdsEscape === true;
+  }
+
   reload(): void {
     this.#queue(async () => {
       const page = await this.#options.pages.page(this.#options.path, true);
-      if (this.#disposed) return;
-      await page.load();
-      if (this.#disposed) return;
-      await this.#place();
-      this.#host.changed();
+      await page.activity.inspect(async () => {
+        if (!this.#fit) return;
+        await page.load();
+        if (!this.#fit) return;
+        await this.#place();
+        this.#host.changed();
+      });
     });
   }
 
@@ -177,6 +200,10 @@ export class PageStage implements Stage {
   async refresh(page: FilePage): Promise<void> {
     // What is under way may be just that; a page that got stuck loading is not tried again while its file is the same.
     await Promise.all([this.#ready, this.#work]);
+    if (this.#disposed || !this.#fit) {
+      await page.refresh();
+      return;
+    }
     if (page === this.#page && !(await page.stale())) return;
     this.#queue(() => this.#place());
     await this.#work;
@@ -185,7 +212,23 @@ export class PageStage implements Stage {
   key(data: string): boolean {
     const { question } = this;
     if (question) return this.#answerWith(data, question);
-    const own = OWN_KEYS.find(({ keys }) => keys.some((key) => matchesKey(data, key)));
+    const { keys } = this.#options;
+    // SAFETY: the setting accepts only modifiers with one key, which is what a KeyId is.
+    const answer = (["reply", "aside"] as const).find((what) => keys[what] && matchesKey(data, keys[what] as KeyId));
+    if (answer) {
+      const page = this.#page;
+      this.#opening = true;
+      // On a busy computer the key can be there before the page has heard that the button was let go.
+      this.#answering = this.#pointer.released
+        .then(() => page?.replies.act(answer))
+        .then((found) => found || this.#host.notice("Select a passage first"))
+        .catch(() => undefined)
+        .finally(() => {
+          this.#opening = false;
+        });
+      return true;
+    }
+    const own = OWN_KEYS.find((command) => command.keys.some((key) => matchesKey(data, key)));
     if (own) {
       own.run(this);
       return true;
@@ -228,17 +271,21 @@ export class PageStage implements Stage {
     return QUIET;
   }
 
+  suspend(): void {
+    this.#placed();
+    this.#fit = undefined;
+    this.#unwatch?.();
+    this.#unwatch = undefined;
+    void this.#page?.hide().catch(() => undefined);
+  }
+
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#placed();
-    clearTimeout(this.#reload);
-    this.#watcher?.close();
-    this.#slot.dispose();
+    this.suspend();
     this.#options.pages.use(this.#options.path, false);
-    const page = this.#page;
+    this.#slot.dispose();
     this.#page = undefined;
-    void page?.hide().catch(() => undefined);
   }
 
   /** A document scales itself; a page is scaled as a whole. */
@@ -282,7 +329,26 @@ export class PageStage implements Stage {
     const page = this.#page;
     const input = pageInput(KEYS, typed);
     if (!page || !input) return false;
-    const send = (value: typeof input): void => void page.controls.input(value).catch(() => undefined);
+    // The previous release may still be waiting for Chrome to hit-test the field that will receive these keys.
+    // Escape can follow "/" in the same terminal read. Only it waits for the previous document key.
+    const previous = input.kind === "key" && input.key === "Escape" ? this.#documentKey : undefined;
+    const ready = Promise.all([this.#pointer.released, this.#answering, previous]);
+    const send = (value: typeof input): void => {
+      const sent = ready
+        .then(() => {
+          if (this.#page !== page) return;
+          if (previous && value.kind === "key" && value.event === "down" && !page.holdsEscape)
+            return this.#host.leave();
+          return page.controls.input(value);
+        })
+        .catch(() => undefined);
+      if (page.reader && value.kind === "key" && value.event === "down") {
+        this.#documentKey = sent;
+        void sent.then(() => {
+          if (this.#documentKey === sent) this.#documentKey = undefined;
+        });
+      }
+    };
     if (input.kind === "text") {
       send(input);
       return true;
@@ -325,23 +391,32 @@ export class PageStage implements Stage {
   /** Fills the stage with the file as it is now, in a new page if there is none or it stopped; says whether the file had changed. */
   async #place(): Promise<boolean> {
     const fit = this.#fit;
-    if (!fit) return false;
+    if (!fit || this.#disposed) return false;
     const { pages, path } = this.#options;
     pages.use(path, true);
-    this.#watch();
+    this.#unwatch ??= followFile(path, () =>
+      this.#queue(async () => {
+        if (this.#page && !(await this.#page.stale())) return;
+        if (await this.#place()) this.#host.notice("Updated");
+      }),
+    );
     const page = await pages.page(path);
-    const known = page === this.#page;
-    if (this.#disposed) return false;
-    if (!known) {
-      this.#page = page;
-      this.#message = "Opening…";
-      this.#host.changed();
-    }
-    await page.resize(fit.width, fit.height);
-    const loaded = await page.refresh();
-    // The size may have changed again meanwhile; that change is queued behind this one.
-    if (!this.#disposed) await page.show(fit, (png) => this.#frame(png));
-    return loaded && known;
+    // Even a page that finished opening after its stage left needs a visibility decision.
+    return page.activity.inspect(async () => {
+      if (this.#disposed || fit !== this.#fit) return false;
+      const known = page === this.#page;
+      if (!known) {
+        this.#page = page;
+        this.#message = "Opening…";
+        this.#host.changed();
+      }
+      await page.resize(fit.width, fit.height);
+      if (this.#disposed || fit !== this.#fit) return false;
+      const loaded = await page.refresh();
+      // The size may have changed again meanwhile; that change is queued behind this one.
+      if (!this.#disposed && fit === this.#fit) await page.show(fit, (png) => this.#frame(png));
+      return loaded && known;
+    });
   }
 
   #frame(png: string): number {
@@ -353,26 +428,6 @@ export class PageStage implements Stage {
     }
     this.#placed();
     return spent;
-  }
-
-  /** Follows edits of the file, also by editors that replace it. */
-  #watch(): void {
-    if (this.#watcher) return;
-    const { path } = this.#options;
-    try {
-      this.#watcher = watch(dirname(path), { persistent: false }, (_event, name) => {
-        if (name !== null && name !== basename(path)) return;
-        clearTimeout(this.#reload);
-        this.#reload = setTimeout(() => {
-          this.#queue(async () => {
-            if (await this.#place()) this.#host.notice("Updated");
-          });
-        }, RELOAD_MS).unref();
-      });
-      this.#watcher.on("error", () => undefined);
-    } catch {
-      // Without a watcher, Reload still works.
-    }
   }
 }
 

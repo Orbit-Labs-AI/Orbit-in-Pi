@@ -134,8 +134,10 @@ export function paintBackground(
   surface = sampleBackground(background),
 ): string {
   if (imageLine(line)) return line;
-  const clipped = tui.visibleWidth(line) > width ? tui.truncateToWidth(line, Math.max(0, width), "") : line;
-  const padded = clipped + " ".repeat(Math.max(0, width - tui.visibleWidth(clipped)));
+  const columns = tui.visibleWidth(line);
+  const clipped = columns > width ? tui.truncateToWidth(line, Math.max(0, width), "") : line;
+  const used = clipped === line ? columns : tui.visibleWidth(clipped);
+  const padded = clipped + " ".repeat(Math.max(0, width - used));
   return background(surface?.code ? restoreBackground(padded, surface.code) : padded);
 }
 

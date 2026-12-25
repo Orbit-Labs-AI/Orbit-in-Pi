@@ -1,14 +1,16 @@
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { MathRequest } from "../pictures/math-cache.ts";
+import { unfolded } from "../terminal/kitty-wire.ts";
 import { imageIdAt } from "../terminal/kitty.ts";
 import { paintRows, sampleBackground } from "./background.ts";
 import { BlockRenderer } from "./block-renderer.ts";
+import { numberEquations } from "./equation-numbers.ts";
 import { FormulaRenderer } from "./formula-renderer.ts";
 import { InlineRenderer } from "./inline-renderer.ts";
-import type { Paint, Token } from "./layout.ts";
+import { clampRows, type Paint, type Token } from "./layout.ts";
 import { bindMarkdown, checkMarkdown } from "./markdown-hooks.ts";
 import {
-  clampRows,
   createFrame,
   type AdapterOptions,
   type Frame,
@@ -52,10 +54,10 @@ class MarkdownAdapter {
   readonly #options: AdapterOptions;
   readonly #hooks: ReturnType<typeof bindMarkdown>;
   readonly #native: NativeMethods;
-  readonly #repaints = new Repaints<NativeMarkdown>();
+  readonly #repaints = new Repaints<NativeMarkdown, MathRequest>();
+  #stream?: { owner: WeakRef<NativeMarkdown>; blocks?: object; lexed?: object };
   readonly #frames = new WeakMap<NativeMarkdown, Frame>();
   readonly #rendered = new WeakMap<NativeMarkdown, RenderedRows>();
-  readonly #streamed = new WeakSet<NativeMarkdown>();
   readonly #copyRoles: CopyRoles;
   readonly #formulas: FormulaRenderer;
   readonly #inline: InlineRenderer;
@@ -79,6 +81,7 @@ class MarkdownAdapter {
     this.#copyRoles = new CopyRoles(tui);
     this.#hooks = bindMarkdown(tui, options, this.#copyRoles, {
       active: () => !this.#disposed && this.#bypass === 0,
+      invalidated: (component) => this.#endStream(component),
       render: (component, width) => this.#render(component, width),
       token: (component, token, width, next, style) => this.#renderToken(component, token, width, next, style),
       inline: (component, tokens, style) => this.#inline.render(component, tokens, style),
@@ -90,7 +93,7 @@ class MarkdownAdapter {
       options,
       native: this.#native,
       frameOf: (component) => this.#frames.get(component),
-      wait: (component) => this.#wait(component),
+      wait: (component, picture) => this.#wait(component, picture),
       paint: (component) => this.#paint(component),
     };
     this.#formulas = new FormulaRenderer(host, this.#copyRoles, () => !this.#disposed);
@@ -110,15 +113,22 @@ class MarkdownAdapter {
     frame.context = context;
     // Pi keeps the blocks it drew while the answer streamed. Diagrams, pictures and text formulas wait for the end of
     // the stream, so its last render draws every block once more.
-    if (this.#streamed.has(frame.component) && !context.isStreaming) {
-      this.#streamed.delete(frame.component);
+    if (!context.isStreaming && this.#rendered.get(frame.component)?.frame.context?.isStreaming) {
       frame.component.blocks = undefined;
       frame.copyRoles = [];
-    } else if (context.isStreaming) this.#streamed.add(frame.component);
+    }
     return markdown;
   }
 
+  #endStream(component: NativeMarkdown): void {
+    if (this.#stream?.owner.deref() === component) this.#stream = undefined;
+  }
+
   invalidate(): void {
+    this.#stream = undefined;
+    this.#formulas.clearPending();
+    // Every answer is laid out anew and asks again; nobody waits for the pictures of the old color or width.
+    this.#repaints.forget();
     this.#generation++;
   }
 
@@ -128,7 +138,14 @@ class MarkdownAdapter {
   }
 
   refreshWaiting(): number {
-    return this.#repaints.refresh(this.#native.invalidate);
+    this.#formulas.clearPending();
+    const { math } = this.#options;
+    const visible = (component: NativeMarkdown) => this.#options.visible?.(component) ?? false;
+    return this.#repaints.refresh(
+      this.#native.invalidate,
+      (picture, component) => math(picture, () => visible(component), true) === "waiting",
+      (component) => visible(component) || this.#frames.get(component)?.context?.isStreaming === true,
+    );
   }
 
   useDraft(component: TrackedComponent): void {
@@ -173,18 +190,19 @@ class MarkdownAdapter {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#stream = undefined;
     this.#formulas.dispose();
     this.#repaints.clear(this.#native.invalidate);
     this.#hooks.dispose();
     this.#blocks.dispose();
   }
 
-  #wait(component: NativeMarkdown): void {
+  #wait(component: NativeMarkdown, picture?: MathRequest): void {
     if (this.#inputs.has(component)) {
       this.#inputWaits = true;
       return;
     }
-    this.#repaints.wait(component);
+    this.#repaints.wait(component, picture);
   }
 
   #paint(component: NativeMarkdown): Paint {
@@ -236,14 +254,16 @@ class MarkdownAdapter {
     this.#refreshForeground();
     const ownSurface = sampleBackground(component.defaultTextStyle?.bgColor);
     const frame = this.#frameFor(component, width, ownSurface);
-    const previous = this.#current;
+    const outer = this.#current;
     this.#current = frame;
+    if (outer) frame.equations = outer.equations;
     try {
       return this.#renderFrame(component, frame, width, ownSurface);
     } catch {
       return this.#recover(component, width, ownSurface);
     } finally {
-      this.#current = previous;
+      this.#current = outer;
+      if (outer) outer.equations = frame.equations;
     }
   }
 
@@ -315,7 +335,7 @@ class MarkdownAdapter {
   #environmentChanged(resized = false): void {
     if (resized) this.#formulas.renew();
     else this.#formulas.reset();
-    this.#generation++;
+    this.invalidate();
     this.#options.environmentChanged?.();
   }
 
@@ -364,14 +384,18 @@ class MarkdownAdapter {
     const drawn = frame.formulas.size
       ? tail.flatMap((line) => this.#formulas.formulaRows(component, frame, line, width))
       : tail;
-    const painted = paintRows(
-      this.#tui,
-      clampRows(this.#tui, drawn, width),
-      width,
-      component.defaultTextStyle?.bgColor,
-      ownSurface,
-    );
-    const rows = this.#copyRoles.clean(painted, frame.copyRoles, last?.rows, shared);
+    const wrapped = !frame.formulas.size && !component.defaultTextStyle?.bgColor && width - component.paddingX * 2 >= 2;
+    const checked = clampRows(this.#tui, drawn, width, wrapped, component.paddingX);
+    const painted = paintRows(this.#tui, checked, width, component.defaultTextStyle?.bgColor, ownSurface);
+    const rows = this.#copyRoles.clean(painted.map(unfolded), frame.copyRoles, last?.rows, shared);
+    // Pin only the active stream's latest blocks. A superseded stream may never receive its final render.
+    if (frame.context?.isStreaming) {
+      this.#stream = {
+        owner: this.#repaints.track(component),
+        blocks: component.blocks instanceof WeakRef ? component.blocks.deref() : undefined,
+        lexed: component.lexedBlocks instanceof WeakRef ? component.lexedBlocks.deref() : undefined,
+      };
+    } else this.#endStream(component);
     this.#rendered.set(component, { frame, native, cached: component.cachedLines, width, rows });
     return rows;
   }
@@ -405,7 +429,7 @@ class MarkdownAdapter {
     try {
       return paintRows(
         this.#tui,
-        this.#native.render.call(component, width),
+        clampRows(this.#tui, this.#native.render.call(component, width), width),
         width,
         component.defaultTextStyle?.bgColor,
         ownSurface,
@@ -419,6 +443,7 @@ class MarkdownAdapter {
     const frame = this.#frames.get(component);
     if (!this.#options.enabled() || !frame) return this.#native.renderToken.call(component, token, width, next, style);
     const topLevel = frame.depth++ === 0;
+    if (topLevel) numberEquations(component, frame, token);
     const previousInlineWidth = frame.inlineWidth;
     frame.inlineWidth = width;
     try {

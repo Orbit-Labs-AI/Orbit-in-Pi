@@ -7,33 +7,36 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import type { SessionScope } from "../host/scope.ts";
-import { formatKey } from "../kit/keys.ts";
+import { IDLE_MS } from "../browser/pages.ts";
 import { ViewerBars, type Segment } from "./bars.ts";
 import type { Area } from "./camera.ts";
-import { dockBeside, MIN_CHAT_COLUMNS, type Dock } from "./dock.ts";
+import type { ChatLink } from "./chat-link.ts";
+import {
+  MIN_CHAT_COLUMNS,
+  MIN_PANEL_COLUMNS,
+  showsSame,
+  type ViewHost,
+  type View,
+  type DisplayState,
+} from "./display.ts";
+import { dockBeside, type Dock } from "./dock.ts";
 import type { MediaItem } from "./media.ts";
 import type { Stage, StageButton, StageHost } from "./stage.ts";
+import { OVER_STAGE, UNDER_STAGE, type Command } from "./viewer-keys.ts";
 
 export type Placement = "side" | "full";
 
 interface ViewerOptions {
-  readonly scope: SessionScope;
+  readonly scope: ViewHost;
+  readonly chat: ChatLink;
   stage(item: MediaItem, host: StageHost): Stage;
   external(item: MediaItem): StageButton | undefined;
   copy(text: string): void;
-  closed(): void;
+  closed(dismissed: boolean): void;
   /** Pi asked for everything to be drawn anew, as it does for a new theme. */
   invalidated(): void;
 }
 
-/** Where to begin and what else can be reached from there; the list is asked again at every step, as the session grows. */
-interface View {
-  readonly start: MediaItem;
-  items(): readonly MediaItem[];
-}
-
-const MIN_PANEL_COLUMNS = 40;
 const HANDLED: TuiMouseEventResult = { handled: true, render: false };
 
 /** The one viewer of a session: a title bar, a stage and a line of help around whatever is on show. */
@@ -57,6 +60,8 @@ export class Viewer implements Component {
   /** Who had it when the viewer went over the whole screen. */
   #under: Component | null = null;
   #dragging = false;
+  /** Set while the user has put it away: when that ends, and whether it had the keyboard. */
+  #away: { readonly end: NodeJS.Timeout; readonly keyboard: boolean } | undefined;
 
   constructor(options: ViewerOptions) {
     this.#options = options;
@@ -66,9 +71,31 @@ export class Viewer implements Component {
     );
   }
 
-  /** Not while Pi has taken the panel away, as it does when it leaves fullscreen mode. */
+  get state(): DisplayState {
+    if (this.#away) return "away";
+    return this.#item && this.#mounted ? "shown" : "closed";
+  }
+
   get isOpen(): boolean {
-    return this.#item !== undefined && this.#mounted;
+    return this.state === "shown";
+  }
+
+  setVisible(shown: boolean, keyboard: boolean): void {
+    const away = this.#away;
+    if (shown === !away) return;
+    if (away) {
+      clearTimeout(away.end);
+      this.#away = undefined;
+      const focus = keyboard && away.keyboard;
+      if (this.#view && this.#item)
+        this.show({ ...this.#view, start: this.#item }, { placement: this.#placement, focus });
+      return;
+    }
+    this.#away = { end: setTimeout(() => this.close(), IDLE_MS).unref(), keyboard: this.#focused };
+    this.#releaseFocus();
+    this.#stage?.suspend?.();
+    this.#unmount();
+    this.#options.scope.requestRender();
   }
 
   get item(): MediaItem | undefined {
@@ -104,7 +131,11 @@ export class Viewer implements Component {
   /** Whether the screen has room for the chat and a panel, and Pi is in fullscreen mode. */
   canDock(): boolean {
     const screen = this.#screen;
-    return screen?.mode === "fullscreen" && screen.terminal.columns >= MIN_CHAT_COLUMNS + MIN_PANEL_COLUMNS;
+    return (
+      !this.#options.scope.pane &&
+      screen?.mode === "fullscreen" &&
+      screen.terminal.columns >= MIN_CHAT_COLUMNS + MIN_PANEL_COLUMNS
+    );
   }
 
   area(placement: Placement): Area {
@@ -115,9 +146,10 @@ export class Viewer implements Component {
 
   /** Shows an item. `focus` also takes the keyboard; over the whole screen the viewer always has it. */
   show(view: View, options: { placement: Placement; focus: boolean }): void {
-    const placement = options.placement === "side" && this.canDock() ? "side" : "full";
     this.#view = view;
     this.#enter(view.start);
+    if (this.#away) return;
+    const placement = options.placement === "side" && this.canDock() ? "side" : "full";
     if (!this.#mounted || placement !== this.#placement) this.#mount(placement);
     else this.#under = this.#keyboard();
     if (options.focus) this.#focus();
@@ -126,11 +158,14 @@ export class Viewer implements Component {
 
   /** Closes what nobody can see any more, such as after a change of Pi's mode took the panel's place away. */
   reconcile(): void {
-    if (this.#item && !this.#mounted) this.close();
+    if (this.#item && this.state === "closed") this.close(false);
   }
 
-  close(): void {
-    if (!this.#item) return;
+  /** Ends what is on show. Its pages stay for a while, unless the user is done with them. */
+  close(dismissed = true): void {
+    if (!this.#item && !this.#away) return;
+    clearTimeout(this.#away?.end);
+    this.#away = undefined;
     this.#releaseFocus();
     this.#stage?.dispose();
     this.#stage = undefined;
@@ -138,7 +173,7 @@ export class Viewer implements Component {
     this.#view = undefined;
     this.#bars.clearNotice();
     this.#unmount();
-    this.#options.closed();
+    this.#options.closed(dismissed);
     this.#options.scope.requestRender();
   }
 
@@ -149,7 +184,7 @@ export class Viewer implements Component {
   render(width: number): string[] {
     const screen = this.#screen;
     const stage = this.#stage;
-    if (!screen || !stage || !this.#item || width < 1) return [];
+    if (!screen || !stage || !this.#item || this.#away || width < 1) return [];
     this.#followTerminal(screen.terminal.columns);
     const height = Math.max(1, screen.terminal.rows);
     const edge = this.#edge;
@@ -165,12 +200,14 @@ export class Viewer implements Component {
     const place = { edge, columns, row: height - 1 };
     const rows = stage.render({ columns, rows: height - 2 });
     const footer = this.#bars.footer(place, {
-      status: stage.status(),
-      hints: this.#hints(stage),
-      question: stage.question,
+      stage,
+      key: this.#shortcut,
+      focused: this.#hasKeyboard,
+      pane: this.#options.scope.pane,
+      count: this.#view?.count() ?? 0,
     });
     const lines = [
-      this.#bars.title(place, this.#item.title, this.#segments(stage), this.#focused),
+      this.#bars.title(place, this.#item.title, this.#segments(stage), this.#hasKeyboard),
       ...Array.from({ length: height - 1 - footer.length }, (_, index) => rows[index] ?? ""),
       ...footer,
     ];
@@ -193,11 +230,12 @@ export class Viewer implements Component {
       if (stage.takesKeys) stage.key(data);
       return;
     }
-    if (this.#isShortcut(data)) this.close();
-    else if (stage.question !== undefined) {
+    if (this.#isShortcut(data)) this.#options.chat.toggle();
+    else if (stage.question !== undefined || (stage.holdsEscape && matchesKey(data, "escape"))) {
       stage.key(data);
       this.#changed();
-    } else if (!this.#command(data, OVER_STAGE)) {
+    } else if (!stage.editing && matchesKey(data, "q")) this.close();
+    else if (!this.#command(data, OVER_STAGE)) {
       if (stage.key(data)) this.#changed();
       else this.#command(data, UNDER_STAGE);
     }
@@ -222,17 +260,18 @@ export class Viewer implements Component {
 
   /** Gives the keyboard back to the chat; over the whole screen that closes the viewer. */
   leave(): void {
-    if (this.#placement === "full") this.close();
+    if (this.#options.scope.pane) this.#options.scope.pane.focusChat();
+    else if (this.#placement === "full") this.close(false);
     else this.#releaseFocus();
   }
 
   step(by: number): void {
-    const items = this.#view?.items() ?? [];
-    if (items.length > 1) this.#go(items[(this.#index(items) + by + items.length) % items.length]);
+    const count = this.#view?.count() ?? 0;
+    if (count > 1) this.jump((this.#index + by + count) % count);
   }
 
   jump(index: number): void {
-    this.#go(this.#view?.items().at(index));
+    this.#view?.select(index, (item) => this.#go(item));
   }
 
   openOutside(): void {
@@ -253,6 +292,11 @@ export class Viewer implements Component {
 
   get #mounted(): boolean {
     return this.#placement === "side" ? this.#dock?.mounted === true : this.#finishFull !== undefined;
+  }
+
+  /** Whether what the user types arrives here. */
+  get #hasKeyboard(): boolean {
+    return this.#options.scope.pane?.focused ?? this.#focused;
   }
 
   get #edge(): number {
@@ -291,6 +335,7 @@ export class Viewer implements Component {
     this.#stage?.dispose();
     this.#stage = this.#options.stage(item, {
       theme: () => this.#options.scope.ctx.ui.theme,
+      chat: this.#options.chat,
       changed: () => this.#changed(),
       mounted: () => this.isOpen,
       typing: () => this.#focused,
@@ -305,8 +350,8 @@ export class Viewer implements Component {
     this.#changed();
   }
 
-  #index(items: readonly MediaItem[]): number {
-    return items.findIndex((item) => item.key === this.#item?.key);
+  get #index(): number {
+    return this.#item ? (this.#view?.index(this.#item.key) ?? -1) : -1;
   }
 
   #panelColumns(terminal: number): number {
@@ -339,8 +384,17 @@ export class Viewer implements Component {
     this.#under = this.#keyboard();
     // A dialog opens below the viewer and would wait there unseen, so the viewer is out of its way until it is answered.
     const visible = (): boolean => !this.dialogOpen || this.#keyboard() === this.#under;
-    const { ui } = this.#options.scope.ctx;
-    void ui
+    const { scope } = this.#options;
+    if (scope.pane) {
+      const screen = this.#screen;
+      if (screen && "setLayoutRoot" in screen && typeof screen.setLayoutRoot === "function") {
+        screen.setLayoutRoot(this);
+        screen.setFocus(this);
+        done = () => screen.setFocus(null);
+      }
+      return;
+    }
+    void scope.ctx.ui
       .custom<void>(
         (_screen, _theme, _keys, close) => {
           done = () => close();
@@ -370,7 +424,7 @@ export class Viewer implements Component {
     queueMicrotask(() => {
       if (dock !== this.#dock) return;
       if (this.canDock()) dock?.resize(this.#panelColumns(columns));
-      else this.close();
+      else this.close(false);
     });
   }
 
@@ -409,14 +463,14 @@ export class Viewer implements Component {
   }
 
   #segments(stage: Stage): Segment[] {
-    const items = this.#view?.items() ?? [];
+    const count = this.#view?.count() ?? 0;
     const external = this.#external;
     const placement = this.#placement === "side" ? "Full" : "Side";
     return [
-      ...(items.length > 1
+      ...(count > 1
         ? [
             { label: "‹", rank: 1, run: () => this.step(-1) },
-            { label: `${this.#index(items) + 1}/${items.length}`, rank: 1 },
+            { label: `${this.#index + 1}/${count}`, rank: 1 },
             { label: "›", rank: 1, run: () => this.step(1) },
           ]
         : []),
@@ -426,54 +480,4 @@ export class Viewer implements Component {
       { label: "Close", rank: 0, run: () => this.close() },
     ];
   }
-
-  #hints(stage: Stage): string[] {
-    const key = this.#shortcut;
-    const close = key ? `${formatKey(key)} close` : "";
-    // Without the keyboard, Escape and the arrows go to the chat.
-    if (!this.#focused && this.#edge) {
-      const use = stage.takesKeys ? "Click to type in the page" : "Click to use the keys here";
-      return [[use, close].filter(Boolean).join(" · "), close];
-    }
-    const escape = this.#edge ? "Esc back to the chat" : "Esc close";
-    if (stage.takesKeys) return [`Keys go to the page · ${escape}`, escape];
-    const next = (this.#view?.items().length ?? 0) > 1 ? "←/→ next · " : "";
-    const own = stage.hint();
-    return [[own, `${next}${escape}`].filter(Boolean).join(" · "), `${next}${escape}`, escape];
-  }
 }
-
-/** Whether two items show the same thing: their keys name places, and another picture can stand in the same one. */
-function showsSame(one: MediaItem, other: MediaItem): boolean {
-  if (one.kind === "picture") return other.kind === "picture" && one.data === other.data;
-  if (one.kind === "diagram") return other.kind === "diagram" && one.source === other.source;
-  if (one.kind === "link") return other.kind === "link" && one.href === other.href;
-  if (one.kind === "page")
-    return other.kind === "page" && one.path === other.path && !!one.generated === !!other.generated;
-  return one.kind === other.kind && one.path === other.path;
-}
-
-interface Command {
-  readonly keys: readonly KeyId[];
-  run(viewer: Viewer): void;
-}
-
-/** These work whatever is on the stage. */
-const OVER_STAGE: readonly Command[] = [
-  { keys: ["escape"], run: (viewer) => viewer.leave() },
-  { keys: ["ctrl+n"], run: (viewer) => viewer.step(1) },
-  { keys: ["ctrl+p"], run: (viewer) => viewer.step(-1) },
-  { keys: ["ctrl+o"], run: (viewer) => viewer.openOutside() },
-  { keys: ["alt+enter"], run: (viewer) => viewer.togglePlacement() },
-];
-/** These only where the stage has no use for the key. */
-const UNDER_STAGE: readonly Command[] = [
-  { keys: ["ctrl+c"], run: (viewer) => viewer.leave() },
-  { keys: ["q"], run: (viewer) => viewer.close() },
-  { keys: ["o"], run: (viewer) => viewer.openOutside() },
-  { keys: ["f"], run: (viewer) => viewer.togglePlacement() },
-  { keys: ["right", "pageDown"], run: (viewer) => viewer.step(1) },
-  { keys: ["left", "pageUp"], run: (viewer) => viewer.step(-1) },
-  { keys: ["home"], run: (viewer) => viewer.jump(0) },
-  { keys: ["end"], run: (viewer) => viewer.jump(-1) },
-];

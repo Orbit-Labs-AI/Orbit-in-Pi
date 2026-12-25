@@ -1,5 +1,6 @@
 import { formatBytes } from "../kit/text.ts";
-import type { Attachment, ImageAttachment, ImageDimensions } from "./attachment.ts";
+import { describeQuote } from "../replies/quote.ts";
+import type { Attachment, FileAttachment, ImageAttachment, ImageDimensions } from "./attachment.ts";
 
 const pixels = (size: ImageDimensions | undefined): string | undefined => size && `${size.widthPx}×${size.heightPx}`;
 
@@ -26,9 +27,11 @@ export function describeFile({
   kind,
   name,
   sizeBytes,
-}: Pick<Attachment, "kind" | "name"> & { sizeBytes?: number | undefined }): string {
+}: Pick<ImageAttachment | FileAttachment, "kind" | "name"> & { sizeBytes?: number | undefined }): string {
   return kind === "folder" || sizeBytes === undefined ? name : `${name} · ${formatBytes(sizeBytes)}`;
 }
 
-export const describeAttachment = (item: Attachment): string =>
-  item.kind === "image" ? describePicture(item) : describeFile(item);
+export function describeAttachment(item: Attachment): string {
+  if (item.kind === "reply") return describeQuote(item.quote);
+  return item.kind === "image" ? describePicture(item) : describeFile(item);
+}

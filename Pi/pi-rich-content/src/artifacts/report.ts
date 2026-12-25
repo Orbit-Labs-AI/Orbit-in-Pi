@@ -19,7 +19,7 @@ export interface ArtifactDetails {
 
 export interface ArtifactReport {
   /** Beside the chat, over the whole screen, waiting to be opened, or not possible here and why. */
-  readonly place: "side" | "full" | "waiting" | { readonly unavailable: string };
+  readonly place: "side" | "full" | "window" | "waiting" | { readonly unavailable: string };
   readonly problems: readonly string[];
   readonly size?: {
     readonly width: number;
@@ -37,6 +37,7 @@ export interface ArtifactReport {
 function whereIs(place: ArtifactReport["place"], opening: string): string {
   if (typeof place === "object")
     return `The page cannot be shown in Pi: ${place.unavailable} The user can open the file outside Pi.`;
+  if (place === "window") return "The user sees the page in a private browser window.";
   if (place === "waiting") return `The page is ready. The user opens it with ${opening}.`;
   return `The user sees the page ${place === "side" ? "beside the chat" : "on the whole screen"}.`;
 }
@@ -66,13 +67,12 @@ export function reportText({ path, bytes }: ArtifactDetails, report: ArtifactRep
   ].join("\n");
 }
 
-/** What the transcript says about a result: the file, and how to open it or what is wrong with it. */
-export function resultLines({ path, bytes, problems }: ArtifactDetails, opening: string) {
+/** What the transcript says about a result: the file, and what is wrong with it. */
+export function resultLines({ path, bytes, problems }: ArtifactDetails) {
   const [first] = problems;
   return {
     name: plainLine(basename(path)),
     size: formatBytes(bytes),
-    hint: `Open it with ${opening}`,
     problem: first === undefined ? undefined : `${plural(problems.length, "problem")} in the page: ${plainLine(first)}`,
   };
 }

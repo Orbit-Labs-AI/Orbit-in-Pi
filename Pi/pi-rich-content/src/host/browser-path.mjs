@@ -3,6 +3,32 @@ import { access, open, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
+/** A private profile and a pipe, with no background requests or new windows. Both browsers keep the sandbox. */
+export function privateChrome(profile) {
+  return [
+    "--remote-debugging-pipe",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-domain-reliability",
+    "--disable-breakpad",
+    "--disable-crash-reporter",
+    "--disable-crashpad-for-testing",
+    "--metrics-recording-only",
+    "--no-pings",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-features=MediaRouter,OptimizationHints,Translate",
+    "--block-new-web-contents",
+    "--dns-prefetch-disable",
+  ];
+}
+
 /** Permission descriptors the private browsers deny to every origin. */
 export const DENIED_PERMISSIONS = Object.freeze(
   [

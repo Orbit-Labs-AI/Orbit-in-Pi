@@ -4,21 +4,11 @@ import type { SessionScope } from "../host/scope.ts";
 import { command } from "../identity.ts";
 import { UsageError } from "../kit/command/hub.ts";
 import { errorMessage, formatBytes, plural } from "../kit/text.ts";
+import { lastAnswer } from "../messages/last-answer.ts";
 import type { CopyTarget } from "./copy.ts";
 
 const MAX_BYTES = 256_000;
 const NAMED_HOSTS = 8;
-
-/** The text of the latest completed answer; empty when there is none. */
-function lastAnswer({ sessionManager }: ExtensionCommandContext): string {
-  for (const entry of sessionManager.getBranch().toReversed()) {
-    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-    if (!["stop", "length"].includes(entry.message.stopReason)) continue;
-    const text = entry.message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n\n");
-    if (text) return text;
-  }
-  return "";
-}
 
 /** The subcommands that act on the latest completed answer: copy, source, preview and export. */
 export class AnswerCommands {

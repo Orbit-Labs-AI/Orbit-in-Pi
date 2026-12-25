@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { installAdapter } from "../../src/markdown/adapter.ts";
-import { typeset } from "../../src/pictures/math-worker.mjs";
+import { typeset } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, plainTheme } from "../support/host.mjs";
 import { renderedCells } from "../support/terminal.mjs";
 

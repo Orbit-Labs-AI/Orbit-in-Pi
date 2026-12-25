@@ -116,6 +116,10 @@ export class StillStage implements Stage {
     return { handled: true, render: false };
   }
 
+  suspend(): void {
+    this.#source.suspend?.();
+  }
+
   dispose(): void {
     this.#source.dispose();
   }

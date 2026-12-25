@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix } from "node:path";
+import { remoteTerminal } from "../terminal/terminal.ts";
 
 export interface TerminalSetup {
   platform: NodeJS.Platform;
@@ -84,7 +85,7 @@ function environmentHints(env: NodeJS.ProcessEnv): EnvironmentHints {
     /^(?:tmux|screen)/u.test(term) ||
     program === "tmux" ||
     program === "screen";
-  const remote = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].some((key) => envPresent(env, key));
+  const remote = remoteTerminal(env);
   const rex = program === "rex" || (!program && term === "xterm-rex");
   return { program, multiplexed, remote, rex, capable: rex || capableTerminal(env, program, term) };
 }

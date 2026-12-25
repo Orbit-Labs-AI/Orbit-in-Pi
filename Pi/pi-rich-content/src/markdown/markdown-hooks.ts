@@ -10,6 +10,7 @@ type MouseHandler = (this: NativeMarkdown, event: TuiMouseEvent) => TuiMouseEven
 
 interface Hooks {
   active(): boolean;
+  invalidated(component: NativeMarkdown): void;
   render(component: NativeMarkdown, width: number): readonly string[];
   token(component: NativeMarkdown, token: Token, width: number, next?: string, style?: unknown): string[];
   inline(component: NativeMarkdown, tokens: Token[], style?: unknown): string;
@@ -80,13 +81,18 @@ export function checkMarkdown(tui: Tui, version: string) {
 export function bindMarkdown(tui: Tui, options: AdapterOptions, roles: CopyRoles, hooks: Hooks) {
   const prototype = tui.Markdown.prototype as unknown as NativeMarkdown & { handleMouse?: MouseHandler };
   // Capture once: the token hot path should never look up an original method in a proxy.
+  const invalidate = prototype.invalidate;
   const native: NativeMethods = {
     render: prototype.render,
     renderToken: prototype.renderToken,
     renderInline: prototype.renderInlineTokens,
-    invalidate: prototype.invalidate,
+    invalidate(this: NativeMarkdown) {
+      hooks.invalidated(this);
+      invalidate.call(this);
+    },
   };
-  const patch = patchMethods(prototype, { owner: "adapter", needs: ["invalidate", "applyDefaultStyle"] }, () => ({
+  const patch = patchMethods(prototype, { owner: "adapter", needs: ["applyDefaultStyle"] }, () => ({
+    invalidate: native.invalidate,
     render(width) {
       return hooks.active() ? hooks.render(this, width) : native.render.call(this, width);
     },

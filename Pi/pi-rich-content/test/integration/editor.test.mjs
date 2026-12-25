@@ -1,215 +1,537 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createDraftPreview } from "../../src/input/draft.ts";
-import { editorBlocks } from "../../src/input/editor-document.ts";
+import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
+import { sentPrompts } from "../../src/attachments/sent.ts";
 import { installRichInput } from "../../src/input/editor.ts";
-import { installAdapter } from "../../src/markdown/adapter.ts";
-import { typesetCells } from "../../src/pictures/math-worker.mjs";
-import { sdk, sdkFile, tui, piVersion, styledTheme, plainTheme } from "../support/host.mjs";
-const { KeybindingsManager } = await import(sdkFile("core/keybindings.js").href);
-const themes = await import(sdkFile("modes/interactive/theme/theme.js").href);
-const editorTheme = {
-  borderColor: (text) => text,
-  selectList: Object.fromEntries(
-    ["selectedPrefix", "selectedText", "description", "scrollInfo", "noMatch"].map((key) => [key, (text) => text]),
-  ),
-};
-const text = (rows) => rows.map(tui.stripTerminalSequences).join("\n");
+import { attach } from "../support/attachments.mjs";
+import { editorTheme, fixture, KeybindingsManager, methods, Terminal, text } from "../support/field.mjs";
+import { plainTheme, sdk, styledTheme, tui } from "../support/host.mjs";
+import { noisePng } from "../support/visual-fixtures.mjs";
+
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const placeholder = "\u{10eeee}";
-class Terminal {
-  columns = 80;
-  rows = 40;
-  writes = [];
-  kittyProtocolActive = false;
-  start(input, resize) {
-    this.input = input;
-    this.resize = resize;
+const uploads = (terminal) => terminal.writes.join("").match(/\x1b_Ga=T,/g)?.length ?? 0;
+
+test("marks show only while the cursor is on what they belong to, and no line moves for them", (t) => {
+  const f = fixture(t);
+  for (const [source, cursor, rendered, open] of [
+    ["a **bold** word", [0, 5], ["a bold word"], ["a **bold** word"]],
+    ["a **bold** and _more_", [0, 17], ["a bold and more"], ["a bold and _more_"]],
+    ["see [docs](http://a.b) now", [0, 6], ["see docs now"], ["see [docs](http://a.b) now"]],
+    ["`code` and \\*", [0, 11], ["code and *"], ["code and \\*"]],
+    ["a $x_i$ b", [0, 3], ["a xᵢ b"], ["a $x_i$ b"]],
+    ["## Title", [0, 5], ["Title"], ["## Title"]],
+    ["## A **b** c", [0, 7], ["A b c"], ["A **b** c"]],
+    ["### Sub", [0, 4], ["▌ Sub"], ["### Sub"]],
+    ["Title\n---", [0, 2], ["Title", "─".repeat(79)], ["Title", "---"]],
+    ["- one\n- two", [1, 4], ["• one", "• two"], ["• one", "• two"]],
+    ["- one\n- two", [1, 0], ["• one", "• two"], ["• one", "- two"]],
+    ["- a\n  - [x] b", [1, 4], ["• a", "  ☑ b"], ["• a", "  - [x] b"]],
+    ["1. [ ] c", [0, 7], ["1. ☐ c"], ["1. ☐ c"]],
+    ["> said **so**", [0, 9], ["│ said so"], ["│ said **so**"]],
+    ["> said", [0, 0], ["│ said"], ["> said"]],
+    ["---", [0, 1], ["─".repeat(79)], ["---"]],
+    [
+      "| A | B |\n|---|--:|\n| x | **yy** |",
+      [2, 9],
+      ["│ A │      B │", "├───┼────────┤", "│ x │     yy │"],
+      ["│ A │      B │", "├───┼────────┤", "│ x │ **yy** │"],
+    ],
+    [
+      "| A | B |\n|---|--:|\n| x | yy |",
+      [1, 2],
+      ["│ A │  B │", "├───┼────┤", "│ x │ yy │"],
+      ["│ A │  B │", "|---|--:|", "│ x │ yy │"],
+    ],
+  ]) {
+    f.editor.setText(`${source}\n\nEnd`);
+    assert.deepEqual(f.shown(), [...rendered, "", "End"], source);
+    f.place(...cursor);
+    assert.deepEqual(f.shown(), [...open, "", "End"], `${source} at ${cursor}`);
+    assert.equal(f.editor.getText(), `${source}\n\nEnd`, "nothing of this is in the text");
   }
-  stop() {}
-  async drainInput() {}
-  write(value) {
-    this.writes.push(value);
+});
+
+test("code and formulas show their source in the rows they have", (t) => {
+  const f = fixture(t);
+  f.editor.setText("```js\nconst x = 1;\n```\n$$\n\\frac{a}{b}\n$$\nEnd");
+  const [top, code, bottom, ...formula] = f.shown();
+  assert.match(top, /^── js ─+$/);
+  assert.equal(code, "const x = 1;");
+  assert.match(bottom, /^─+$/);
+  assert.deepEqual(
+    formula.map((row) => row.trim()),
+    ["a", "───", "b", "End"],
+  );
+  f.place(1, 3);
+  assert.deepEqual(f.shown().slice(0, 3), ["```js", "const x = 1;", "```"]);
+  f.place(4, 2);
+  assert.deepEqual(f.shown().slice(3), ["$$", "\\frac{a}{b}", "$$", "End"]);
+});
+
+test("code, rules, tables and formulas show inside items and quotes as well", (t) => {
+  const f = fixture(t);
+  for (const [source, rendered] of [
+    ["- run\n  ```sh\n  ls -l\n  ```", ["• run", `  ── sh ${"─".repeat(31)}`, "  ls -l", `  ${"─".repeat(37)}`]],
+    ["> ```js\n> a;\n> ```", [`│ ── js ${"─".repeat(31)}`, "│ a;", `│ ${"─".repeat(37)}`]],
+    ["```js  the words behind it \na;\n```", [`── js  the words behind it ${"─".repeat(12)}`, "a;", "─".repeat(39)]],
+    ["1. a\n   ---", ["1. a", `   ${"─".repeat(36)}`]],
+    ["> | a | b |\n> |---|---|\n> | 1 | 2 |", ["│ │ a │ b │", "│ ├───┼───┤", "│ │ 1 │ 2 │"]],
+    ["> $$x^2$$", ["│                  x²"]],
+  ]) {
+    f.editor.setText(`${source}\n\nEnd`);
+    assert.deepEqual(f.shown(40), [...rendered, "", "End"], source);
+    f.place(1, 3);
+    assert.equal(f.shown(40).length, rendered.length + 2, source);
   }
-  moveBy() {}
-  hideCursor() {}
-  showCursor() {}
-  clearLine() {}
-  clearFromCursor() {}
-  clearScreen() {}
-  setTitle() {}
-  setProgress() {}
-  setProgramStatus() {}
-}
-function fixture(t, { kitty = false, cwd = tmpdir(), host } = {}) {
-  const caps = tui.getCapabilities(),
-    cells = tui.getCellDimensions();
-  tui.setCapabilities({ images: kitty ? "kitty" : null, trueColor: true, hyperlinks: true });
-  tui.setCellDimensions({ widthPx: 8, heightPx: 16 });
-  sdk.initTheme("dark", false);
-  const terminal = host?.terminal ?? new Terminal();
-  host ??= { terminal, mode: "regular", requestRender() {} };
-  let enabled = true,
-    assist = true,
-    nativeEditor = true,
-    dock = false,
-    showImages = false;
-  let preview, rich;
-  const renders = [];
-  const editor = new sdk.CustomEditor(host, editorTheme, new KeybindingsManager());
-  editor.focused = true;
-  const adapter = installAdapter(tui, piVersion, {
-    enabled: () => true,
-    images: () => kitty,
-    placeholders: () => kitty,
-    foreground: () => "#eeeeee",
-    math: (request) => typesetCells({ ...request, ...request.cells }),
-    draftMath: (request) => typesetCells({ ...request, ...request.cells }),
-    warn: () => assert.fail("Unexpected Markdown fallback"),
+});
+
+test("a row whose marks are too long goes on beyond its edge, around the cursor", (t) => {
+  const f = fixture(t);
+  const address = `https://example.com/${"path/".repeat(20)}end`;
+  f.editor.setText(`Read [the guide](${address}) before you go on with the work that is left\nEnd`);
+  const rows = f.shown(40);
+  assert.deepEqual(rows, ["Read the guide before you go on with", "the work that is left", "End"]);
+  f.place(0, 8);
+  assert.deepEqual(f.shown(40), ["Read [the guide](https://example.com/p…", ...rows.slice(1)]);
+  f.place(0, 17 + address.length);
+  const [first, ...others] = f.shown(40);
+  assert.match(first, /^….*path\/end\) bef.*…$/, "the end of the address, and more on both sides");
+  assert.deepEqual(others, rows.slice(1));
+});
+
+test("later rows of a list item or quote begin under its text", (t) => {
+  const f = fixture(t);
+  f.editor.setText("- one two three four\n10. one two three four\n> - one two three four\nEnd");
+  assert.deepEqual(f.shown(15), [
+    "• one two",
+    "  three four",
+    "10. one two",
+    "    three four",
+    "│ • one two",
+    "│   three four",
+    "End",
+  ]);
+});
+
+test("Enter, Tab, Shift+Tab and Backspace work on the list in the middle of a text", (t) => {
+  const f = fixture(t);
+  f.editor.setText("Do this:\n1. first thing\n2. second\n\nThanks");
+  f.place(1, 8);
+  f.press("Newline");
+  assert.equal(f.editor.getText(), "Do this:\n1. first\n2. thing\n3. second\n\nThanks");
+  assert.deepEqual(f.editor.getCursor(), { line: 2, col: 3 });
+  f.press("Tab");
+  assert.equal(f.editor.getText(), "Do this:\n1. first\n   1. thing\n2. second\n\nThanks");
+  f.press("Shift+Tab");
+  assert.equal(f.editor.getText(), "Do this:\n1. first\n2. thing\n3. second\n\nThanks");
+  f.press("Backspace");
+  assert.equal(f.editor.getText(), "Do this:\n1. first\nthing\n2. second\n\nThanks");
+  for (const before of ["2. thing\n3. second", "   1. thing\n2. second", "2. thing\n3. second"]) {
+    f.press("Undo");
+    assert.equal(f.editor.getText(), `Do this:\n1. first\n${before}\n\nThanks`, "each key is one step");
+  }
+  f.press("Undo");
+  assert.equal(f.editor.getText(), "Do this:\n1. first thing\n2. second\n\nThanks");
+  assert.deepEqual(f.editor.getCursor(), { line: 1, col: 8 });
+});
+
+test("a key that has nothing to do with the structure does what it does in Pi", async (t) => {
+  const f = fixture(t);
+  let cycled = 0;
+  f.editor.onAction("app.thinking.cycle", () => cycled++);
+  const asked = [];
+  f.editor.setAutocompleteProvider({
+    getSuggestions: async (lines, line, col) => void asked.push(lines[line].slice(0, col)),
+    applyCompletion: () => assert.fail("nothing to apply"),
   });
-  adapter.attachTerminal(terminal);
-  const oldLayout = sdk.CustomEditor.prototype.getVisualLayout,
-    oldInput = tui.Editor.prototype.handleInput;
-  rich = installRichInput(sdk.CustomEditor, tui, piVersion, {
-    enabled: () => enabled,
-    assist: () => assist,
-    nativeEditor: () => nativeEditor,
-    epoch: () => adapter.epoch(),
-    changed: () => preview?.sync(),
-    retain: (rows) => adapter.retainInput(rows),
-    render: (source, width) => {
-      renders.push(source);
-      return adapter.renderInput(() => preview.renderInput(source, width));
-    },
-    clear: () => adapter.clearInput(),
-    invalidate: () => preview?.invalidate(),
-  });
-  assert.equal(rich.ready, true);
-  preview = createDraftPreview(tui, {
-    protocol: () => tui.getCapabilities().images,
-    host,
-    cwd,
-    ui: {
-      getEditorText: () => editor.getExpandedText(),
-      get theme() {
-        return themes.getThemeByName("dark");
-      },
-      confirm: async () => false,
-    },
-    enabled: () => enabled || dock,
-    dock: () => dock,
-    showImages: () => showImages,
-    markdownTheme: () => styledTheme,
-    useDraft: (value) => adapter.useDraft(value),
-    useInput: (value) => adapter.useInput(value),
-    clearMath: () => adapter.clearDraft(),
-    requestRender: () => {
-      preview.invalidate();
-      rich.refresh();
-      host.requestRender();
-    },
-  });
-  t.after(() => {
-    rich.dispose();
-    preview.dispose();
-    adapter.dispose();
-    assert.equal(sdk.CustomEditor.prototype.getVisualLayout, oldLayout);
-    assert.equal(tui.Editor.prototype.handleInput, oldInput);
-    tui.setCapabilities(caps);
-    tui.setCellDimensions(cells);
-  });
-  return {
-    editor,
-    preview,
-    rich,
-    adapter,
-    terminal,
-    renders,
-    set enabled(value) {
-      enabled = value;
-      rich.invalidate();
-    },
-    set assist(value) {
-      assist = value;
-    },
-    set nativeEditor(value) {
-      nativeEditor = value;
-      rich.invalidate();
-    },
-    set dock(value) {
-      dock = value;
-    },
-    set showImages(value) {
-      showImages = value;
-      preview.invalidate();
-      rich.invalidate();
-    },
+  f.editor.setText("text");
+  f.press("Shift+Tab");
+  f.editor.setText("- a\n- top");
+  f.press("Shift+Tab");
+  assert.equal(cycled, 2, "outside a nested item Shift+Tab changes how long the model thinks");
+  f.editor.setText("- a\n  - b");
+  f.press("Shift+Tab");
+  assert.equal(cycled, 2);
+  assert.equal(f.editor.getText(), "- a\n- b");
+  for (const draft of ["- see src/ma", "- only item", "see ma"]) {
+    f.editor.setText(draft);
+    f.press("Tab");
+    await wait(5);
+  }
+  assert.deepEqual(asked, ["- see src/ma", "see ma"], "Tab completes a path, also in an item");
+});
+
+test("an added marker or quote sign goes when nothing follows it or the line is begun by hand", (t) => {
+  const f = fixture(t);
+  let sent;
+  f.editor.onSubmit = (value) => (sent = value);
+  for (const [typed, expected] of [
+    ["- a\n\nNext", "- a\n\nNext"],
+    ["> > a\n\nNext", "> > a\n\nNext"],
+    ["- a\n- b", "- a\n- b"],
+    ["1. a\n2. b\n3. c", "1. a\n2. b\n3. c"],
+    ["- a\n  - b\n- c", "- a\n  - b\n- c"],
+    ["- [x] a\n- [ ] b", "- [x] a\n- [ ] b"],
+    ["> a\n> b", "> a\n> b"],
+    ["> - a\n> - b", "> - a\n> - b"],
+    ["> a\n>\n> b", "> a\n>\n> b"],
+    ["- a\n  more\n  text", "- a\n  more\n  text"],
+    ["- a\n# Title", "- a\n# Title"],
+    ["- a\n---", "- a\n---"],
+    ["- a\n```js", "- a\n```js"],
+    // Code goes on where the line above began, and its fence closes it from there.
+    ["```py\ndef f():\n    return 1\n```\n1. b", "```py\ndef f():\n    return 1\n```\n1. b"],
+    ["- a\n  ```sh\nrun\n  more\n```\n- b", "- a\n  ```sh\n  run\n    more\n  ```\n- b"],
+    // Text goes on from the marker, which stays.
+    ["- a\nb", "- a\n- b"],
+    ["- a\n--flag", "- a\n- --flag"],
+    ["1. a\n2 apples", "1. a\n2. 2 apples"],
+    ["> a\nb", "> a\n> b"],
+  ]) {
+    f.type(typed);
+    assert.equal(f.editor.getText(), expected, JSON.stringify(typed));
+    f.press("Enter");
+    assert.equal(sent, expected);
+  }
+  // What is pasted may bring its own marker, or be the text of the item. A long one stands there as a label.
+  const long = Array.from({ length: 11 }, (_, index) => `- item ${index}`).join("\n");
+  for (const [pasted, expected, before] of [
+    ["- b\n- c", "- a\n- b\n- c", "- a\n"],
+    ["## Next", "- a\n## Next", "- a\n"],
+    [long, `- a\n${long}`, "- a\n"],
+    ["word", "- a\n- word", "- a\n- "],
+    [long.replaceAll("- ", ""), `- a\n- ${long.replaceAll("- ", "")}`, "- a\n- "],
+  ]) {
+    f.editor.setText("- a");
+    f.press("Newline", `\x1b[200~${pasted}\x1b[201~`);
+    assert.equal(f.editor.getExpandedText(), expected);
+    f.press("Undo");
+    assert.equal(f.editor.getText(), before, "a paste is one step");
+  }
+  f.editor.setText("- a\n- cut");
+  f.press("\x17", "Backspace", "Backspace", "Newline", "\x19");
+  assert.equal(f.editor.getText(), "- a\n- cut", "what comes back from the kill ring is written behind it as well");
+});
+
+test("a file dropped behind an offered marker belongs to the item", async (t) => {
+  const f = fixture(t);
+  const { attachments } = attach(tmpdir(), f.editor);
+  t.after(() => sentPrompts().clear());
+  const report = join(tempDir(t), "report.pdf");
+  writeFileSync(report, "%PDF-1.7");
+  f.type("- read this:\n");
+  f.press(`\x1b[200~${report}\x1b[201~`);
+  assert.match(f.editor.getText(), /^- read this:\n- \[PDF #1\] ?$/);
+  f.press("Undo");
+  assert.equal(f.editor.getText(), "- read this:\n- ");
+  await attachments.dispose();
+});
+
+test("the next marker is dim and no text until something stands behind it", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  const dim = () => /\x1b\[90m(.*?)\x1b\[39m\x1b_pi:c/.exec(editor.render(80).join("\n"))?.[1];
+  for (const [draft, marker, row] of [
+    ["- a", "- ", "• "],
+    ["- [x] a", "- [ ] ", "☐ "],
+    ["> - a", "> - ", "│ • "],
+    ["- a\n  - b", "  - ", "  ◦ "],
+    ["9. a", "10. ", "10. "],
+  ]) {
+    editor.setText(draft);
+    f.press("Newline");
+    assert.equal(editor.getText(), `${draft}\n`);
+    assert.equal(dim(), row);
+    f.rendered = false;
+    assert.equal(dim(), marker, "as it would be written");
+    f.rendered = true;
+    f.type("x");
+    assert.equal(editor.getText(), `${draft}\n${marker}x`);
+    assert.equal(dim(), undefined);
+  }
+  // In the middle of a list the others count on from it, unless a line of another kind is typed there.
+  editor.setText("1. a\n2. b");
+  f.place(0, 4);
+  f.press("Newline");
+  assert.equal(editor.getText(), "1. a\n\n2. b");
+  f.type("#");
+  assert.equal(editor.getText(), "1. a\n2. #\n3. b");
+  f.type(" T");
+  assert.equal(editor.getText(), "1. a\n# T\n2. b");
+  editor.setText("- a\n  - b\n    - c");
+  f.press("Newline");
+  assert.equal(f.shown(6).at(-1), "   ▪", "a narrow field shows its end");
+  f.shown();
+  f.press("Up");
+  assert.deepEqual(editor.getCursor(), { line: 2, col: 6 }, "Up keeps the column behind it");
+  f.press("Down");
+  for (const typed of ["", "([{"]) {
+    f.type(typed);
+    for (const padding of [0, 1])
+      for (let width = 1; width < 14; width++) {
+        editor.setPaddingX(padding);
+        const rows = editor.render(width);
+        assert.ok(
+          rows.every((row) => tui.visibleWidth(row) <= width),
+          `${typed} at width ${width}`,
+        );
+        assert.equal(rows.join("").split(tui.CURSOR_MARKER).length, 2);
+      }
+  }
+});
+
+test("an offered marker belongs to its place: it waits there, moves by levels and ends with any other edit", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  const start = () => {
+    editor.setText("1. a\n   - b");
+    f.press("Newline");
   };
-}
-
-test("block spans cover source exactly, including whitespace, definitions, incomplete fences and multiline math", () => {
-  const source = "[id]: ./x.png\n\n## Title\n\n- one\n- two\n\n$$\n\\frac{a}{b}\n\n+c\n$$\n\nPlain tail";
-  const blocks = editorBlocks(source);
-  assert.ok(blocks);
-  assert.equal(blocks[0].first, 0);
-  assert.equal(blocks.at(-1).last, source.split("\n").length - 1);
-  for (const [index, block] of blocks.entries()) {
-    assert.equal(block.source, source.slice(block.start, block.end));
-    if (index) assert.equal(block.first, blocks[index - 1].last + 1);
+  start();
+  f.press("Up", "Down");
+  f.type("x");
+  assert.equal(editor.getText(), "1. a\n   - b\n   - x", "the cursor went away and came back");
+  start();
+  f.press("Shift+Tab");
+  assert.equal(editor.getText(), "1. a\n   - b\n");
+  f.type("x");
+  assert.equal(editor.getText(), "1. a\n   - b\n2. x");
+  start();
+  f.press("Newline", "Newline");
+  f.type("x");
+  assert.equal(editor.getText(), "1. a\n   - b\n\nx", "out of both lists");
+  for (const [count, expected] of [
+    [1, "- a\n  - b\n    more\n    x"],
+    [2, "- a\n  - b\n    more\n\n  x"],
+    [3, "- a\n  - b\n    more\n\nx"],
+    [4, "- a\n  - b\n    more\n\n\nx"],
+  ]) {
+    editor.setText("- a\n  - b\n    more");
+    f.press(...Array(count).fill("Newline"));
+    f.type("x");
+    assert.equal(editor.getText(), expected, `${count} new lines in the text of an item`);
   }
-  assert.ok(blocks.some((block) => block.source.includes("\\frac") && block.source.endsWith("$$") && block.renderable));
-  assert.equal(editorBlocks("```js\n**literal**").at(-1).renderable, false);
-  assert.equal(editorBlocks("$$\nx_i\n\nunfinished").at(-1).renderable, false);
-  assert.equal(editorBlocks("plain text")[0].renderable, false);
-  assert.equal(editorBlocks("/model\n**literal**"), undefined);
-  assert.equal(editorBlocks("x".repeat(16_385)), undefined);
-  assert.equal(editorBlocks("# H\n".repeat(128).trimEnd()).length, 128);
-  assert.equal(editorBlocks("# H\n".repeat(128)), undefined, "a final literal span also counts toward the cap");
+  start();
+  f.press("Backspace", "Backspace");
+  assert.equal(editor.getText(), "1. a\n   - b", "the marker goes, then the line");
+  for (const [edit, line] of [
+    ["!", "   - b!"],
+    ["\x1b[200~ c\x1b[201~", "   - b c"],
+    ["\x17", "   - "],
+    ["Backspace", "   - "],
+  ]) {
+    start();
+    f.press("Up", "End", edit, "Down");
+    f.type("x");
+    assert.equal(editor.getText(), `1. a\n${line}\nx`, `an edit elsewhere ends it: ${JSON.stringify(edit)}`);
+  }
 });
 
-test("default rich input renders completed syntax without a draft above it; cursor entry reveals source", (t) => {
-  const { editor, preview } = fixture(t);
-  editor.setText("**Synthetic bold**");
-  assert.deepEqual(preview.render(80), [], "dock remains disabled");
-  let rows = editor.render(80);
-  assert.match(text(rows), /Synthetic bold/);
-  assert.doesNotMatch(text(rows), /\*\*/);
-  assert.match(rows.join(""), /\x1b\[1m/);
-  assert.equal(rows.join("").split(tui.CURSOR_MARKER).length - 1, 1);
-  assert.equal(editor.getText(), "**Synthetic bold**");
-  editor.handleInput("\x1b[D");
-  assert.match(text(editor.render(80)), /\*\*Synthetic bold\*\*/);
-  editor.handleInput("\x05");
-  assert.doesNotMatch(text(editor.render(80)), /\*\*/);
-  editor.handleMouse({ type: "click", button: "left", x: 5, y: 1, width: 80, height: 3 });
-  assert.equal(editor.getCursor().col, 0);
-  assert.match(text(editor.render(80)), /\*\*Synthetic bold\*\*/);
+test("a marker that was not used is not sent, whichever key sends and wherever the cursor is", (t) => {
+  const f = fixture(t);
+  const sent = [];
+  f.editor.onSubmit = (value) => sent.push(value);
+  f.editor.onAction("app.message.followUp", () => sent.push(f.editor.getExpandedText().trim()));
+  const ways = [
+    ["Newline"],
+    ["Newline", "Tab"],
+    ["Newline", "Newline"],
+    ["Newline", "Up"],
+    ["Newline", "Left", "Right"],
+  ];
+  for (const keys of ways) {
+    f.editor.setText("- a\n  - b");
+    f.press(...keys, "Enter");
+    f.editor.setText("- a\n  - b");
+    f.press(...keys, "Alt+Enter");
+  }
+  assert.deepEqual(sent, Array(2 * ways.length).fill("- a\n  - b"));
+  f.editor.setText("- a");
+  f.press("Newline", "Left", "Right", "Backspace");
+  assert.equal(f.editor.getText(), "- a\n", "one Backspace takes the marker back");
 });
 
-for (const source of [
-  "## Heading",
-  "- one\n- two",
-  "> quoted **words**",
-  "| A | B |\n| - | - |\n| x | y |",
-  "```js\nconst x = 1;\n```",
-  "$$\n\\frac{a}{b}\n$$",
-])
-  test(`in-field block rendering and source reveal: ${JSON.stringify(source)}`, (t) => {
-    const { editor } = fixture(t);
-    editor.setText(source);
-    const rows = editor.render(60);
-    assert.equal(editor.getText(), source);
-    assert.ok(rows.every((row) => tui.visibleWidth(row) <= 60));
-    assert.equal(rows.join("").split(tui.CURSOR_MARKER).length - 1, 1);
-    editor.handleInput("\x1b[D");
-    assert.equal(editor.getText(), source);
-    const revealed = text(editor.render(60));
-    if (source.includes("\\frac")) assert.match(revealed, /\\frac/);
-    else assert.ok(revealed.includes(source.split("\n").at(-1)));
-  });
+test("what is written behind a marker is sent, also a number or a sign that could begin another one", (t) => {
+  const f = fixture(t);
+  let sent;
+  f.editor.onSubmit = (value) => (sent = value);
+  for (const [draft, marker] of [
+    ["- 苹果", "- "],
+    ["1. 苹果", "2. "],
+    ["> 苹果", "> "],
+    ["- [ ] 苹果", "- [ ] "],
+  ])
+    for (const words of ["123", "7", "#", "-", "**", "`"])
+      for (const keys of [[], ["Newline"], ["Up"], ["Newline", "Newline"], ["Left"], ["Undo", "7"]]) {
+        f.type(`${draft}\n${words}`);
+        f.press(...keys, "Enter");
+        const expected = keys[0] === "Undo" ? "7" : words;
+        assert.equal(sent, `${draft}\n${marker}${expected}`, JSON.stringify([draft, words, keys]));
+      }
+  f.type("- 苹果\n123");
+  f.press("Tab");
+  assert.equal(f.editor.getText(), "- 苹果\n  - 123");
+});
+
+test("nothing that was offered in one prompt acts on the next, whatever that says", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  let sent;
+  editor.onSubmit = (value) => (sent = value);
+  const paste = (value) => f.press(`\x1b[200~${value}\x1b[201~`);
+  f.type("$\\fra");
+  f.press("Tab", "Enter");
+  assert.equal(sent, "$\\frac{}{}");
+  paste("function() {}{}");
+  f.press("Left", "Left", "Left", "Backspace");
+  assert.equal(editor.getText(), "function() }{}", "the braces of a completed command go together, others one by one");
+  editor.setText("");
+  // The same words, but pasted, put there by a program or recalled.
+  const ways = [paste, (value) => editor.setText(value), (value) => (editor.addToHistory(value), f.press("Up", "End"))];
+  for (const again of ways) {
+    editor.setText("");
+    f.type("说明 (");
+    assert.deepEqual(f.shown(), ["说明 ( )"]);
+    f.press("Enter");
+    again("说明 (");
+    f.press("End", "Right", "Enter");
+    assert.equal(sent, "说明 (");
+    f.type("- a\n");
+    f.press("Enter");
+    again("- a\n- ");
+    f.press("Enter");
+    assert.equal(sent, "- a\n-", "a marker somebody wrote is text");
+  }
+});
+
+test("closing signs are taken over only where they show, and only by a key that asks for them", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  const keys = ["Down", "Right", "End", "\x1b[1;3C"];
+  const draft = `${"x".repeat(17)} (`;
+  for (const key of keys) {
+    editor.setText("");
+    f.type(draft);
+    assert.deepEqual(f.shown(20), [draft], "no room behind the cursor");
+    f.press(key);
+    assert.equal(editor.getText(), draft, JSON.stringify(key));
+    assert.deepEqual(f.shown(40), [`${draft} )`], "in a wider field it shows");
+    f.press(key);
+    assert.equal(editor.getText(), key === "Down" ? draft : `${draft})`, JSON.stringify(key));
+  }
+  editor.setText("");
+  f.type("(ab");
+  f.press("Backspace");
+  assert.deepEqual(f.shown(), ["(a )"], "it goes on while one corrects the words");
+  // The last sign ends at the edge, whatever the rows before it hold.
+  for (const width of [9, 10, 11, 12]) {
+    editor.setText("");
+    f.type("one two ([");
+    const shows = f.shown(width).join("").endsWith("])");
+    f.press("End");
+    assert.equal(editor.getText(), shows ? "one two ([])" : "one two ([", `at width ${width}`);
+  }
+});
+
+test("source mode lasts until it is left, and the keys know the structure there too", (t) => {
+  const f = fixture(t);
+  f.editor.setText("## Title\n- **a**");
+  assert.deepEqual(f.shown(), ["Title", "• **a**"]);
+  assert.match(f.border(), /─ ⌃⇧S for source ──$/);
+  f.rendered = false;
+  for (const keys of [[], ["Up"], ["End", "Left"], ["Down", "End"]]) {
+    f.press(...keys);
+    assert.deepEqual(f.shown(), ["## Title", "- **a**"], keys.join(" "));
+  }
+  assert.match(f.border(), /─ source · ⌃⇧S to render ──$/);
+  f.press("Newline");
+  f.type("b");
+  assert.equal(f.editor.getText(), "## Title\n- **a**\n- b");
+  f.rendered = true;
+  assert.deepEqual(f.shown(), ["Title", "• a", "• b"]);
+  f.editor.setText("only words");
+  assert.match(f.border(), /^─+$/, "nothing to switch");
+  f.editor.setText("## A\n".repeat(60));
+  f.place(0, 0);
+  assert.match(f.border(), /↓ \d+ more .*⌃⇧S for source/);
+});
+
+test("Up and Down keep to the column one sees, and pass what holds no text", async (t) => {
+  const f = fixture(t);
+  f.editor.setText("0123456789\n**bold** 789\nab\n[link](http://example.com) 6789");
+  f.place(0, 6);
+  f.shown();
+  f.press("Down");
+  assert.deepEqual(f.editor.getCursor(), { line: 1, col: 10 }, "the 7 behind the word, whose marks did not show");
+  f.shown();
+  f.press("Down");
+  assert.deepEqual(f.editor.getCursor(), { line: 2, col: 2 });
+  f.shown();
+  f.press("Down");
+  assert.deepEqual(f.editor.getCursor(), { line: 3, col: 28 }, "back at the column before the short line");
+  f.shown();
+  f.press("Up", "Up", "Up");
+  assert.deepEqual(f.editor.getCursor(), { line: 0, col: 6 });
+});
+
+test("a click and the arrows reach the line of a formula's source that a row stands for", (t) => {
+  const f = fixture(t);
+  f.editor.setText("Before\n$$\n\\frac{a}{b}\n$$\nAfter");
+  const click = (y) => f.editor.handleMouse({ type: "click", button: "left", x: 35, y, width: 80, height: 7 });
+  f.shown();
+  click(3);
+  assert.deepEqual(f.editor.getCursor(), { line: 2, col: 0 });
+  assert.equal(f.shown()[2], "\\frac{a}{b}");
+  f.place(4, 0);
+  for (const line of [3, 2, 1, 0]) {
+    f.shown();
+    f.press("Up");
+    assert.equal(f.editor.getCursor().line, line);
+  }
+  // Once the source shows, a place in it is what one sees there.
+  f.editor.setText("Before\n$$\nabcdef\nghi123\n$$\nAfter");
+  f.place(2, 4);
+  assert.equal(f.shown()[2], "abcdef");
+  f.press("Down");
+  assert.deepEqual(f.editor.getCursor(), { line: 3, col: 4 });
+  f.editor.handleMouse({ type: "click", button: "left", x: 2, y: 3, width: 80, height: 8 });
+  assert.deepEqual(f.editor.getCursor(), { line: 2, col: 2 });
+});
+
+test("the cursor stands on the separator of a table that was clicked, however wide the cell before it is", (t) => {
+  const f = fixture(t);
+  f.editor.setText("| very long name | b |\n|---|--:|\n| x | y |\n\nEnd");
+  const row = f.shown(50)[2];
+  assert.equal(row, "│ x              │ y │");
+  const click = (x) => f.editor.handleMouse({ type: "click", button: "left", x, y: 3, width: 50, height: 7 });
+  const column = () => tui.visibleWidth(f.editor.render(50)[3].split(tui.CURSOR_MARKER)[0]);
+  const bar = row.indexOf("│", 1);
+  click(bar);
+  assert.equal(column(), bar);
+  f.press("\x1b[3~");
+  assert.equal(f.editor.getText().split("\n")[2], "| x  y |", "and that is what Delete takes");
+  f.press("Undo");
+  click(bar - 5);
+  f.type("z");
+  assert.equal(f.editor.getText().split("\n")[2], "| x z| y |", "beside the words of a cell one writes behind them");
+});
+
+test("a page up at the top and a page down at the end stay where they are", (t) => {
+  const f = fixture(t);
+  f.editor.setText("- a\n- b\n\n$$\nx\n$$");
+  f.place(0, 2);
+  f.press("\x1b[5~");
+  assert.deepEqual(f.editor.getCursor(), { line: 0, col: 2 });
+  f.press("\x1b[6~");
+  assert.equal(f.editor.getCursor().line, 5);
+  f.press("\x1b[6~");
+  assert.equal(f.editor.getCursor().line, 5);
+});
 
 test("reference links and image definitions remain source-backed and resolve across block boundaries", (t) => {
   const { editor } = fixture(t);
@@ -249,36 +571,12 @@ test("input math admission is bounded across all blocks, independently of the op
   f.editor.setText(Array.from({ length: 40 }, (_, index) => `$x_{${index}}$`).join("\n\n") + "\n\nTail");
   f.editor.render(80);
   await Promise.resolve();
-  const uploads = () => f.terminal.writes.join("").match(/\x1b_Ga=T,/g)?.length ?? 0;
-  assert.equal(uploads(), 32, "one document-wide input allowance, not one per block");
+  assert.equal(uploads(f.terminal), 32, "one document-wide input allowance, not one per block");
   f.dock = true;
   f.preview.render(80);
   await Promise.resolve();
-  assert.equal(uploads(), 64, "the dock has its own admissions and placements");
+  assert.equal(uploads(f.terminal), 64, "the dock has its own admissions and placements");
   assert.equal(f.adapter.mathStatus().images, 0, "transcript budget is untouched");
-});
-
-test("vertical entry and mouse hits on any formula row reveal its complete source without trapping navigation", (t) => {
-  const { editor } = fixture(t);
-  const source = "Before\n\n$$\n\\frac{a}{b}\n$$\n\nAfter";
-  editor.setText(source);
-  editor.render(80);
-  editor.handleInput("\x1b[A");
-  editor.render(80);
-  editor.handleInput("\x1b[A");
-  editor.render(80);
-  assert.ok(editor.getCursor().line >= 2 && editor.getCursor().line <= 4);
-  assert.match(text(editor.render(80)), /\\frac/);
-  editor.setText(source);
-  const rows = editor.render(80);
-  const fractionRow = rows.findIndex(
-    (row, index) => index > 0 && index < rows.length - 1 && tui.stripTerminalSequences(row).includes("───"),
-  );
-  assert.ok(fractionRow > 0);
-  editor.handleMouse({ type: "click", button: "left", x: 35, y: fractionRow, width: 80, height: rows.length });
-  assert.equal(editor.getCursor().line, 2);
-  assert.match(text(editor.render(80)), /\\frac/);
-  assert.equal(editor.getText(), source);
 });
 
 test("plain text keeps exact native click coordinates and Unicode source navigation", (t) => {
@@ -292,66 +590,41 @@ test("plain text keeps exact native click coordinates and Unicode source navigat
   assert.equal(editor.getText(), "Plain 界😀 words");
 });
 
-test("a closing bracket and list prefix are only pixels until accepted", (t) => {
-  const { editor } = fixture(t);
+test("a closing bracket shows, but is no text until it is accepted", (t) => {
+  const f = fixture(t);
   const changed = [];
-  editor.onChange = (s) => changed.push(s);
-  for (const key of "ask (abc") editor.handleInput(key);
-  assert.match(text(editor.render(60)), /ask \(abc\)/);
-  assert.equal(editor.getText(), "ask (abc");
-  assert.equal(editor.getExpandedText(), "ask (abc");
-  assert.ok(changed.every((s) => !s.includes(")")));
-  editor.handleInput(")");
-  assert.equal(editor.getText(), "ask (abc)");
-  editor.setText("- first");
-  editor.handleInput("\n");
-  assert.equal(editor.getText(), "- first\n");
-  assert.match(text(editor.render(60)), /\n- /);
-  editor.handleInput("x");
-  assert.equal(editor.getText(), "- first\n- x");
-  editor.handleInput("\x1f");
-  assert.equal(editor.getText(), "- first\n");
+  f.editor.onChange = (value) => changed.push(value);
+  f.type("ask (abc");
+  assert.deepEqual(f.shown(), ["ask (abc )"]);
+  const [, under, beside] = /\x1b_pi:fc\x07(.*?)\x1b_pi:\/fc\x07(.*?) *$/.exec(f.editor.render(80)[1]);
+  assert.deepEqual(
+    [under, beside],
+    [" ", "\x1b[90m)\x1b[39m"],
+    "the cursor covers nothing, and what is beside it is dim",
+  );
+  assert.equal(f.editor.getText(), "ask (abc");
+  assert.equal(f.editor.getExpandedText(), "ask (abc");
+  assert.ok(changed.every((value) => !value.includes(")")));
+  f.type(")");
+  assert.equal(f.editor.getText(), "ask (abc)");
+  f.editor.setText("");
+  f.type("([x");
+  f.press("Right");
+  assert.equal(f.editor.getText(), "([x]");
+  assert.deepEqual(f.shown(), ["([x] )"]);
+  f.press("End");
+  assert.equal(f.editor.getText(), "([x])");
 });
 
 test("input formulas keep their pixels across a sequence of resizes without another key", (t) => {
   const { editor } = fixture(t, { kitty: true });
   const source = Array.from({ length: 20 }, (_, i) => "$a_{" + i + "}$").join(" ");
-  editor.setText(source);
+  editor.setText(`${source} end`);
   for (const width of [100, 120, 150, 135, 160]) {
     const rows = editor.render(width);
     assert.equal(rows.join("").match(/\u{10eeee}\p{M}*(?:\u{10eeee}\p{M}*)*/gu)?.length, 20, "width " + width);
-    assert.equal(editor.getText(), source);
+    assert.equal(editor.getText(), `${source} end`);
   }
-});
-
-test("list/newline and pairing assistance use single native undo transactions; Enter still submits exact source", (t) => {
-  const { editor } = fixture(t);
-  editor.setText("- [x] first");
-  editor.handleInput("\n");
-  assert.equal(editor.getText(), "- [x] first\n");
-  assert.match(text(editor.render(80)), /- \[ \] /);
-  editor.handleInput("\x1f");
-  assert.equal(editor.getText(), "- [x] first");
-  editor.setText("");
-  editor.handleInput("(");
-  assert.equal(editor.getText(), "(");
-  assert.ok(text(editor.render(80)).includes("()"));
-  assert.equal(editor.getCursor().col, 1);
-  editor.handleInput("\x7f");
-  assert.equal(editor.getText(), "");
-  editor.handleInput("\x1f");
-  assert.equal(editor.getText(), "(");
-  editor.setText("");
-  for (const key of "**bold**") editor.handleInput(key);
-  assert.equal(editor.getText(), "**bold**");
-  assert.doesNotMatch(text(editor.render(80)), /\*\*/);
-  let submitted;
-  editor.onSubmit = (value) => {
-    submitted = value;
-  };
-  editor.handleInput("\r");
-  assert.equal(submitted, "**bold**");
-  assert.equal(editor.getText(), "");
 });
 
 /** Ordinary prompts of every kind that a pairing assistant is tempted to change. */
@@ -475,6 +748,27 @@ test("what is typed key by key is what is sent, whatever the prompt", (t) => {
   }
 });
 
+test("whatever the keys, what is sent is what was typed", (t) => {
+  const f = fixture(t);
+  // Without list markers and quote signs, whose continuation is text the user goes on from.
+  const keys = [..."()[]{}`$_\\ a,:", "😀", "中", "Newline", "Backspace"];
+  let seed = 1;
+  for (let draft = 0; draft < 60; draft++) {
+    f.editor.setText("");
+    const typed = [];
+    for (let index = 0; index < 40; index++) {
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+      const key = keys[(seed >>> 8) % keys.length];
+      // Backspace joins no lines with a fence, which these keys can make.
+      if (key === "Backspace" && typed.at(-1) === "\n") continue;
+      f.press(key);
+      if (key === "Backspace") typed.pop();
+      else typed.push(key === "Newline" ? "\n" : key);
+      assert.equal(f.editor.getText(), typed.join(""));
+    }
+  }
+});
+
 test("a bracket nobody typed goes with a paste, an undo, a move, a click, a history search or a completion", async (t) => {
   const { editor } = fixture(t);
   let sent;
@@ -490,7 +784,7 @@ test("a bracket nobody typed goes with a paste, an undo, a move, a click, a hist
     return sent;
   };
   type("(see ");
-  assert.ok(text(editor.render(80)).includes("(see )"));
+  assert.ok(text(editor.render(80)).includes("(see  )"), "a space, the cursor and the bracket");
   paste("https://example.test/(a)");
   type(") now");
   assert.equal(send(), "(see https://example.test/(a)) now");
@@ -559,18 +853,16 @@ test("a bracket nobody typed goes with a paste, an undo, a move, a click, a hist
   assert.equal(send(), "(see src/main.ts)");
 });
 
-test("unambiguous Tab completion of LaTeX renders after typing over its brace", (t) => {
-  const { editor } = fixture(t);
-  for (const key of "$\\sq") editor.handleInput(key);
-  editor.handleInput("\t");
-  assert.equal(editor.getText(), "$\\sqrt{}");
-  editor.handleInput("x");
-  editor.handleInput("}");
-  editor.handleInput("$");
-  assert.equal(editor.getText(), "$\\sqrt{x}$");
-  assert.doesNotMatch(text(editor.render(80)), /\\sqrt|\$/);
-  editor.handleInput("\x1b[D");
-  assert.match(text(editor.render(80)), /\\sqrt/);
+test("Tab completes LaTeX, whose braces are typed over, and the formula shows once the cursor left it", (t) => {
+  const f = fixture(t);
+  f.type("$\\sq");
+  f.press("Tab");
+  assert.equal(f.editor.getText(), "$\\sqrt{}");
+  f.type("x}$");
+  assert.equal(f.editor.getText(), "$\\sqrt{x}$");
+  assert.deepEqual(f.shown(), ["$\\sqrt{x}$"]);
+  f.type(" ");
+  assert.doesNotMatch(f.shown()[0], /\\sqrt|\$/);
 });
 
 test("native history browsing restores the saved unsent draft after traversing rendered blocks", (t) => {
@@ -592,11 +884,10 @@ test("native history browsing restores the saved unsent draft after traversing r
 
 test("an open completion list keeps rendered blocks and their pixels; custom overlay rendering never deletes them", async (t) => {
   const f = fixture(t, { kitty: true });
-  f.editor.setText("$x_i$");
+  f.editor.setText("$x_i$ is");
   f.editor.render(80);
   await Promise.resolve();
-  const uploads = () => f.terminal.writes.join("").match(/\x1b_Ga=T,/g)?.length ?? 0;
-  const first = uploads();
+  const first = uploads(f.terminal);
   assert.ok(first > 0);
   class Overlay extends sdk.CustomEditor {}
   const overlay = new Overlay({ terminal: f.terminal, requestRender() {} }, editorTheme, new KeybindingsManager());
@@ -611,77 +902,76 @@ test("an open completion list keeps rendered blocks and their pixels; custom ove
   f.editor.render(80);
   await Promise.resolve();
   assert.equal(f.terminal.writes.length, beforeOverlay, "nothing is deleted or sent again");
-  assert.equal(uploads(), first);
+  assert.equal(uploads(f.terminal), first);
 });
 
 test("same-column cell-geometry changes cannot reuse input rows after another component clears graphics", async (t) => {
   const f = fixture(t, { kitty: true });
-  f.editor.setText("$x_i$");
+  f.editor.setText("$x_i$ is");
   f.editor.render(80);
   await Promise.resolve();
-  const uploads = () => f.terminal.writes.join("").match(/\x1b_Ga=T,/g)?.length ?? 0;
-  const first = uploads();
+  const first = uploads(f.terminal);
   assert.ok(first > 0);
   tui.setCellDimensions({ widthPx: 10, heightPx: 20 });
   new tui.Markdown("Reply", 0, 0, plainTheme).render(80);
   assert.match(f.terminal.writes.join(""), /\x1b_Ga=d,d=I/);
   f.editor.render(80);
   await Promise.resolve();
-  assert.ok(uploads() > first, "unchanged source/cursor/column count still needs newly scaled placements");
+  assert.ok(uploads(f.terminal) > first, "unchanged source/cursor/column count still needs newly scaled placements");
 });
 
-test("a key renders only the block it changes, and formulas the field still shows keep their pixels", async (t) => {
+test("a key lays out only the block it changes, however long the draft is", async (t) => {
   const f = fixture(t, { kitty: true });
-  f.editor.setText("## Title\n\n$x_i$ and **bold**\n\n- one\n- two\n\nTail");
-  f.editor.render(80);
+  const block = (index) =>
+    `## Part ${index}\n\n**Words** that go on until the row ends and the next one begins, \`${index}\`\n\n- one\n- two`;
+  const cost = async (blocks) => {
+    f.editor.setText(`$x_i$ and\n\n${Array.from({ length: blocks }, (_, index) => block(index)).join("\n\n")}\n\nTail`);
+    f.shown();
+    await Promise.resolve();
+    f.measured.count = f.renders.length = f.terminal.writes.length = 0;
+    f.type("typed");
+    f.shown();
+    return f.measured.count;
+  };
+  const short = await cost(20);
+  assert.ok(short > 0);
+  assert.equal(await cost(400), short, "a draft of 2,400 lines measures no more text for a key than one of 120");
+  assert.deepEqual(f.renders, [], "no formula is drawn again");
+  f.measured.count = 0;
+  for (let step = 0; step < 30; step++) {
+    f.press("Up");
+    f.shown();
+  }
   await Promise.resolve();
-  assert.equal(f.renders.length, 3, "three blocks have markup");
-  const uploads = () => f.terminal.writes.join("").match(/\x1b_Ga=T,/g)?.length ?? 0;
-  assert.equal(uploads(), 1);
-  f.renders.length = 0;
-  f.terminal.writes.length = 0;
-  for (const key of " is typed here") {
-    f.editor.handleInput(key);
-    f.editor.render(80);
-  }
-  assert.deepEqual(f.renders, [], "typing in the last paragraph renders no other block");
-  for (let step = 0; step < 12; step++) {
-    f.editor.handleInput("\x1b[A");
-    f.editor.render(80);
-  }
-  for (let step = 0; step < 12; step++) {
-    f.editor.handleInput("\x1b[B");
-    f.editor.render(80);
-  }
-  await Promise.resolve();
-  assert.ok(
-    f.renders.length <= 3,
-    "a block is rendered again at most once, for the row that leaves the cursor a column",
-  );
   assert.deepEqual(f.terminal.writes, [], "moving through the draft neither deletes nor sends a formula image");
   f.editor.setText("No formula");
-  f.editor.render(80);
+  f.shown();
   await Promise.resolve();
   assert.match(f.terminal.writes.join(""), /\x1b_Ga=d,d=I/, "the image goes once no block shows it");
 });
 
-test("a prompt past the size rich input renders costs what the native editor costs", (t) => {
+test("a key in the address of a link lays out no other address, however many there are", (t) => {
   const f = fixture(t);
-  const lines = Array.from({ length: 1000 }, (_, index) => `Line ${index} with **markup** and some more words`);
-  f.editor.setText(lines.join("\n"));
-  assert.match(text(f.editor.render(80)), /\*\*markup\*\*/);
-  let joined = 0;
-  const getText = f.editor.getText;
-  f.editor.getText = function () {
-    joined++;
-    return getText.call(this);
+  const cost = (count) => {
+    const names = Array.from({ length: count }, (_, index) => `[r${100 + index}]: http://${100 + index}.example`);
+    f.editor.setText(`words and more words\n\n${names.join("\n")}`);
+    f.shown();
+    f.measured.count = 0;
+    f.type("typed");
+    f.shown();
+    return f.measured.count;
   };
-  for (let step = 0; step < 20; step++) {
-    f.editor.handleInput("\x1b[A");
-    f.editor.render(80);
+  assert.equal(cost(400), cost(20));
+});
+
+test("the label of an attachment stays whole, whatever stands around it", (t) => {
+  const f = fixture(t);
+  for (const line of ["[Image #1]: why?", "[Image #1](left) and [PDF #2][Image #1]", "**[Image #1]**: see [Word #3]"]) {
+    f.editor.setText(`${line}\n\nLook at [Image #1] again\n\nEnd`);
+    const [first, , again] = f.shown();
+    assert.equal(first, line.replaceAll("**", ""));
+    assert.equal(again, "Look at [Image #1] again");
   }
-  assert.equal(joined, 0, "moving the cursor never joins the text");
-  assert.deepEqual(f.renders, []);
 });
 
 test("chips and paste markers stay text inside rendered blocks", (t) => {
@@ -728,124 +1018,120 @@ test("@ completion inserts the plain path, continues inside a folder and undoes,
   assert.equal(f.editor.getText(), "**Fix** this\n\nSee src/");
 });
 
-test("native keybinding remaps/conflicts take precedence over printable pairing and list assistance", (t) => {
-  const previous = tui.getKeybindings(),
-    nativeInput = tui.Editor.prototype.handleInput;
+test("Pi decides what a key means: a user's own bindings come before the structure", (t) => {
+  const previous = tui.getKeybindings();
   t.after(() => tui.setKeybindings(previous));
-  const { editor } = fixture(t);
-  tui.setKeybindings(
-    new tui.KeybindingsManager(tui.TUI_KEYBINDINGS, {
-      "tui.editor.cursorLeft": ["("],
-      "tui.input.newLine": ["ctrl+j"],
-      "tui.editor.undo": ["ctrl+j"],
-    }),
-  );
-  editor.setText("- item");
-  editor.handleInput("(");
-  assert.equal(editor.getText(), "- item");
-  assert.equal(editor.getCursor().col, 5);
-  editor.setText("");
-  editor.handleInput("- item");
-  editor.handleInput("\n");
-  assert.equal(editor.getText(), "", "native undo wins its newline-key conflict");
-  tui.setKeybindings(new tui.KeybindingsManager(tui.TUI_KEYBINDINGS, { "tui.input.newLine": ["ctrl+enter"] }));
-  editor.setText("- item");
-  editor.handleInput("\x1b[13;5u");
-  assert.equal(editor.getText(), "- item\n");
-  assert.match(text(editor.render(80)), /\n- /);
-  // The TUI filters releases before normal dispatch. Direct API calls must
-  // still match the native editor, which decodes this packet as a literal.
-  const release = "\x1b[40;1:3u";
-  editor.setText("");
-  nativeInput.call(editor, release);
-  const nativeRelease = editor.getText();
-  editor.setText("");
-  editor.handleInput(release);
-  assert.equal(editor.getText(), nativeRelease, "release packets follow native handling without paired edits");
+  const f = fixture(t);
+  const bind = (bindings) => tui.setKeybindings(new tui.KeybindingsManager(tui.TUI_KEYBINDINGS, bindings));
+  bind({ "tui.editor.cursorLeft": ["("], "tui.input.newLine": ["ctrl+j"], "tui.editor.undo": ["ctrl+j"] });
+  f.editor.setText("- item");
+  f.press("(");
+  assert.equal(f.editor.getText(), "- item");
+  assert.equal(f.editor.getCursor().col, 5);
+  f.editor.setText("");
+  f.press("- item", "Newline");
+  assert.equal(f.editor.getText(), "", "undo wins the key it shares with the line break");
+  bind({ "tui.input.newLine": ["ctrl+enter"] });
+  f.editor.setText("- item");
+  f.press("\x1b[13;5u", "b");
+  assert.equal(f.editor.getText(), "- item\n- b");
+  bind({});
+  f.editor.setText("- item\\");
+  f.press("Enter", "b");
+  assert.equal(f.editor.getText(), "- item\n- b", "a backslash before Enter makes a line break in Pi");
 });
 
-test("unsupported/private override shapes fail closed; later owners and retained wrappers survive disposal", (t) => {
-  const oldInput = tui.Editor.prototype.handleInput;
+test("a key that an extension or the user gave a meaning keeps it at an offer and in a nested item", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  const pressed = [];
+  editor.onAction("app.thinking.cycle", () => pressed.push("thinking"));
+  editor.onAction("app.model.select", () => pressed.push("model"));
+  editor.onExtensionShortcut = (data) => (data === "\x1b[Z" || data === "\x05") && pressed.push("extension") > 0;
+  editor.setText("- a\n  - b");
+  f.press("Shift+Tab");
+  f.type("\n(");
+  f.press("End");
+  assert.equal(editor.getText(), "- a\n  - b\n  - (");
+  assert.deepEqual(pressed.splice(0), ["extension", "extension"]);
+  editor.onExtensionShortcut = undefined;
+  editor.keybindings.setUserBindings({ "app.thinking.cycle": ["f5"], "app.model.select": ["shift+tab", "ctrl+e"] });
+  editor.setText("- a\n  - b (");
+  f.press("Shift+Tab", "End");
+  assert.deepEqual(pressed.splice(0), ["model", "model"]);
+  editor.keybindings.setUserBindings({ "app.thinking.cycle": ["f5"] });
+  f.press("Shift+Tab");
+  assert.equal(editor.getText(), "- a\n- b (", "moving the thinking level away leaves the key to the item");
+});
+
+for (const when of ["before the search", "while it searches", "once the list is there"])
+  test(`Tab completes a file in an item ${when}`, async (t) => {
+    const f = fixture(t);
+    const { editor } = f;
+    const [asked, answer] = [Promise.withResolvers(), Promise.withResolvers()];
+    const provider = new tui.CombinedAutocompleteProvider([], tmpdir(), null);
+    provider.getFuzzyFileSuggestions = async (_query, { signal }) => {
+      asked.resolve();
+      await answer.promise;
+      return signal.aborted ? [] : [{ label: "docs/", value: "@docs/", trigger: "@" }];
+    };
+    editor.setAutocompleteProvider(provider);
+    editor.setText("1. read it\n2. **measure** it with ");
+    f.type("@doc");
+    if (when !== "before the search") await asked.promise;
+    if (when === "once the list is there") {
+      answer.resolve();
+      await editor.autocompleteRequestTask;
+      assert.equal(editor.isShowingAutocomplete(), true);
+    }
+    f.press("Tab");
+    answer.resolve();
+    await editor.autocompleteRequestTask;
+    assert.equal(editor.getText(), "1. read it\n2. **measure** it with docs/");
+  });
+
+test("an editor that is not as expected is left alone, and nothing stays behind", (t) => {
+  const native = methods();
   const options = {
-    enabled: () => true,
-    assist: () => true,
+    rendered: () => true,
+    assists: () => true,
     nativeEditor: () => true,
+    sourceKey: () => "",
+    theme: () => plainTheme,
     epoch: () => 0,
     changed() {},
-    render: () => ({ lines: [], provisional: false }),
+    picture: () => ({ lines: [], provisional: false }),
+    image: () => ({ lines: [], provisional: false }),
     retain() {},
     clear() {},
     invalidate() {},
+    failed: assert.fail,
   };
-  for (const name of ["Editor", "getKeybindings", "sliceByColumn"]) {
-    assert.equal(installRichInput(sdk.CustomEditor, { ...tui, [name]: undefined }, "1.5.0", options).ready, false);
-    assert.equal(tui.Editor.prototype.handleInput, oldInput, "failed probes must not install input hooks");
-  }
-  class ConflictingEditor extends sdk.CustomEditor {
-    getVisualLayout(width) {
-      return super.getVisualLayout(width);
-    }
-  }
-  assert.equal(installRichInput(ConflictingEditor, tui, "9.9.9", options).ready, false);
+  const { getVisualLayout } = tui.Editor.prototype;
+  delete tui.Editor.prototype.getVisualLayout;
+  assert.equal(installRichInput(sdk.CustomEditor, tui, options).ready, false);
+  Object.defineProperty(tui.Editor.prototype, "getVisualLayout", {
+    value: getVisualLayout,
+    writable: true,
+    configurable: true,
+  });
+  assert.equal(installRichInput(sdk.CustomEditor, { ...tui, sliceByColumn: undefined }, options).ready, false);
+  assert.deepEqual(methods(), native);
   const f = fixture(t);
-  assert.equal(installRichInput(sdk.CustomEditor, tui, piVersion, options).ready, false, "no duplicate layout owner");
-  const heldLayout = sdk.CustomEditor.prototype.getVisualLayout,
-    heldInput = tui.Editor.prototype.handleInput;
-  const laterLayout = function (width) {
-    return heldLayout.call(this, width);
+  assert.equal(installRichInput(sdk.CustomEditor, tui, options).ready, false, "one field at a time");
+  const held = tui.Editor.prototype.getVisualLayout;
+  const later = function (width) {
+    return held.call(this, width);
   };
-  const laterInput = function (data) {
-    return heldInput.call(this, data);
-  };
+  tui.Editor.prototype.getVisualLayout = later;
   try {
-    sdk.CustomEditor.prototype.getVisualLayout = laterLayout;
-    tui.Editor.prototype.handleInput = laterInput;
-    assert.equal(f.rich.ready, false, "status/resources must observe a later competing owner");
-    f.editor.setText("**literal**");
-    assert.match(text(f.editor.render(80)), /\*\*literal\*\*/);
+    f.editor.setText("**a** b");
+    assert.deepEqual(f.shown(), ["a b"], "another extension may put itself in front");
     f.rich.dispose();
-    assert.equal(sdk.CustomEditor.prototype.getVisualLayout, laterLayout);
-    assert.equal(tui.Editor.prototype.handleInput, laterInput);
-    f.editor.setText("");
-    f.editor.handleInput("(");
-    assert.equal(f.editor.getText(), "(");
-    f.editor.setText("**literal**");
-    assert.match(text(f.editor.render(80)), /\*\*literal\*\*/);
+    assert.equal(tui.Editor.prototype.getVisualLayout, later, "and stays when this one goes");
+    assert.deepEqual(f.shown(), ["**a** b"]);
   } finally {
-    Reflect.deleteProperty(sdk.CustomEditor.prototype, "getVisualLayout");
-    tui.Editor.prototype.handleInput = oldInput;
-  }
-});
-
-test("rich input accepts future, development and unknown version labels with compatible APIs", async () => {
-  const { HOST_VERSION_LABELS } = await import("../support/host-versions.mjs");
-  const original = tui.Editor.prototype.handleInput;
-  for (const version of [...HOST_VERSION_LABELS, "", "unknown"]) {
-    const rich = installRichInput(sdk.CustomEditor, tui, version, {
-      enabled: () => true,
-      assist: () => true,
-      nativeEditor: () => true,
-      epoch: () => 0,
-      changed() {},
-      render: () => ({ lines: [], provisional: false }),
-      retain() {},
-      clear() {},
-      invalidate() {},
-    });
-    try {
-      assert.equal(rich.ready, true, version);
-      const editor = new sdk.CustomEditor(
-        { terminal: new Terminal(), requestRender() {} },
-        editorTheme,
-        new KeybindingsManager(),
-      );
-      editor.handleInput("(");
-      assert.equal(editor.getText(), "(");
-      assert.ok(text(editor.render(80)).includes("()"), "the suggestion is visible");
-    } finally {
-      rich.dispose();
-    }
-    assert.equal(tui.Editor.prototype.handleInput, original);
+    tui.Editor.prototype.getVisualLayout = getVisualLayout;
   }
 });
 
@@ -856,6 +1142,7 @@ test("native paste payloads survive assisted edits, undo and exact submission wi
     marker = editor.getText();
   assert.match(marker, /\[paste #/);
   editor.handleInput("\n");
+  assert.equal(editor.getExpandedText(), original + "\n", "pasted text stays as it is, also what looks like a list");
   editor.handleInput("(");
   editor.handleInput(")");
   assert.equal(editor.getExpandedText(), original + "\n()");
@@ -877,51 +1164,100 @@ test("native paste payloads survive assisted edits, undo and exact submission wi
   assert.equal(editor.getExpandedText(), "(你好");
 });
 
-test("custom editors, native autocomplete, app/extension shortcuts, source mode and assist-off are respected", (t) => {
-  const f = fixture(t),
-    { editor } = f;
-  f.assist = false;
-  editor.handleInput("(");
-  assert.equal(editor.getText(), "(");
-  editor.setText("**bold**");
-  assert.doesNotMatch(text(editor.render(80)), /\*\*/);
-  f.enabled = false;
-  assert.match(text(editor.render(80)), /\*\*/);
-  f.enabled = true;
-  f.assist = true;
+test("an error gives the draft back to Pi's own editor, with a word about it", (t) => {
+  const failures = [];
+  const native = methods();
+  const f = fixture(t, { failures });
+  f.editor.setText("- **a** b");
+  assert.deepEqual(f.shown(), ["• a b"]);
+  f.preview.picture = () => {
+    throw new Error("no formulas");
+  };
+  f.editor.setText("- **a** $b$ c");
+  assert.deepEqual(f.shown(), ["- **a** $b$ c"], "drawn as Pi draws it, in the same frame");
+  f.press("Newline");
+  f.type("x");
+  assert.equal(f.editor.getText(), "- **a** $b$ c\nx");
+  assert.deepEqual(f.shown(), ["- **a** $b$ c", "x"]);
+  assert.deepEqual(
+    failures.map(({ message }) => message),
+    ["no formulas"],
+    "said once",
+  );
+  assert.equal(f.rich.ready, false);
+  f.rich.dispose();
+  assert.deepEqual(methods(), native);
+});
+
+test("an error in the middle of drawing begins the frame anew with Pi's own rows", (t) => {
+  const failures = [];
+  const f = fixture(t, { failures });
+  const draft = `**bold** [x](https://example.org/${"z".repeat(250)})\n\nTail`;
+  f.editor.setText(draft);
+  assert.deepEqual(f.shown(20), ["bold x", "", "Tail"]);
+  const { bold } = styledTheme;
+  t.after(() => (styledTheme.bold = bold));
+  styledTheme.bold = () => {
+    throw new Error("no such color");
+  };
+  const rows = f.editor.render(20);
+  assert.equal(failures.length, 1);
+  assert.ok(rows.every((row) => tui.visibleWidth(row) <= 20));
+  assert.deepEqual(f.editor.render(20), rows, "the frame is what Pi draws from then on");
+  assert.equal(f.editor.getText(), draft);
+});
+
+test("after an error the hooks go in the order they came, beside those of the attachments", async (t) => {
+  const failures = [];
+  const native = methods();
+  const f = fixture(t, { failures });
+  const { attachments } = attach(tmpdir(), f.editor);
+  t.after(() => sentPrompts().clear());
+  f.preview.picture = () => {
+    throw new Error("no formulas");
+  };
+  f.editor.setText("- $b$ c");
+  f.shown();
+  assert.equal(failures.length, 1);
+  await attachments.dispose();
+  f.rich.dispose();
+  assert.deepEqual(methods(), native);
+});
+
+test("other editors, an open list of suggestions and Pi's shortcuts are respected", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  editor.setText("**bold** text");
   f.nativeEditor = false;
-  assert.match(text(editor.render(80)), /\*\*/);
-  editor.setText("");
-  editor.handleInput("(");
-  assert.equal(editor.getText(), "(");
+  assert.deepEqual(f.shown(), ["**bold** text"], "another extension's editor is in place");
+  editor.setText("- a");
+  f.press("Newline");
+  assert.equal(editor.getText(), "- a\n");
   f.nativeEditor = true;
+  f.assist = false;
+  editor.setText("- **a**, b");
+  assert.deepEqual(f.shown(), ["• a, b"]);
+  f.press("Newline");
+  f.type("(");
+  assert.equal(editor.getText(), "- **a**, b\n(");
+  assert.deepEqual(f.shown(), ["• a, b", "("]);
+  f.assist = true;
   class ExistingEditor extends sdk.CustomEditor {}
   const custom = new ExistingEditor(
     { terminal: new Terminal(), requestRender() {} },
     editorTheme,
     new KeybindingsManager(),
   );
-  custom.handleInput("(");
-  assert.equal(custom.getText(), "(");
-  custom.setText("**custom**");
-  assert.match(text(custom.render(80)), /\*\*/);
-  editor.setText("**bold**");
-  editor.isShowingAutocomplete = () => true;
-  assert.doesNotMatch(text(editor.render(80)), /\*\*/);
-  editor.setText("");
-  editor.handleInput("(");
-  assert.equal(editor.getText(), "(");
-  editor.isShowingAutocomplete = () => false;
+  custom.setText("**custom** (");
+  assert.match(text(custom.render(80)), /\*\*custom\*\* \( /);
   editor.setText("");
   editor.onExtensionShortcut = (value) => value === "(";
-  editor.handleInput("(");
+  f.press("(");
   assert.equal(editor.getText(), "");
   editor.onExtensionShortcut = undefined;
   let pasted = 0;
-  editor.onPasteImage = () => {
-    pasted++;
-  };
-  editor.handleInput("\x16");
+  editor.onPasteImage = () => pasted++;
+  f.press("\x16");
   assert.equal(pasted, 1);
 });
 
@@ -948,18 +1284,10 @@ test("tiny widths, CJK/emoji, padding, resize and blurred focus preserve one bou
 test("in-field local image thumbnails are scroll-safe text cells and respect the image switch", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "rich-input-image-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const { Resvg } = await import("@resvg/resvg-js");
-  await writeFile(
-    join(cwd, "picture.png"),
-    new Resvg(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="red"/></svg>',
-    )
-      .render()
-      .asPng(),
-  );
+  await writeFile(join(cwd, "picture.png"), noisePng(32, 24));
   const f = fixture(t, { cwd, kitty: true });
   f.showImages = true;
-  f.editor.setText("./picture.png");
+  f.editor.setText("./picture.png\nEnd");
   let rows;
   for (let i = 0; i < 150; i++) {
     rows = f.editor.render(80);
@@ -970,9 +1298,20 @@ test("in-field local image thumbnails are scroll-safe text cells and respect the
     rows.some((row) => row.includes("▀")),
     text(rows),
   );
-  assert.ok(!rows.some((row) => /\x1b_G|1337;File=/.test(row)), "no opaque image reservation rows in the input");
   assert.match(text(rows), /Image · picture.png/);
-  assert.equal(f.editor.getText(), "./picture.png");
+  assert.equal(f.editor.getText(), "./picture.png\nEnd");
+  const above = f.shown().length;
+  f.place(0, 3);
+  assert.equal(f.shown()[0], "./picture.png");
+  assert.equal(f.shown().length, above, "the picture stays while its path is edited");
+  f.press("Down");
+  assert.equal(f.editor.getCursor().line, 1, "the cursor passes over the picture");
+  f.editor.setText("End\n./picture.png");
+  assert.equal(f.editor.isOnLastVisualLine(), true, "a picture under the last line is no line of its own");
+  assert.ok(f.shown().includes("▀▀"));
+  f.imageRows = ["\x1b_Ga=T,f=100;AAAA\x1b\\"];
+  assert.deepEqual(f.shown().slice(1), ["./picture.png"], "pixels that only one place can hold are not drawn here");
+  f.imageRows = [];
   f.showImages = false;
   assert.ok(!f.editor.render(80).some((row) => row.includes("▀")));
 });
@@ -992,17 +1331,17 @@ for (const fullscreen of [false, true])
     host.setFocus(editor);
     t.after(() => host.stop());
     host.start();
-    terminal.input("**hello**");
+    terminal.input("**hello** you");
     await wait(40);
     assert.doesNotMatch(text(terminal.writes), /Live draft/);
     assert.doesNotMatch(text(editor.render(80)), /\*\*/);
-    assert.equal(editor.getText(), "**hello**");
+    assert.equal(editor.getText(), "**hello** you");
     let submitted;
     editor.onSubmit = (value) => {
       submitted = value;
     };
     terminal.input("\r");
     await wait(25);
-    assert.equal(submitted, "**hello**");
+    assert.equal(submitted, "**hello** you");
     assert.equal(editor.getText(), "");
   });

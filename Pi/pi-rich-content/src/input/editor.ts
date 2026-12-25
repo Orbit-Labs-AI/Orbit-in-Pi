@@ -1,136 +1,78 @@
 import type { CustomEditor } from "@earendil-works/pi-coding-agent";
-import type { TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { hasMethods } from "../host/compatibility.ts";
 import { patchMethods, type MethodPatch } from "../host/patch.ts";
-import { MarkdownAssist } from "./editor-assist.ts";
-import type { LayoutLine, NativeEditor, RichInputOptions, Tui, VisualLayout, VisualRow } from "./editor-host.ts";
-import { handleKey, offsetOf, positionCursor } from "./editor-keys.ts";
-import { EditorProjection, isBlockRow } from "./editor-projection.ts";
+import type { FieldOptions, NativeEditor, PromptField, Tui, VisualLayout } from "./editor-host.ts";
+import { FieldKeys } from "./keys.ts";
+import { FieldScreen } from "./screen.ts";
+import type { FieldLayout } from "./view.ts";
 
-interface EditorView {
-  assist: MarkdownAssist;
-  projection: EditorProjection;
-}
-
-const PATCHED = ["getVisualLayout", "layoutRows", "moveToVisualLine", "handleMouse", "invalidate"] as const;
-type Patched = Pick<NativeEditor, (typeof PATCHED)[number]>;
-interface RichInputHandle {
-  readonly ready: boolean;
-  /** Render every block again: a setting or the theme changed. */
-  invalidate(): void;
-  /** Render again only what was provisional: a formula or image finished. */
-  refresh(): void;
-  dispose(): void;
-}
-const TUI_APIS = [
-  "visibleWidth",
-  "stripTerminalSequences",
-  "sliceByColumn",
-  "truncateToWidth",
-  "getKeybindings",
-  "isKeyRelease",
-  "matchesKey",
-  "decodeKittyPrintable",
-];
+const TUI_APIS = ["visibleWidth", "stripTerminalSequences", "sliceByColumn", "matchesKey"];
+/** What is used of Pi's editor and not replaced. */
 const EDITOR_APIS = [
-  "render",
-  "isShowingAutocomplete",
   "getText",
-  "getCursor",
   "segment",
   "setCursorCol",
   "cancelAutocomplete",
+  "updateAutocomplete",
+  "isShowingAutocomplete",
+  "isInTriggerContext",
+  "expandPasteMarkers",
   "pushUndoSnapshot",
   "exitHistoryBrowsing",
   "findVisualLineAt",
   "findCurrentVisualLine",
-];
-function unavailable(): RichInputHandle {
-  return { ready: false, invalidate() {}, refresh() {}, dispose() {} };
+] as const;
+/** The actions of Pi whose keys mean something else at an offer or in a nested item. */
+const SHARED = new Set([
+  "app.thinking.cycle",
+  "tui.editor.cursorLineEnd",
+  "tui.editor.cursorRight",
+  "tui.editor.cursorWordRight",
+]);
+
+interface Field {
+  readonly screen: FieldScreen;
+  readonly keys: FieldKeys;
 }
 
-/** The CustomEditor prototype still inherits every native method, so no other extension owns these hooks. */
-function patchable(prototype: NativeEditor, native: NativeEditor): boolean {
-  return (
-    Object.isExtensible(prototype) &&
-    hasMethods(native, PATCHED) &&
-    !PATCHED.some((name) => Object.hasOwn(prototype, name) || prototype[name] !== native[name]) &&
-    hasMethods(native, EDITOR_APIS)
-  );
+type Work = (keys: FieldKeys, native: () => void) => void;
+
+interface RichInput {
+  readonly ready: boolean;
+  /** Everything is drawn anew: a setting or the theme changed. */
+  invalidate(): void;
+  /** What waited for a formula or an image is drawn anew. */
+  refresh(): void;
+  dispose(): void;
 }
 
-class RichInput implements RichInputHandle {
+const isOurs = (layout: VisualLayout): layout is FieldLayout => layout.rows[0] !== undefined && "of" in layout.rows[0];
+
+/**
+ * Hangs the field into Pi's editor: its rows and its keys replace those of the methods below. The class serves every
+ * text field of Pi, also those of other extensions, and only the prompt's own is changed.
+ */
+class PromptInput implements RichInput {
   readonly #tui: Tui;
-  readonly #options: RichInputOptions;
-  readonly #prototype: NativeEditor;
-  readonly #native: NativeEditor;
-  readonly #original: Patched;
-  readonly #inputPatch: MethodPatch | undefined;
-  readonly #wrappers: Patched;
-  readonly #wrappedInput: NativeEditor["handleInput"];
-  #views = new WeakMap<NativeEditor, EditorView>();
-  #disposed = false;
-  /** A new generation renders every block again, a new repaint only the provisional ones. */
+  readonly #options: FieldOptions;
+  readonly #prototype: object;
+  readonly #patches: readonly (MethodPatch | undefined)[];
+  #fields = new WeakMap<NativeEditor, Field>();
   #generation = 0;
-  #repaint = 0;
-  #active = false;
+  #round = 0;
+  #active = true;
 
-  constructor(tui: Tui, options: RichInputOptions, prototype: NativeEditor, native: NativeEditor) {
+  constructor(Editor: typeof CustomEditor, tui: Tui, options: FieldOptions) {
     this.#tui = tui;
     this.#options = options;
-    this.#prototype = prototype;
-    this.#native = native;
-    this.#original = {
-      getVisualLayout: prototype.getVisualLayout,
-      layoutRows: prototype.layoutRows,
-      moveToVisualLine: prototype.moveToVisualLine,
-      handleMouse: prototype.handleMouse,
-      invalidate: prototype.invalidate,
-    };
-    const { inputPatch, wrappers } = RichInput.#hooks(this, native);
-    this.#inputPatch = inputPatch;
-    this.#wrappedInput = native.handleInput;
-    this.#wrappers = wrappers;
-    if (!inputPatch) return;
-    // Shadow inherited methods on CustomEditor only. Removing a shadow must restore inheritance.
-    for (const name of PATCHED)
-      Object.defineProperty(prototype, name, { value: wrappers[name], writable: true, configurable: true });
-  }
-
-  static #hooks(owner: RichInput, native: NativeEditor) {
-    // CustomEditor handles app shortcuts before it calls Editor.handleInput.
-    const inputPatch = patchMethods(native, { owner: "editor" }, (original) => ({
-      handleInput(data) {
-        owner.#handleInput(this, data, original.handleInput);
-      },
-    }));
-    const wrappers: Patched = {
-      getVisualLayout(this: NativeEditor, width) {
-        return owner.#layout(this, width);
-      },
-      layoutRows(this: NativeEditor, shown, start, end, cursorRow) {
-        return owner.#layoutRows(this, shown, [start, end, cursorRow]);
-      },
-      moveToVisualLine(this: NativeEditor, shown, current, target) {
-        owner.#moveToVisualLine(this, shown, current, target);
-      },
-      handleMouse(this: NativeEditor, event) {
-        return owner.#blockClick(this, event) ?? owner.#original.handleMouse.call(this, event);
-      },
-      invalidate(this: NativeEditor) {
-        owner.#invalidateEditor(this);
-      },
-    };
-    return { inputPatch, wrappers };
+    this.#prototype = Editor.prototype;
+    const drawing = PromptInput.#hook(this, tui);
+    this.#patches = [drawing, drawing && PromptInput.#hookKeys(this, Editor)];
+    if (!this.ready) this.dispose();
   }
 
   get ready(): boolean {
-    return (
-      !!this.#inputPatch &&
-      !this.#disposed &&
-      this.#native.handleInput === this.#wrappedInput &&
-      PATCHED.every((name) => this.#prototype[name] === this.#wrappers[name])
-    );
+    return this.#active && this.#patches.every((patch) => patch !== undefined);
   }
 
   invalidate(): void {
@@ -138,173 +80,183 @@ class RichInput implements RichInputHandle {
   }
 
   refresh(): void {
-    this.#repaint++;
+    this.#round++;
   }
 
   dispose(): void {
-    if (this.#disposed) return;
-    this.#disposed = true;
-    this.#clear();
-    this.#views = new WeakMap();
-    this.#inputPatch?.undo();
-    for (const name of PATCHED)
-      if (this.#prototype[name] === this.#wrappers[name]) Reflect.deleteProperty(this.#prototype, name);
+    this.#end();
+    for (const patch of this.#patches.toReversed()) patch?.undo();
   }
 
-  #view(editor: NativeEditor): EditorView {
-    let value = this.#views.get(editor);
-    if (!value) {
-      value = { assist: new MarkdownAssist(), projection: new EditorProjection(this.#tui, this.#options) };
-      this.#views.set(editor, value);
-    }
-    return value;
+  static #hook(owner: PromptInput, tui: Tui): MethodPatch | undefined {
+    // SAFETY: patchMethods replaces these private methods only where all of them and those in `needs` are there.
+    const prototype = tui.Editor.prototype as unknown as NativeEditor;
+    return patchMethods(prototype, { owner: "editor", needs: [...EDITOR_APIS] }, (native) => ({
+      render(width) {
+        const active = owner.#active;
+        const rows = native.render.call(this, width);
+        // The field gave way in the middle of its rows: Pi's editor draws the frame from the start.
+        return active && !owner.#active ? native.render.call(this, width) : rows;
+      },
+      getVisualLayout(width) {
+        return owner.#layout(this, width) ?? native.getVisualLayout.call(this, width);
+      },
+      layoutRows(layout, start, end, cursorRow) {
+        const drawn = isOurs(layout)
+          ? owner.#show(this, ({ screen }) => screen.draw(layout, [start, end, cursorRow]))
+          : undefined;
+        const rows = drawn ?? native.layoutRows.call(this, layout, start, end, cursorRow);
+        return owner.#act(this, ({ keys, screen }) => screen.offered(rows, keys.offer.marker, keys.closing)) ?? rows;
+      },
+      moveToVisualLine(layout, current, target) {
+        const marker = owner.#act(this, ({ keys }) => keys.offer.marker);
+        const moved =
+          isOurs(layout) &&
+          owner.#show(this, ({ screen }) => {
+            screen.moveTo(layout, current, target, marker);
+            return true;
+          });
+        if (!moved) native.moveToVisualLine.call(this, layout, current, target);
+      },
+      isOnLastVisualLine() {
+        const layout = this.getVisualLayout(this.lastWidth);
+        if (!isOurs(layout)) return native.isOnLastVisualLine.call(this);
+        return layout.rows.slice(this.findCurrentVisualLine(layout) + 1).every(({ row }) => row.under);
+      },
+      handleMouse(event) {
+        const layout = owner.#layout(this, this.lastWidth);
+        const placed = layout && owner.#show(this, ({ screen }) => screen.click(event, layout));
+        return placed ? { handled: true, focus: true } : native.handleMouse.call(this, event);
+      },
+      renderBottomBorder(width, hidden) {
+        const border = native.renderBottomBorder.call(this, width, hidden);
+        return owner.#show(this, ({ screen }) => screen.bordered(border, width)) ?? border;
+      },
+      invalidate() {
+        if (owner.#owns(this)) {
+          owner.invalidate();
+          owner.#options.invalidate();
+        }
+        native.invalidate.call(this);
+      },
+      addNewLine() {
+        owner.#press(this, (keys, pi) => keys.newLine(pi), native.addNewLine);
+      },
+      handleBackspace() {
+        owner.#press(this, (keys, pi) => keys.backspace(pi), native.handleBackspace);
+      },
+      handleTabCompletion() {
+        owner.#press(this, (keys, pi) => keys.tab(pi), native.handleTabCompletion);
+      },
+      insertCharacter(character, skipUndoCoalescing) {
+        owner.#press(
+          this,
+          (keys, pi) => keys.type(character, pi),
+          native.insertCharacter,
+          character,
+          skipUndoCoalescing,
+        );
+      },
+      insertTextAtCursorInternal(text) {
+        owner.#press(this, (keys, pi) => keys.insert(text, pi), native.insertTextAtCursorInternal, text);
+      },
+      insertYankedText(text) {
+        owner.#press(this, (keys, pi) => keys.insert(text, pi), native.insertYankedText, text);
+      },
+    }));
   }
 
-  #ownsEditor(editor: NativeEditor): boolean {
-    return (
-      Object.getPrototypeOf(editor) === this.#prototype &&
-      editor.render === this.#native.render &&
-      Array.isArray(editor.state?.lines) &&
-      editor.pastes instanceof Map
-    );
+  static #hookKeys(owner: PromptInput, Editor: typeof CustomEditor): MethodPatch | undefined {
+    // SAFETY: as above; the field reads nothing else of this class.
+    const prototype = Editor.prototype as unknown as PromptField;
+    return patchMethods(prototype, { owner: "keys" }, (native) => ({
+      handleInput(data) {
+        const work = owner.#act(this, () => owner.#workOf(this, data));
+        if (!work) native.handleInput.call(this, data);
+        // Extensions come first, as in Pi.
+        else if (!this.onExtensionShortcut?.(data)) owner.#press(this, work, native.handleInput, data);
+      },
+    }));
   }
 
-  #eligible(editor: NativeEditor): boolean {
-    return this.ready && this.#options.enabled() && this.#options.nativeEditor() && this.#ownsEditor(editor);
+  /** What a key does that calls no method of its own in Pi's editor, unless the user gave the key another meaning. */
+  #workOf(editor: PromptField, data: string): Work | undefined {
+    if (editor.isInPaste || editor.jumpMode !== null || editor.isShowingAutocomplete()) return undefined;
+    const does = (action: string): boolean => editor.keybindings.matches(data, action);
+    let work: Work | undefined;
+    if (does("tui.editor.cursorRight")) work = (keys, pi) => keys.accept(1, pi);
+    else if (does("tui.editor.cursorLineEnd") || does("tui.editor.cursorWordRight"))
+      work = (keys, pi) => keys.accept(Infinity, pi);
+    else if (this.#tui.matchesKey(data, "shift+tab")) work = (keys, pi) => keys.outdent(pi);
+    const bound = work && Object.keys(editor.keybindings.getUserBindings()).filter((action) => !SHARED.has(action));
+    return bound?.some(does) ? undefined : work;
   }
 
-  #clear(view?: EditorView): void {
-    view?.projection.clear();
-    if (!this.#active) return;
-    this.#active = false;
-    this.#options.clear();
+  #owns(editor: NativeEditor): boolean {
+    return this.#active && this.#options.nativeEditor() && Object.getPrototypeOf(editor) === this.#prototype;
   }
 
-  #layout(editor: NativeEditor, width: number): VisualLayout {
-    // A separate custom/overlay editor must not clear the main editor's pixels.
-    if (!this.#ownsEditor(editor)) return this.#original.getVisualLayout.call(editor, width);
-    const view = this.#view(editor);
-    if (!this.#eligible(editor)) {
-      this.#clear(view);
-      return this.#original.getVisualLayout.call(editor, width);
-    }
-    // Pi wraps a wide grapheme at width 1 without end: lay out at two columns and cut the rows.
-    const native = this.#original.getVisualLayout.call(editor, Math.max(2, width));
-    const layout = view.projection.layout(native, width, editor.state, this.#generation, this.#repaint);
-    this.#active ||= view.projection.active;
-    return layout;
+  #field(editor: NativeEditor): Field {
+    const known = this.#fields.get(editor);
+    if (known) return known;
+    const screen = new FieldScreen(editor, this.#tui, this.#options);
+    const field = { screen, keys: new FieldKeys(editor, screen) };
+    this.#fields.set(editor, field);
+    return field;
   }
 
-  /** Pi places the cursor by its source column; on a rendered block it follows the last row. */
-  #layoutRows(
-    editor: NativeEditor,
-    layout: VisualLayout,
-    [start, end, cursorRow]: [number, number, number],
-  ): LayoutLine[] {
-    const lines = this.#original.layoutRows.call(editor, layout, start, end, cursorRow);
-    const row = layout.rows[cursorRow],
-      line = lines[cursorRow - start];
-    if (!row || !line?.hasCursor) return lines;
-    if ("narrow" in row) Object.assign(line, { text: "", cursorPos: 0 });
-    else if (isBlockRow(row)) line.cursorPos = line.text.length;
-    if (
-      !("narrow" in row) &&
-      this.#views.get(editor)?.assist.active &&
-      this.#eligible(editor) &&
-      this.#options.assist() &&
-      line.cursorPos === line.text.length &&
-      editor.state.cursorCol === layout.lines.at(-1)?.length &&
-      row.logicalLine === layout.lines.length - 1 &&
-      cursorRow === layout.rows.length - 1
-    ) {
-      const hint = this.#views.get(editor)?.assist.hint(editor.getText());
-      if (hint && this.#tui.visibleWidth(line.text + hint.text) <= editor.lastWidth) {
-        line.text += hint.text;
-        if (hint.before) line.cursorPos = line.text.length;
-      }
-    }
-    return lines;
-  }
-
-  #handleInput(editor: NativeEditor, data: string, input: NativeEditor["handleInput"]): void {
-    if (!this.#eligible(editor) || !this.#options.assist()) {
-      this.#views.get(editor)?.assist.clear();
-      input.call(editor, data);
-      return;
-    }
-    handleKey(this.#tui, editor, data, this.#view(editor).assist, input);
-  }
-
-  #moveToVisualLine(editor: NativeEditor, layout: VisualLayout, current: number, target: number): void {
-    const row = layout.rows[target],
-      previous = layout.rows[current];
-    if (!row || !previous || (!isBlockRow(row) && !isBlockRow(previous))) {
-      this.#original.moveToVisualLine.call(editor, layout, current, target);
-      return;
-    }
-    if (isBlockRow(row))
-      positionCursor(editor, target > current ? row.block.start : Math.max(row.block.start, row.block.end - 1));
-    else this.#leaveBlock(editor, { previous, row, next: layout.rows[target + 1] });
-  }
-
-  /** Leaving a rendered block uses terminal columns, never hidden delimiter
-   * lengths. Within source-only rows native sticky/paste navigation wins. */
-  #leaveBlock(editor: NativeEditor, move: { previous: VisualRow; row: VisualRow; next: VisualRow | undefined }): void {
-    const tui = this.#tui,
-      { previous, row, next } = move;
-    const columns = editor.preferredVisualCol ?? tui.visibleWidth(previous.text);
-    const line = editor.state.lines[row.logicalLine];
-    if (line === undefined) return;
-    const chunk = line.slice(row.startCol, row.startCol + row.length);
-    let cells = 0,
-      col = row.startCol;
-    for (const segment of editor.segment(chunk, "grapheme")) {
-      const width = tui.visibleWidth(segment.segment);
-      if (cells + width > columns) break;
-      cells += width;
-      col += segment.segment.length;
-    }
-    if (next?.logicalLine === row.logicalLine && col >= next.startCol) {
-      col = [...editor.segment(line.slice(0, col), "grapheme")].at(-1)?.index ?? col;
-    }
-    positionCursor(editor, offsetOf(editor.state.lines, row.logicalLine, col));
-    if (cells < columns) editor.preferredVisualCol = columns;
-  }
-
-  #blockClick(editor: NativeEditor, event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (event.type !== "click" || event.button !== "left" || event.y <= 0 || event.y > editor.renderedVisibleLineCount)
+  #layout(editor: NativeEditor, width: number): FieldLayout | undefined {
+    return this.#show(editor, ({ screen }) => {
+      if (this.#options.rendered())
+        return screen.layout(width, `${this.#generation}:${this.#options.epoch()}`, this.#round);
+      screen.clear();
       return undefined;
-    this.#views.get(editor)?.assist.clear();
-    const row = this.#layout(editor, editor.lastWidth).rows[editor.scrollOffset + event.y - 1];
-    if (!isBlockRow(row)) return undefined;
-    editor.cancelAutocomplete();
-    positionCursor(editor, row.block.start);
-    editor.exitHistoryBrowsing();
-    return { handled: true, focus: true };
+    });
   }
 
-  #invalidateEditor(editor: NativeEditor): void {
-    if (!this.#disposed && this.#eligible(editor)) {
-      this.#generation++;
-      this.#options.invalidate();
+  /** The work of a key is done once: by the field, or by Pi where the field leaves it, is off or fails. */
+  #press<T extends unknown[]>(editor: NativeEditor, work: Work, native: (...args: T) => void, ...args: T): void {
+    let called = false;
+    const pi = (): void => {
+      called = true;
+      native.apply(editor, args);
+    };
+    const done = this.#act(editor, ({ keys }) => {
+      work(keys, pi);
+      return true;
+    });
+    if (!done && !called) pi();
+  }
+
+  #act<T>(editor: NativeEditor, use: (field: Field) => T): T | undefined {
+    return this.#options.assists() ? this.#show(editor, use) : undefined;
+  }
+
+  /** An error here would end Pi. Instead its own editor takes over for the rest of the session, and the user is told. */
+  #show<T>(editor: NativeEditor, use: (field: Field) => T): T | undefined {
+    if (!this.#owns(editor)) return undefined;
+    try {
+      return use(this.#field(editor));
+    } catch (error) {
+      this.#end();
+      this.#options.failed(error);
+      return undefined;
     }
-    this.#original.invalidate.call(editor);
+  }
+
+  /** From here on every hook only calls Pi. They stay in place until the session ends, as others may hang above them. */
+  #end(): void {
+    this.#active = false;
+    this.#fields = new WeakMap();
+    this.#options.clear();
   }
 }
 
-export function installRichInput(
-  Editor: typeof CustomEditor,
-  tui: Tui,
-  _version: string,
-  options: RichInputOptions,
-): RichInputHandle {
-  if (!Editor?.prototype || !tui.Editor?.prototype || !hasMethods(tui, TUI_APIS) || !tui.TUI_KEYBINDINGS)
-    return unavailable();
-  // SAFETY: CustomEditor inherits from tui.Editor; every method on NativeEditor is verified via patchable() before patching.
-  const prototype = Editor.prototype as unknown as NativeEditor;
-  // SAFETY: tui.Editor.prototype exposes the internal editor methods patchable() verifies before wrapping.
-  const native = tui.Editor.prototype as unknown as NativeEditor;
-  if (!patchable(prototype, native)) return unavailable();
-  const input = new RichInput(tui, options, prototype, native);
-  return input.ready ? input : unavailable();
+const UNAVAILABLE: RichInput = { ready: false, invalidate() {}, refresh() {}, dispose() {} };
+
+/** Changes how Pi's prompt editor shows a draft and what its keys do; not ready where that editor is not as expected. */
+export function installRichInput(Editor: typeof CustomEditor, tui: Tui, options: FieldOptions): RichInput {
+  if (!Editor?.prototype || !tui.Editor?.prototype || !hasMethods(tui, TUI_APIS)) return UNAVAILABLE;
+  const input = new PromptInput(Editor, tui, options);
+  return input.ready ? input : UNAVAILABLE;
 }

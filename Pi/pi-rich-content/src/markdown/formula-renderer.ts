@@ -2,9 +2,11 @@ import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import { codeFence } from "../files/code-fence.ts";
 import type { MathRequest } from "../pictures/math-cache.ts";
 import { ImageLayers } from "../terminal/image-layers.ts";
+import { foldedRows } from "../terminal/kitty-wire.ts";
 import { KittyTransport } from "../terminal/kitty.ts";
 import { panel, type Token } from "./layout.ts";
 import { createTextMathRenderer } from "./math-text.ts";
+import { PendingMath, type Preview } from "./pending-math.ts";
 import {
   visualScope,
   freeMarker,
@@ -21,6 +23,14 @@ import type { CopyRoles } from "./selection.ts";
 /** Formula images of one answer: far more than people write, a bound for what a program puts out. */
 export const MAX_COMPONENT_IMAGES = 1024;
 const MAX_DRAFT_IMAGES = 32;
+/** The widest picture of a formula, in cells. */
+const MAX_COLUMNS = 200;
+const TAGGED = /\\tag(?![a-zA-Z])/;
+interface Placed {
+  id: number;
+  columns: number;
+  rows: number;
+}
 const validCell = (cell: CellSize): boolean =>
   cell.widthPx >= 4 && cell.widthPx <= 256 && cell.heightPx >= 4 && cell.heightPx <= 256;
 
@@ -30,18 +40,20 @@ function cellRequest(formula: {
   cell: CellSize;
   maxColumns: number;
   inline: boolean;
+  number?: number;
 }): MathRequest {
-  const { source, foreground, cell, maxColumns, inline } = formula;
+  const { source, foreground, cell, maxColumns, inline, number } = formula;
   return {
     source,
     foreground,
+    number,
     emPx: Math.max(8, Math.min(64, cell.heightPx)),
     cells: {
       mode: inline ? "inline" : "display",
       cellWidthPx: cell.widthPx,
       cellHeightPx: cell.heightPx,
       maxColumns,
-      maxRows: inline ? 1 : 32,
+      maxRows: 32,
     },
   };
 }
@@ -52,6 +64,9 @@ export class FormulaRenderer {
   readonly #active: () => boolean;
   readonly #textMath: ReturnType<typeof createTextMathRenderer>;
   readonly #images: ImageLayers<KittyTransport>;
+  readonly #pending = new PendingMath();
+  /** Whether Pi takes a row of a picture for one character of its width. Else it would tear pictures apart. */
+  readonly #keepsWhole: boolean;
   #hinted = false;
   #inputIds = new Set<number>();
 
@@ -60,6 +75,8 @@ export class FormulaRenderer {
     this.#copyRoles = copyRoles;
     this.#active = active;
     this.#textMath = createTextMathRenderer(host.tui.visibleWidth);
+    const row = foldedRows(1, 3, 1)[0]!;
+    this.#keepsWhole = host.tui.visibleWidth(row) === 3 && host.tui.wrapTextWithAnsi(`ab${row}`, 3).length === 2;
     const { sequence: write, screen, gaveUp } = host.options;
     this.#images = new ImageLayers(
       () =>
@@ -71,6 +88,10 @@ export class FormulaRenderer {
           forget: (id) => copyRoles.forget(id),
         }),
     );
+  }
+
+  clearPending(): void {
+    this.#pending.clear();
   }
 
   renew(): void {
@@ -104,12 +125,14 @@ export class FormulaRenderer {
   }
 
   dispose(): void {
+    this.#pending.clear();
     this.#images.dispose();
     this.#textMath.dispose();
   }
 
   placeholderMath(): boolean {
-    if (!this.#active() || !this.#host.options.enabled() || !this.#host.options.images()) return false;
+    if (!this.#keepsWhole || !this.#active() || !this.#host.options.enabled() || !this.#host.options.images())
+      return false;
     return this.#host.options.placeholders?.() === true;
   }
 
@@ -135,56 +158,90 @@ export class FormulaRenderer {
     if (
       !frame.context ||
       source.length > 8192 ||
-      width < (inline ? 6 : 8) ||
+      width < (inline ? 2 : 8) ||
       frame.context.messageType === "assistant-thinking"
     )
       return false;
-    if (inline && frame.inlineDisabled) return false;
     return frame.input || frame.images < (frame.draft ? MAX_DRAFT_IMAGES : MAX_COMPONENT_IMAGES);
   }
 
+  /**
+   * The picture of a formula for a place with this much room. It is asked for at its own size first, which is the same
+   * in a paragraph, a list or a table and after a resize; only one that is too wide there is made to fit. A formula
+   * with a number has no size of its own, for that stands at the edge of the place.
+   */
   #kittyEquation(
     component: NativeMarkdown,
     frame: Frame,
-    formula: { source: string; width: number; inline: boolean },
-  ): { lines: string[]; columns: number } | undefined {
-    const { source, width, inline } = formula;
+    formula: { source: string; width: number; inline: boolean; number?: number },
+  ): { lines: string[]; columns: number } | Preview | undefined {
+    const { source, width, inline, number } = formula;
     if (!this.#equationAdmissible(frame, source, width, inline) || !this.placeholderMath()) return undefined;
     const cell = this.#host.tui.getCellDimensions();
     if (!validCell(cell)) return undefined;
     // Reserve the slot even on a cache miss/failure: partial results must not
     // admit an unbounded number of requests over successive repaints.
     frame.images++;
-    const maxColumns = Math.max(1, Math.min(inline ? 24 : 200, Math.floor(width)));
-    const request = cellRequest({ source, foreground: this.#formulaColor(component, frame), cell, maxColumns, inline });
-    const transport = this.#images[visualScope(frame)],
-      id = transport.id(JSON.stringify(request));
-    if (!id || transport.isPast(id)) return undefined;
-    if (frame.input) {
-      if (this.#inputIds.size >= MAX_DRAFT_IMAGES && !this.#inputIds.has(id)) {
-        this.#host.wait(frame.component);
-        return;
-      }
-      this.#inputIds.add(id);
+    const foreground = (frame.mathColor ??= this.#formulaColor(component, frame));
+    const upTo = (maxColumns: number) => cellRequest({ source, foreground, cell, maxColumns, inline, number });
+    const room = Math.min(MAX_COLUMNS, Math.floor(width));
+    const own = upTo(number === undefined && !TAGGED.test(source) ? MAX_COLUMNS : room);
+    let key = JSON.stringify(own);
+    const preview = !frame.draft && inline && this.#pending.get(key);
+    if (preview && (preview.visible || !this.#host.options.visible?.(component))) {
+      this.#host.wait(component, own);
+      return preview;
     }
-    const placed = transport.placed(id) ?? this.#typeset(frame, request, id);
-    const lines = placed && transport.placeholders(id, placed.columns, placed.rows);
-    if (!lines) return undefined;
-    this.#copyRoles.formula(id, source, !inline);
-    if (inline) frame.inlineCells += placed.columns;
-    return { lines, columns: placed.columns };
+    const transport = this.#images[visualScope(frame)];
+    const id = transport.id(key);
+    if (!id || transport.isPast(id)) return undefined;
+    let placed = this.#held(frame, id, room) ?? this.#typeset(frame, own, id, room);
+    if (!placed || placed === "wide") {
+      const fitted = upTo(room);
+      key = JSON.stringify(fitted);
+      const fittedId = transport.id(key);
+      const held = this.#held(frame, fittedId, room);
+      placed = held ?? (placed && this.#typeset(frame, fitted, fittedId, room));
+    }
+    if (placed === "waiting")
+      return this.#pending.preview(this.#host.tui, own, key, inline && !!this.#host.options.visible?.(component));
+    if (!placed || placed === "wide") return undefined;
+    const { id: shown, columns, rows } = placed;
+    this.#copyRoles.formula(shown, inline ? `$${source}$` : `$$${source}$$`, rows > 1);
+    return { lines: foldedRows(shown, columns, rows), columns };
   }
 
-  #typeset(frame: Frame, request: MathRequest, id: number): { columns: number; rows: number } | undefined {
+  /** A picture the terminal has already, if it fits. */
+  #held(frame: Frame, id: number, room: number): Placed | undefined {
+    const placed = this.#images[visualScope(frame)].placed(id);
+    return placed && placed.columns <= room && this.#admitInput(frame, id) ? { id, ...placed } : undefined;
+  }
+
+  /** The draft in the input field shows only so many pictures at once. */
+  #admitInput(frame: Frame, id: number): boolean {
+    if (!frame.input) return true;
+    if (this.#inputIds.size >= MAX_DRAFT_IMAGES && !this.#inputIds.has(id)) {
+      this.#host.wait(frame.component);
+      return false;
+    }
+    this.#inputIds.add(id);
+    return true;
+  }
+
+  #typeset(frame: Frame, request: MathRequest, id: number, room: number): Placed | "wide" | "waiting" | undefined {
     const image = (frame.draft ? this.#host.options.draftMath : this.#host.options.math)?.(
       request,
       () => this.#host.options.visible?.(frame.component) ?? false,
     );
-    if (!image) this.#host.wait(frame.component);
-    if (!image?.columns || !image.rows || image.columns > (request.cells?.maxColumns ?? 0)) return undefined;
-    return this.#images[visualScope(frame)].transmit(id, image.data, image.columns, image.rows)
-      ? { columns: image.columns, rows: image.rows }
-      : undefined;
+    if (!image || image === "waiting") {
+      if (image === "waiting") this.#host.wait(frame.component, frame.draft ? undefined : request);
+      return frame.draft ? undefined : image;
+    }
+    const { data, columns, rows } = image;
+    if (!columns || !rows) return undefined;
+    if (columns > room) return "wide";
+    if (!this.#admitInput(frame, id)) return undefined;
+    return this.#images[visualScope(frame)].transmit(id, data, columns, rows) ? { id, columns, rows } : undefined;
   }
 
   #hintOnce(context: MarkdownTransformContext | undefined): void {
@@ -231,20 +288,21 @@ export class FormulaRenderer {
     });
   }
 
-  #textEquation(component: NativeMarkdown, source: string, raw: string, width: number): string[] {
+  #textEquation(component: NativeMarkdown, formula: Omit<Formula, "marker">, width: number): string[] {
+    const { source, raw, number } = formula;
     const frame = this.#host.frameOf(component);
     const context = frame?.context;
     const image =
       frame && source.length <= 8192
-        ? this.#kittyEquation(component, frame, { source, width, inline: false })
+        ? this.#kittyEquation(component, frame, { source, width, inline: false, number })
         : undefined;
-    if (image) {
+    if (image && "lines" in image) {
       const indent = " ".repeat(Math.max(0, Math.floor((width - image.columns) / 2)));
       return image.lines.map((line) => indent + line);
     }
     this.#hintOnce(context);
     const enhanced =
-      !context?.isStreaming && context?.messageType !== "assistant-thinking"
+      !image && !context?.isStreaming && context?.messageType !== "assistant-thinking"
         ? this.#textMath.render(source, width, component)
         : undefined;
     const native =
@@ -256,7 +314,7 @@ export class FormulaRenderer {
   }
 
   #fallback(component: NativeMarkdown, formula: Formula, width: number): string[] {
-    return this.#textEquation(component, formula.source, formula.raw, Math.max(1, width - component.paddingX * 2)).map(
+    return this.#textEquation(component, formula, Math.max(1, width - component.paddingX * 2)).map(
       (line) => " ".repeat(component.paddingX) + line + " ".repeat(component.paddingX),
     );
   }
@@ -269,13 +327,14 @@ export class FormulaRenderer {
     const result = this.#host.options.math(
       {
         source: formula.source,
+        number: formula.number,
         foreground: this.#host.options.foreground(frame.context),
         emPx: Math.max(8, Math.min(64, cell.heightPx)),
       },
       () => this.#host.options.visible?.(component) ?? false,
     );
-    if (!result) {
-      this.#host.wait(component);
+    if (!result || result === "waiting" || typeof result.data !== "string") {
+      if (result === "waiting") this.#host.wait(component);
       return this.#fallback(component, formula, width);
     }
     // MathCache returns a defensive object copy. Compare immutable raster
@@ -313,9 +372,22 @@ export class FormulaRenderer {
   }
 
   inlineMath(component: NativeMarkdown, frame: Frame, token: Token, inlineWidth: number): Token {
+    if (token.pending && this.placeholderMath()) this.#warm(frame, component);
     if (token.pending || !token.text || !frame.context || component.options.renderLatex === false) return token;
-    const image = this.#kittyEquation(component, frame, { source: token.text, width: inlineWidth, inline: true });
-    return image?.lines.length === 1 ? { type: "text", raw: token.raw, text: image.lines[0] } : token;
+    const image = this.#kittyEquation(component, frame, {
+      source: token.text,
+      width: inlineWidth,
+      inline: true,
+      number: frame.numbers.get(token),
+    });
+    if (!image) return token;
+    const { raw } = token;
+    if (!("lines" in image))
+      return image.text === undefined ? token : { type: "text", raw, formula: true, text: image.text };
+    const { lines, columns } = image;
+    return lines.length > 1
+      ? { type: "text", raw, formula: true, picture: { lines, columns } }
+      : { type: "text", raw, formula: true, text: lines[0] };
   }
 
   #nativeImageMath({ component, frame, token, topLevel }: BlockRender): boolean {
@@ -331,27 +403,44 @@ export class FormulaRenderer {
     );
   }
 
-  #formulaMarker(b: BlockRender, raw: string): string[] | undefined {
-    const { component, frame, token, next } = b;
+  #formulaMarker(b: BlockRender, formula: Omit<Formula, "marker">): string[] | undefined {
+    const { component, frame, next } = b;
     if (!this.#nativeImageMath(b)) return undefined;
     // The native lexer caches the FINAL transformed source, including
     // transformers registered after ours. Do not collide with their text.
     const marker = freeMarker(component.cachedTokens?.deref()?.source ?? component.text, frame.formulas);
     if (!marker) return undefined;
-    frame.formulas.set(marker, { marker, source: token.text ?? "", raw });
+    frame.formulas.set(marker, { marker, ...formula });
     return spaceAfter([marker], next);
+  }
+
+  #warm(frame: Frame, component: NativeMarkdown): void {
+    if (
+      frame.context?.isStreaming &&
+      frame.context.messageType !== "assistant-thinking" &&
+      component.options.renderLatex !== false &&
+      this.#host.options.images() &&
+      this.#host.tui.getCapabilities().images
+    )
+      this.#host.options.warmMath?.();
   }
 
   mathBlock(b: BlockRender): string[] | undefined {
     const { component, token, width, next } = b;
-    const isMathFence =
-      token.type === "code" && token.lang?.trim().toLowerCase() === "math" && codeFence(token.raw) === "closed";
+    const mathFence = token.type === "code" && token.lang?.trim().toLowerCase() === "math";
+    const isMathFence = mathFence && codeFence(token.raw) === "closed";
+    if (
+      ((token.type === "latexBlock" && token.pending) || (mathFence && !isMathFence)) &&
+      (this.placeholderMath() || this.#nativeImageMath(b))
+    )
+      this.#warm(b.frame, component);
     const completeMath = token.type === "latexBlock" && !token.pending;
     if (!isMathFence && !completeMath) return undefined;
     const raw = isMathFence ? `$$\n${token.text}\n$$` : token.raw;
-    const marker = this.#formulaMarker(b, raw);
+    const formula = { source: token.text ?? "", raw, number: b.frame.numbers.get(token) };
+    const marker = this.#formulaMarker(b, formula);
     if (marker) return marker;
     if (component.options.renderLatex === false) return undefined;
-    return spaceAfter(this.#textEquation(component, token.text ?? "", raw, width), next);
+    return spaceAfter(this.#textEquation(component, formula, width), next);
   }
 }

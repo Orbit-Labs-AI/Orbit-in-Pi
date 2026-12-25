@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
 import { mermaidBundle } from "../../src/files/packages.ts";
 import { DENIED_PERMISSIONS, discoverBrowser } from "../../src/host/browser-path.mjs";
+import { DrawingPage } from "../../src/pictures/drawing-page.mjs";
 import { VisualBrowser, BROWSER_LIMITS, safeMermaidSource } from "../../src/pictures/visual-browser.mjs";
 import { VisualCache } from "../../src/pictures/visual-cache.ts";
 import { cameraGeometry } from "../../src/pictures/visual-geometry.mjs";
@@ -180,6 +181,7 @@ test(
   async (t) => {
     const browser = browserFor(t);
     await browser.render(request('flowchart LR\nA["https://example.invalid is only text"] --> B'));
+    assert.ok(browser.child.spawnargs.includes("--headless=new"));
     assert.ok(browser.child.spawnargs.includes("--remote-debugging-pipe"));
     assert.ok(
       !browser.child.spawnargs.some((arg) => /no-sandbox|disable-setuid-sandbox|remote-debugging-port/.test(arg)),
@@ -214,7 +216,8 @@ test(
       return { inlineBlocked, results };
     });
     assert.deepEqual(blocked, { inlineBlocked: true, results: [true, true, true, true] });
-    await assert.rejects(browser.page.goto("https://example.invalid/blocked"));
+    const result = await browser.page.call("Page.navigate", { url: "https://example.invalid/blocked" });
+    assert.match(result.errorText, /ERR_BLOCKED_BY_CLIENT/);
   },
 );
 
@@ -240,19 +243,26 @@ test(
   async (t) => {
     const browser = browserFor(t);
     await browser.render(request("flowchart LR\nA --> B"));
-    const probe = await browser.context.newPage();
-    t.after(() => probe.close().catch(() => {}));
-    await probe.setRequestInterception(true);
-    probe.on(
-      "request",
-      (intercepted) =>
-        void intercepted.respond({
-          status: 200,
-          contentType: "text/html",
-          body: "<!doctype html><title>probe</title>",
-        }),
-    );
-    await probe.goto("http://127.0.0.1:9/");
+    const chrome = browser.browser;
+    const { browserContextIds } = await chrome.call("Target.getBrowserContexts");
+    assert.equal(browserContextIds.length, 1);
+    const target = await chrome.openTarget({ browserContextId: browserContextIds[0] });
+    const probe = new DrawingPage(chrome, target);
+    let loaded = false;
+    chrome.listen(target.sessionId, (method, params) => {
+      if (method === "Fetch.requestPaused")
+        void probe.call("Fetch.fulfillRequest", {
+          requestId: params.requestId,
+          responseCode: 200,
+          body: Buffer.from("<!doctype html><title>probe</title>").toString("base64"),
+        });
+      if (method === "Page.loadEventFired") loaded = true;
+    });
+    await probe.call("Fetch.enable");
+    await probe.call("Page.enable");
+    await probe.call("Page.navigate", { url: "http://127.0.0.1:9/" });
+    await until(() => loaded, 3000);
+    await probe.prepare();
     assert.equal(
       await probe.evaluate(() => isSecureContext),
       true,
@@ -293,6 +303,10 @@ test("static WebP uses only validated in-memory bytes and the original camera", 
   assert.equal(frame.view.naturalWidth, 1);
   assert.equal(frame.view.naturalHeight, 1);
   assert.equal(browser.status().denied, 0);
+  assert.equal(await browser.page.evaluate(() => typeof globalThis.mermaid), "undefined");
+  const diagram = request(diagrams.pie);
+  checkFrame(await browser.render(diagram), diagram);
+  assert.equal(browser.status().starts, 1);
 });
 
 test("missing browser and relative override fail without a process or private profile", async (t) => {

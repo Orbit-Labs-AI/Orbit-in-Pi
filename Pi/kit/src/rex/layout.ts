@@ -17,7 +17,13 @@ interface LayoutNode {
 }
 
 export interface SessionView {
-  windows: { layers: { layout?: LayoutNode | null }[] }[];
+  windows: { layers: { layout?: LayoutNode | null }[]; focused_block_id?: string }[];
+}
+
+/** A pane beside Pi: on which side, and its share of the space of both, from 0 to 1. */
+export interface Beside {
+  readonly side: "right" | "left" | "below" | "above";
+  readonly share: number;
 }
 
 export interface Placement {
@@ -129,6 +135,22 @@ function findStrip(view: SessionView, panes: readonly string[]): Strip | undefin
   if (!leaves(node).every((block) => ours.includes(block))) return undefined;
   const across: Direction = parent?.split?.direction === "vertical" ? "horizontal" : "vertical";
   return { node, direction: node.split?.direction ?? across };
+}
+
+/** How a pane stands beside Pi; undefined where it shares its place with others or stands beside something else. */
+export function sideOf(view: SessionView, pane: string, pi: string): Beside | undefined {
+  let node = layoutHolding(view, pane);
+  while (node?.split) {
+    const { before, after, direction, ratio }: Split = node.split;
+    const first = before.block_id === pane;
+    if (first || after.block_id === pane) {
+      if (!leaves(first ? after : before).includes(pi)) return undefined;
+      const [start, end] = direction === "horizontal" ? (["left", "right"] as const) : (["above", "below"] as const);
+      return first ? { side: start, share: ratio } : { side: end, share: 1 - ratio };
+    }
+    node = leaves(before).includes(pane) ? before : after;
+  }
+  return undefined;
 }
 
 export function isWide({ columns = 0, rows = 0 }: PaneSize): boolean {

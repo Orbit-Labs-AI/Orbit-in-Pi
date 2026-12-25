@@ -1,24 +1,28 @@
+import { crc32 } from "node:zlib";
+
 export const RASTER_LIMITS = Object.freeze({ side: 8192, pixels: 4_000_000, bytes: 8 * 1024 * 1024 });
 
 function fail() {
   throw new Error("Unsupported or unbounded image.");
 }
 
-export function boundedDimensions(size) {
+export const PHOTO_LIMITS = Object.freeze({ side: 65535, pixels: 50_000_000, bytes: 64 * 1024 * 1024 });
+
+export function boundedDimensions(size, limits = RASTER_LIMITS) {
   return (
     Number.isInteger(size.widthPx) &&
     Number.isInteger(size.heightPx) &&
     size.widthPx >= 1 &&
     size.heightPx >= 1 &&
-    size.widthPx <= RASTER_LIMITS.side &&
-    size.heightPx <= RASTER_LIMITS.side &&
-    size.widthPx * size.heightPx <= RASTER_LIMITS.pixels
+    size.widthPx <= limits.side &&
+    size.heightPx <= limits.side &&
+    size.widthPx * size.heightPx <= limits.pixels
   );
 }
 
 function dimensions(widthPx, heightPx) {
   const size = { widthPx, heightPx };
-  if (!boundedDimensions(size)) fail();
+  if (!boundedDimensions(size, PHOTO_LIMITS)) fail();
   return size;
 }
 
@@ -33,7 +37,7 @@ function* pngChunks(bytes) {
   for (let offset = 8; offset + 12 <= bytes.length;) {
     const length = bytes.readUInt32BE(offset);
     const end = offset + 12 + length;
-    if (end > bytes.length) fail();
+    if (end > bytes.length || crc32(bytes.subarray(offset + 4, end - 4)) !== bytes.readUInt32BE(end - 4)) fail();
     yield { type: bytes.toString("ascii", offset + 4, offset + 8), length, offset, end };
     offset = end;
   }
@@ -64,7 +68,8 @@ function boundedPng(bytes) {
 
 function pngEnd(bytes, chunk, image) {
   if (!image.size || chunk.length !== 0 || chunk.end !== bytes.length || !image.hasData) fail();
-  return { ...image.size, bytes: Buffer.concat(image.parts) };
+  const intact = image.parts.reduce((size, part) => size + part.length, 0) === bytes.length;
+  return { ...image.size, bytes: intact ? bytes : Buffer.concat(image.parts) };
 }
 
 // C4 (DHT), C8 (JPG) and CC (DAC) share this range but are not frames.
@@ -94,10 +99,28 @@ function jpegEnd(bytes, end, size, hadScan) {
   return { ...size, bytes: bytes.subarray(0, end) };
 }
 
+// Orientation is the short value in the first TIFF directory. Ignore invalid metadata rather than following offsets.
+function orientation(bytes) {
+  if (bytes.toString("latin1", 0, 6) === "Exif\0\0") bytes = bytes.subarray(6);
+  if (bytes.length < 10) return;
+  const big = bytes.toString("latin1", 0, 2) === "MM";
+  if (!big && bytes.toString("latin1", 0, 2) !== "II") return;
+  const word = (at) => (big ? bytes.readUInt16BE(at) : bytes.readUInt16LE(at));
+  const long = (at) => (big ? bytes.readUInt32BE(at) : bytes.readUInt32LE(at));
+  const directory = long(4);
+  if (word(2) !== 42 || directory < 8 || directory + 2 > bytes.length) return;
+  for (let i = 0, at = directory + 2; i < word(directory) && at + 12 <= bytes.length; i++, at += 12) {
+    if (word(at) !== 0x112 || word(at + 2) !== 3 || long(at + 4) !== 1) continue;
+    const value = word(at + 8);
+    if (value >= 1 && value <= 8) return value;
+  }
+}
+
 function boundedJpeg(bytes) {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) fail();
 
   let size;
+  let turn;
   let scan = false,
     hadScan = false,
     offset = 2;
@@ -109,8 +132,9 @@ function boundedJpeg(bytes) {
     while (bytes[offset] === 0xff) offset++;
     const marker = bytes[offset++];
     if (scan && continuesScan(marker)) continue;
-    if (marker === 0xd9) return jpegEnd(bytes, offset, size, hadScan);
+    if (marker === 0xd9) return { ...jpegEnd(bytes, offset, size, hadScan), turn };
     const length = jpegSegmentLength(bytes, offset, marker);
+    if (marker === 0xe1 && !scan) turn ??= orientation(bytes.subarray(offset + 2, offset + length));
     if (isFrameMarker(marker)) size = jpegFrame(bytes, { offset, marker, length }, size);
     scan = marker === 0xda;
     if (scan) {
@@ -204,8 +228,7 @@ function webpCanvas(bytes, start, length, canvas) {
 function boundedWebp(bytes) {
   if (!isWebp(bytes)) fail();
 
-  let canvas;
-
+  let canvas, turn;
   let image;
   for (let offset = 12; offset + 8 <= bytes.length;) {
     const type = bytes.toString("ascii", offset, offset + 4);
@@ -213,13 +236,14 @@ function boundedWebp(bytes) {
       start = offset + 8,
       end = start + length + (length & 1);
     if (end > bytes.length || type === "ANIM" || type === "ANMF") fail();
+    if (type === "EXIF") turn ??= orientation(bytes.subarray(start, start + length));
     if (type === "VP8X") canvas = webpCanvas(bytes, start, length, canvas);
     const bitstream = WEBP_BITSTREAMS.get(type);
     if (bitstream) image = image ? fail() : bitstream(bytes, start, length);
     offset = end;
   }
   if (!image || (canvas && (canvas.widthPx !== image.widthPx || canvas.heightPx !== image.heightPx))) fail();
-  return { ...image, bytes };
+  return { ...image, bytes, turn };
 }
 
 const RASTERS = new Map([
@@ -230,10 +254,12 @@ const RASTERS = new Map([
 ]);
 
 // Check the dimensions of each bitstream, not just the outer canvas header.
-export function boundedRaster(bytes, mime) {
-  if (bytes.length > RASTER_LIMITS.bytes) fail();
+export function boundedRaster(bytes, mime, limits = RASTER_LIMITS) {
+  if (bytes.length > limits.bytes) fail();
   const bounded = RASTERS.get(mime);
-  return bounded ? bounded(bytes) : fail();
+  const raster = bounded ? bounded(bytes) : fail();
+  if (!boundedDimensions(raster, limits)) fail();
+  return raster;
 }
 
 // resvg premultiplies alpha. Return straight RGBA for compositing on any surface.

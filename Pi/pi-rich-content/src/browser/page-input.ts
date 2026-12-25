@@ -1,7 +1,7 @@
 import type { Params } from "./chrome.ts";
 import type { UserGestures } from "./gestures.ts";
 import type { PageInput } from "./page-keys.ts";
-import { AIM, SELECTION, type Hit } from "./page-script.ts";
+import { AIM, RESELECT, type Hit } from "./page-script.ts";
 import type { PageSession } from "./page-session.ts";
 
 export interface Pointer {
@@ -17,6 +17,7 @@ interface PointerMove {
 
 /** A press waits this long for a look at what it is on. */
 const AIM_MS = 500;
+const SHIFT = 8;
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
@@ -24,19 +25,38 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export class PageControls {
   readonly #session: PageSession;
   readonly #gestures: UserGestures;
+  readonly #activity: () => void;
+  readonly #selection: () => Promise<string>;
   #next: PointerMove | undefined;
   #moving: Promise<void> | undefined;
+  #turn: { readonly pointer: Pointer; readonly x: number; readonly y: number } | undefined;
+  #turning: Promise<void> | undefined;
   field = false;
 
-  constructor(session: PageSession, gestures: UserGestures) {
+  constructor(
+    session: PageSession,
+    gestures: UserGestures,
+    activity: () => void = () => {},
+    selection: () => Promise<string>,
+  ) {
+    this.#selection = selection;
     this.#session = session;
     this.#gestures = gestures;
+    this.#activity = activity;
+  }
+
+  async bringToFront(): Promise<void> {
+    await this.#session.callNow("Page.bringToFront");
   }
 
   /** Presses the primary button in the cell around the pointer; returns the point used, which the release needs too. */
   async press(pointer: Pointer, cell: { width: number; height: number }, count: number): Promise<Pointer> {
     // Looked up before the page hears of the press, so what it puts there in answer does not count.
-    const hit = this.#session.inspect<Hit>(`${AIM}(${pointer.x}, ${pointer.y}, ${cell.width}, ${cell.height})`);
+    const hit = this.#session.inspect<Hit>(`(() => {
+      const hit = ${AIM}(${pointer.x}, ${pointer.y}, ${cell.width}, ${cell.height});
+      if (${count === 1 && !(pointer.modifiers & SHIFT)}) ${RESELECT}(hit.x, hit.y);
+      return hit;
+    })()`);
     this.#gestures.begin(hit.catch(() => ({ filled: false })));
     const { x, y } = await Promise.race([hit, pause(AIM_MS).then(() => pointer)]).catch(() => pointer);
     const at = { ...pointer, x, y };
@@ -63,12 +83,22 @@ export class PageControls {
     return this.#moving;
   }
 
-  async wheel(pointer: Pointer, deltaX: number, deltaY: number): Promise<void> {
+  /**
+   * Turns the wheel. What comes while Chrome is busy with the last turn is added up: two turns at once can leave it awake
+   * for as long as the page is on show.
+   */
+  wheel(pointer: Pointer, deltaX: number, deltaY: number): Promise<void> {
     this.#gestures.touch();
-    await this.#mouse("mouseWheel", pointer, { deltaX, deltaY });
+    const { x, y } = this.#turn ?? { x: 0, y: 0 };
+    this.#turn = { pointer, x: x + deltaX, y: y + deltaY };
+    this.#turning ??= this.#scroll().finally(() => {
+      this.#turning = undefined;
+    });
+    return this.#turning;
   }
 
   async input(value: PageInput): Promise<void> {
+    this.#activity();
     if (value.kind === "text" || value.event === "down") this.#gestures.begin(Promise.resolve({ filled: this.field }));
     else this.#gestures.touch();
     if (value.kind === "text") await this.#session.call("Input.insertText", { text: value.text });
@@ -77,8 +107,7 @@ export class PageControls {
 
   /** What is selected: in a document as its reader knows it, with lines and cells, or else the text of the page. */
   async selection(): Promise<string> {
-    const own = await this.#session.evaluate<unknown>("globalThis.documentSelection?.()", 1000);
-    return typeof own === "string" ? own : this.#session.inspect<string>(SELECTION, 1000);
+    return this.#selection();
   }
 
   async #follow(): Promise<void> {
@@ -89,11 +118,20 @@ export class PageControls {
     }
   }
 
+  async #scroll(): Promise<void> {
+    while (this.#turn) {
+      const { pointer, x, y } = this.#turn;
+      this.#turn = undefined;
+      await this.#mouse("mouseWheel", pointer, { deltaX: x, deltaY: y });
+    }
+  }
+
   async #send({ buttons, pointer }: PointerMove): Promise<void> {
     await this.#mouse("mouseMoved", pointer, { button: buttons ? "left" : "none", buttons });
   }
 
   #mouse(type: string, { x, y, modifiers }: Pointer, more: Params): Promise<unknown> {
+    this.#activity();
     return this.#session.call("Input.dispatchMouseEvent", { type, x, y, modifiers, ...more });
   }
 }

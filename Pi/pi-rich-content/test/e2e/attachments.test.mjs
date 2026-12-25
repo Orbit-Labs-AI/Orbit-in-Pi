@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { textOf } from "../../../../scripts/pi/testkit/model.mjs";
 import { TERMINAL_PLATFORM } from "../../../../scripts/pi/testkit/terminal.mjs";
 import { writePdf } from "../support/pdf.mjs";
-import { graphics, paste, richPi } from "../support/pi.mjs";
+import { graphics, openedOutside, paste, richPi } from "../support/pi.mjs";
 import { noisePng } from "../support/visual-fixtures.mjs";
 
 const tty = { skip: !TERMINAL_PLATFORM };
@@ -41,7 +41,7 @@ test(
     await openAndClose(ui, /Read \[PDF #1\]/, "draft one.pdf", 7);
     await openAndClose(ui, /\[PDF #1\] draft one\.pdf/, "draft one.pdf");
     await openAndClose(ui, /draft one\.pdf/, "draft one.pdf", 5);
-    assert.ok(!existsSync(join(pi.home, "opened")));
+    assert.deepEqual(openedOutside(pi), []);
     assert.ok(!existsSync(join(pi.agentDir, "pi-rich-content", "artifacts")));
     ui.key("Enter");
     await ui.see("Received 1.");
@@ -50,9 +50,8 @@ test(
     if (ui.screen.includes("native modifiers")) {
       writeFileSync(join(pi.project, "modifier"), "");
       ui.clickOn("[PDF #1]");
-      const opened = join(pi.home, "opened");
-      await ui.see(() => existsSync(opened), "Command-click uses the system opener", 3000);
-      assert.equal(readFileSync(opened, "utf8").trim(), pdf);
+      await ui.see(() => openedOutside(pi).length, "Command-click uses the system opener", 3000);
+      assert.deepEqual(openedOutside(pi), [pdf]);
     }
     ui.key("Up");
     await ui.see((view) => view.split("Read [PDF #1]").length === 3, "the prompt comes back");
@@ -134,26 +133,25 @@ test("both thumbnails of a draft and a sent prompt open the picture that was cli
     }
     if (ui.screen.includes("native modifiers")) {
       const modifier = join(pi.project, "modifier");
-      const opened = join(pi.home, "opened");
       writeFileSync(modifier, "");
       const index = Number(sent);
       const row = ui.rows.findIndex((line) => line.includes(names[index]));
       ui.click(2, row + 1);
       await ui.see(
-        () => existsSync(opened) && readFileSync(opened, "utf8").includes(paths[index]),
+        () => openedOutside(pi).includes(paths[index]),
         "Command-click on a thumbnail opens the corresponding file",
         3000,
       );
       if (!sent) {
         ui.clickOn("blue.png");
         await ui.see(
-          () => readFileSync(opened, "utf8").includes(paths[1]),
+          () => openedOutside(pi).includes(paths[1]),
           "Command-click on the draft bar uses the system app",
           3000,
         );
       }
       rmSync(modifier);
-      rmSync(opened);
+      rmSync(join(pi.home, "opened"));
     }
   }
   await ui.exit();
@@ -180,9 +178,8 @@ test(
     await openAndClose(ui, /book\.pdf/, "book.pdf");
     await openAndClose(ui, /board\.html/, "board.html");
     ui.clickOn("source.ts");
-    const opened = join(pi.home, "opened");
-    await ui.see(() => existsSync(opened), "Pi opens the source", 3000);
-    assert.match(readFileSync(opened, "utf8"), /source\.ts/);
+    await ui.see(() => openedOutside(pi).length, "Pi opens the source", 3000);
+    assert.match(openedOutside(pi)[0], /source\.ts/);
     await ui.exit();
   },
 );

@@ -15,7 +15,7 @@ test("beside the chat nothing is covered: the chat wraps into its columns and ke
   assert.equal(f.root.render, tui.VStack.prototype.render);
   assert.match(lines[0], /^chat {76}│ Board .*Fit {2}Full {2}Browser {2}Close $/);
   assert.match(lines[1], /^[a-z]{80}│page0\.+$/);
-  assert.match(lines.at(-1), /^> input *│ the status .*Click to type in the page · ⌃⇧V close|Ctrl\+Shift\+V close/);
+  assert.match(lines.at(-1), /^> input *│ the status .*Click to type in the page · ⌃⇧V hide|Ctrl\+Shift\+V hide/);
   assert.deepEqual(f.stage.area, { columns: 79, rows: 38 });
   assert.equal(f.viewer.focused, false);
   f.terminal.input("hello");
@@ -155,6 +155,7 @@ test("Full and Side move the same item, with what was done to it, from one place
 test("keys: the page gets all but the viewer's own, a picture leaves the arrows to it", (t) => {
   const f = fixture(t);
   f.show(page, { placement: "side", focus: true }, [page, ...items]);
+  f.stage.editing = true;
   for (const key of ["q", "o", "f", "\x1b[C"]) f.terminal.input(key);
   assert.deepEqual(f.stage.keys, ["q", "o", "f", "\x1b[C"]);
   f.terminal.input("\x0f");
@@ -167,9 +168,47 @@ test("keys: the page gets all but the viewer's own, a picture leaves the arrows 
   f.terminal.input("\x1b[F");
   assert.equal(f.viewer.item.key, "three");
   f.terminal.input("\x1b[118;6u");
-  assert.equal(f.viewer.isOpen, false, "the shortcut closes it");
+  assert.equal(f.viewer.state, "away", "the shortcut hides it");
   f.terminal.input("!");
   assert.equal(f.editor.typed, "!");
+});
+
+test("a hidden viewer keeps its stage until ten minutes away, not ten minutes from the first hide", (t) => {
+  const f = fixture(t);
+  f.show(page, { placement: "side", focus: true });
+  const stage = f.stage;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.viewer.setVisible(false, true);
+  f.viewer.reconcile();
+  assert.equal(f.viewer.state, "away");
+  assert.equal(f.editor.focused, true);
+  t.mock.timers.tick(599999);
+  f.viewer.setVisible(true, true);
+  t.mock.timers.tick(600000);
+  assert.equal(f.viewer.state, "shown");
+  assert.equal(f.stage, stage);
+  f.viewer.setVisible(false, true);
+  t.mock.timers.tick(600000);
+  assert.equal(f.viewer.state, "closed");
+  assert.equal(stage.disposed, true);
+  assert.equal(f.closed, 1);
+});
+
+test("a viewer that comes back gives the keyboard to whoever had it, and to nobody who writes at the prompt", (t) => {
+  const f = fixture(t);
+  for (const [had, free, has] of [
+    [true, true, true],
+    [true, false, false],
+    [false, true, false],
+  ]) {
+    f.show(page, { placement: "side", focus: true });
+    if (!had) f.screen.setFocus(f.editor);
+    f.viewer.setVisible(false, true);
+    assert.equal(f.editor.focused, true, "the chat has it meanwhile");
+    f.viewer.setVisible(true, free);
+    assert.deepEqual([f.viewer.focused, f.editor.focused], [has, !has]);
+    f.viewer.close();
+  }
 });
 
 test("only a page learns that a key was let go", (t) => {
@@ -263,14 +302,13 @@ test("every size of screen gets rows that fit it", (t) => {
   }
 });
 
-test("text selected in the chat beside the panel is only the chat's", async (t) => {
+test("text selected in the chat beside the panel is only the chat's", (t) => {
   const f = fixture(t, { chat: [new tui.Text("first line of the chat\nsecond line of the chat", 0, 0)] });
   f.show(page, undefined, [page]);
   f.lines();
   f.send(0, 6, 0);
   f.send(32, 70, 1);
   f.send(0, 70, 1, "m");
-  for (let i = 0; i < 50 && !f.copied.length; i++) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.deepEqual(f.copied, ["line of the chat\nsecond line of the chat"]);
   assert.deepEqual(f.stage.events, []);
 });
@@ -384,4 +422,30 @@ test("a docked picture tells the user that Esc returns to the chat without closi
   f.terminal.input("\x1b");
   assert.ok(f.viewer.isOpen);
   assert.equal(f.editor.focused, true);
+});
+
+test("a pane of its own names the keys that work where the keyboard is, and shows who has it", (t) => {
+  const f = fixture(t, { columns: 90 });
+  const pane = { focusChat() {}, focused: false };
+  Object.assign(f.scope, { pane });
+  f.show(page, { placement: "full", focus: true }, [page]);
+  const drawn = () => {
+    f.screen.invalidate();
+    return [f.lines().at(-1).trim(), f.screen.getScreenLines()[0]];
+  };
+  const [away, title] = drawn();
+  assert.match(away, /^the status .*Click to type in the page · (?:⌃⇧V|Ctrl\+Shift\+V) hide$/);
+  pane.focused = true;
+  const [here, lit] = drawn();
+  assert.match(here, /Keys go to the page · Esc back to the chat$/);
+  assert.notEqual(lit, title);
+});
+
+test("a long path gives way to the hint on how to get out, and keeps the name of the file", (t) => {
+  const f = fixture(t);
+  f.show(page, undefined, [page]);
+  f.lines();
+  f.click(100, 12);
+  f.stage.status = () => `~/${"projects/".repeat(12)}方案.docx`;
+  assert.match(f.lines().at(-1), /│ ….*projects\/方案\.docx +Esc back to the chat/);
 });

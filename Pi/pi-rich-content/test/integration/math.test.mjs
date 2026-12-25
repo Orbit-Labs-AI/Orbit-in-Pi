@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Resvg } from "@resvg/resvg-js";
 import { MathCache } from "../../src/pictures/math-cache.ts";
-import { typeset, typesetCells, typesetSvg, geometryCacheStatus } from "../../src/pictures/math-worker.mjs";
+import { typeset, typesetCells, typesetSvg, geometryCacheStatus } from "../../src/pictures/math-typeset.mjs";
+import { inkOf, strengthOf } from "../support/ink.mjs";
 
 const request = (source) => ({ source, foreground: "#dddddd", emPx: 16 });
 const formulas = [
@@ -15,7 +16,7 @@ const formulas = [
   String.raw`\cancel{x}+\mathbb{R}+\boldsymbol{\alpha}`,
 ];
 for (const [index, source] of formulas.entries()) {
-  test(`MathJax typesets formula ${index + 1} into a valid, bounded PNG`, () => {
+  test(`formula ${index + 1} becomes a valid, bounded PNG`, () => {
     const result = typeset(request(source));
     const png = Buffer.from(result.data, "base64");
     assert.equal(png.subarray(1, 4).toString(), "PNG");
@@ -25,33 +26,74 @@ for (const [index, source] of formulas.entries()) {
   });
 }
 
-test("invalid input, unsupported/network commands, and runaway macros fail safely", () => {
+test("invalid input, commands that load something, and runaway macros fail safely", () => {
   for (const source of [
     "",
     "x".repeat(8193),
     String.raw`\frac{1}{`,
     String.raw`\unknowncommand{x}`,
-    String.raw`\href{https://example.com}{x}`,
-    String.raw`\require{html}`,
     String.raw`\includegraphics{file:///etc/passwd}`,
+    String.raw`\newcommand{\foo}{x}`,
     String.raw`\def\loop{\loop}\loop`,
   ])
     assert.throws(() => typeset(request(source)));
   assert.throws(() => typeset({ ...request("x"), foreground: "url(https://example.com)" }));
 });
 
-test("table rules match an explicitly styled reference raster", () => {
-  const { svg } = typesetSvg(request(String.raw`\begin{array}{c|c}1&2\\\hline3&4\end{array}`));
-  const unstyled = svg.replace(/<style\b[^>]*>[\s\S]*?<\/style>/g, "");
-  const reference = unstyled.replace(/<line /g, '<line stroke-width="70" fill="none" ');
-  const pixels = (value) => new Resvg(value, { font: { loadSystemFonts: false } }).render().pixels;
-  assert.deepEqual(pixels(svg), pixels(reference));
-  assert.notDeepEqual(pixels(svg), pixels(unstyled), "omitting styles must visibly lose rules");
+test("a table keeps its rules over its whole height and width", () => {
+  const lined = inkOf(typeset(request(String.raw`\begin{array}{c|c}1&2\\\hline3&4\end{array}`)));
+  const plain = inkOf(typeset(request(String.raw`\begin{array}{cc}1&2\\3&4\end{array}`)));
+  assert.ok(lined.full.columns.length > 0 && lined.full.rows.length > 0);
+  assert.deepEqual(plain.full, { columns: [], rows: [] });
 });
 
-test("font-dependent glyphs and percentage layouts fall back instead of silently losing content", () => {
-  for (const source of [String.raw`p=\text{概率}`, String.raw`\unicode[Arial]{x4E2D}`, String.raw`x=1\tag{1}`]) {
-    assert.throws(() => typeset(request(source)));
+test("the thin strokes of a formula keep their color on a screen, and bold is bolder still", () => {
+  const strength = (source) => {
+    const request = { source, foreground: "#4b3f34", emPx: 32, mode: "inline" };
+    const cell = { cellWidthPx: 14, cellHeightPx: 32, maxColumns: 60, maxRows: 32 };
+    return strengthOf(typesetCells({ ...request, ...cell }), cell.cellWidthPx, cell.cellHeightPx);
+  };
+  for (const source of ["A_t", String.raw`\theta \leftarrow \theta - \eta g`, "q^2", "x_i"])
+    assert.ok(strength(source) > 0.68, source + " " + strength(source));
+  assert.ok(strength(String.raw`\mathbf{x}`) > strength(String.raw`\mathrm{x}`) + 0.05);
+});
+
+test("the number of an equation stands at the right edge, on the line of its equation", () => {
+  const wide = (source, maxColumns = 60) => typesetCells(cells(source, { maxColumns }));
+  const numbered = wide("x+y=z\\tag{1}");
+  assert.equal(numbered.columns, 60);
+  assert.equal(numbered.rows, wide("x+y=z").rows);
+  const { columns } = inkOf(numbered);
+  assert.ok(numbered.widthPx - columns.at(-1) < 9, "it ends at the edge");
+  const jump = columns.findIndex((x, index) => x - columns[index - 1] > 100);
+  const middle = (columns[0] + columns[jump - 1]) / 2;
+  assert.ok(Math.abs(middle - numbered.widthPx / 2) < 9, "the equation stays in the middle");
+  assert.equal(wide("x+y=z\\tag{1}", 10).rows, 2, "a number without room beside goes below");
+  assert.equal(
+    typesetCells(cells("\\begin{align}x\\\\y\\end{align}", { maxColumns: 60, number: 9 })).data,
+    wide("\\begin{align}x\\tag{9}\\\\y\\tag{10}\\end{align}").data,
+    "the lines count on from the first number",
+  );
+  const number = (source) => inkOf(wide(source)).columns.filter((x) => x > 900);
+  const [own, tag] = ["\\begin{equation}x\\end{equation}", "x\\tag{1}"].map(number);
+  assert.ok(Math.abs(own[0] - tag[0]) <= 1 && Math.abs(own.length - tag.length) <= 1, "KaTeX numbers its environments");
+  const lines = inkOf(wide("\\begin{align}a&=b\\\\c&=d\\nonumber\\\\e&=f\\tag{*}\\end{align}"));
+  const right = lines.columns.filter((x) => x > 900);
+  assert.ok(right.length > 20);
+  assert.ok(inkOf(typeset(request("x\\tag{1}"))).columns.length > inkOf(typeset(request("x"))).columns.length + 20);
+});
+
+test("parts far beside, above or below their formula stay within its picture", () => {
+  // resvg does not throw for a clipped part outside the canvas: it ends the whole process, and Pi with it.
+  for (const source of [
+    String.raw`\kern{-40em}\sqrt{x}y`,
+    String.raw`\mathllap{\overbrace{abcdef}}x`,
+    String.raw`x\raisebox{30em}{$\widehat{ab}$}`,
+    String.raw`\smash{\raisebox{-9em}{$\xrightarrow{ab}$}}x`,
+  ]) {
+    const { columns, rows } = inkOf(typesetCells(cells(source)));
+    assert.ok(columns.length > 1 && rows.length > 1, source);
+    assert.ok(typeset(request(source)).data);
   }
 });
 
@@ -77,9 +119,9 @@ test("worker deduplicates requests, caches failures, and closes cleanly", async 
   t.after(() => cache.dispose());
   const good = request(String.raw`\frac{1}{2}`);
   const bad = request(String.raw`\invalidcommand{x}`);
-  assert.equal(cache.get(good), undefined);
-  assert.equal(cache.get(good), undefined);
-  assert.equal(cache.get(bad), undefined);
+  assert.equal(cache.get(good), "waiting");
+  assert.equal(cache.get(good), "waiting");
+  assert.equal(cache.get(bad), "waiting");
   assert.equal(cache.status().pending, 2);
   await Promise.race([
     event,
@@ -129,19 +171,39 @@ test("cell canvases are exact, sharp, and bounded by the requested grid", () => 
   checkPng(result);
 });
 
-test("one-row inline canvases keep a stable prose baseline and reject genuinely tall formulas", () => {
-  for (const source of ["E = mc^2", "x_i", String.raw`\sum_{i=1}^n i`]) {
-    const result = typesetCells(cells(source, { mode: "inline", maxColumns: 24, maxRows: 1 }));
-    assert.equal(result.rows, 1);
-    assert.ok(result.columns <= 24);
-    assert.equal(result.heightPx, 18 * 2);
-    assert.equal(result.baselinePx, Math.round(18 * 0.78) * 2);
+test("an inline formula stands on the baseline of the prose, or a little above it to stay legible", () => {
+  const inline = (source, extra) => typesetCells(cells(source, { mode: "inline", maxColumns: 40, ...extra }));
+  const prose = Math.round(18 * 0.78) * 2;
+  for (const source of ["x_i", "E = mc", String.raw`\hat{x}`]) {
+    const result = inline(source);
+    assert.deepEqual([result.rows, result.heightPx, result.baselinePx], [1, 18 * 2, prose], source);
     checkPng(result);
   }
-  for (const source of [String.raw`\dfrac{\pi^2}{6}`, String.raw`\frac{1}{\frac{2}{\frac{3}{4}}}`]) {
-    assert.throws(() => typesetCells(cells(source, { mode: "inline", maxColumns: 24, maxRows: 1 })), /illegible/u);
+  for (const source of ["f(x)", String.raw`\sum_{i=1}^n i`, String.raw`\frac{a}{b}`, String.raw`\int_0^1 f`]) {
+    const { rows, baselinePx } = inline(source);
+    assert.equal(rows, 1, source);
+    assert.ok(baselinePx < prose && baselinePx >= prose - 2 * 18 * 0.17, `${source}: ${baselinePx} of ${prose}`);
   }
-  assert.throws(() => typesetCells(cells("x".repeat(100), { mode: "inline", maxColumns: 1 })), /illegible/u);
+});
+
+test("an inline formula too tall or too wide for its line is set like a display", () => {
+  const inline = (source, extra) => typesetCells(cells(source, { mode: "inline", maxColumns: 40, ...extra }));
+  for (const source of [String.raw`\dfrac{\pi^2}{6}`, String.raw`\begin{pmatrix}a&b\\c&d\end{pmatrix}`, "a \\\\ b"]) {
+    const { data, rows } = inline(source);
+    assert.ok(rows > 1, source);
+    assert.equal(data, typesetCells(cells(source, { maxColumns: 40 })).data, "at full size");
+    assert.throws(() => inline(source, { maxRows: 1 }), /illegible/u);
+  }
+  for (const source of [String.raw`x=1\tag{1}`, String.raw`\begin{align}a&=b\end{align}`])
+    assert.equal(
+      inline(source).data,
+      typesetCells(cells(source, { maxColumns: 40 })).data,
+      "KaTeX allows it in a display only",
+    );
+  const wide = "a+b+c+d+e+f+g+h";
+  assert.ok(inline(wide).columns > 20 && inline(wide).rows === 1, "a line has room for more than a few letters");
+  assert.ok(inline(wide, { maxColumns: 16 }).columns <= 16);
+  assert.throws(() => inline(wide, { maxColumns: 4 }), /illegible/u, "a formula as small as dust helps nobody");
 });
 
 test("inline ink stays inside its canvas with ascenders and descenders around the baseline", () => {
@@ -193,42 +255,24 @@ test("wide formulas fall back to one device pixel instead of exceeding the raste
   checkPng(result);
 });
 
-test("actual canvas side/area limits apply after fitting, with a bounded 1x area fallback", () => {
-  const result = typesetCells(
-    cells(String.raw`\rule{50em}{50em}`, {
-      cellWidthPx: 24,
-      cellHeightPx: 24,
-      maxColumns: 100,
-      maxRows: 100,
-    }),
-  );
-  assert.equal(result.widthPx, result.columns * 24);
-  assert.equal(result.heightPx, result.rows * 24);
-  checkPng(result);
-  assert.throws(
-    () =>
-      typesetCells(
-        cells("x".repeat(200), {
-          cellWidthPx: 32,
-          cellHeightPx: 64,
-          maxColumns: 297,
-          maxRows: 297,
-        }),
-      ),
-    /canvas exceeds/u,
-  );
-  assert.throws(
-    () =>
-      typesetCells(
-        cells(String.raw`\rule{70em}{70em}`, {
-          cellWidthPx: 40,
-          cellHeightPx: 40,
-          maxColumns: 100,
-          maxRows: 100,
-        }),
-      ),
-    /canvas exceeds/u,
-  );
+test("a picture has fewer pixels where its cells hold more than a terminal takes, and never fails for that", () => {
+  const drawn = (source, cell, most) =>
+    typesetCells(cells(source, { cellWidthPx: cell, cellHeightPx: cell, maxColumns: most, maxRows: most }));
+  const square = drawn(String.raw`\rule{50em}{50em}`, 24, 100);
+  assert.equal(square.widthPx, square.columns * 24);
+  assert.equal(square.heightPx, square.rows * 24);
+  checkPng(square);
+  for (const [source, cell, most, columns] of [
+    ["x\\tag{1}", 28, 200, 200],
+    ["x".repeat(200), 64, 297, 115],
+    [String.raw`\rule{70em}{70em}`, 40, 100, 70],
+  ]) {
+    const large = drawn(source, cell, most);
+    assert.equal(large.columns, columns);
+    assert.ok(Math.abs(large.widthPx / large.columns - large.heightPx / large.rows) < 1, "in proportion");
+    assert.ok(large.widthPx > 2000 || large.widthPx === large.heightPx, `${large.widthPx} pixels`);
+    checkPng(large);
+  }
   // Natural-size block rendering has its own pixel guard; it must not poison
   // the reusable geometry when the same shape can fit a small cell canvas.
   const source = String.raw`\rule{101em}{101em}`;
@@ -254,29 +298,22 @@ test("invalid cell geometry and out-of-range grids fail closed", () => {
     assert.throws(() => typesetCells(cells("x", extra)));
 });
 
-test("inline and display requests use distinct MathJax styles, not just different raster scales", () => {
+test("inline and display requests use the styles of TeX, not just different raster scales", () => {
   const source = String.raw`\sum_{i=1}^n i`;
   const inline = typesetSvg({ ...request(source), mode: "inline" });
   const display = typesetSvg({ ...request(source), mode: "display" });
-  assert.ok(inline.viewBox[3] < display.viewBox[3]);
-  assert.notEqual(inline.inner, display.inner);
+  assert.ok(inline.heightPx < display.heightPx && inline.widthPx > display.widthPx, "limits stand beside or above");
   assert.equal(typesetCells(cells(source, { mode: "inline" })).rows, 1);
-  assert.throws(() => typesetCells(cells(String.raw`\displaystyle\sum_{i=1}^n i`, { mode: "inline" })), /illegible/u);
   assert.throws(() => typesetSvg({ ...request(source), mode: "unknown" }));
 });
 
-test("cell renders retain source, macro, font, and network safety guards in both modes", () => {
+test("cell renders keep the guards for sources and macros in both modes", () => {
   for (const mode of ["display", "inline"]) {
     for (const source of [
       "",
       "x".repeat(8193),
-      String.raw`\href{https://example.com}{x}`,
-      String.raw`\require{html}`,
       String.raw`\includegraphics{https://example.com/image.png}`,
       String.raw`\def\loop{\loop}\loop`,
-      String.raw`p=\text{概率}`,
-      String.raw`x=1\tag{1}`,
-      String.raw`\def\mytag{\tag{1}}x=1\mytag`,
     ])
       assert.throws(() => typesetCells(cells(source, { mode })));
     typesetCells(cells(String.raw`\def\cellprivate{x}\cellprivate`, { mode }));
@@ -288,15 +325,12 @@ test("warm geometry remains uncolored, defensive, and macro-isolated", () => {
   const source = String.raw`\newcommand{\warmprivate}{z}\warmprivate_{17}`;
   const before = geometryCacheStatus();
   const first = typesetSvg(request(source));
-  const originalBox = [...first.viewBox];
-  first.viewBox.fill(0);
   const second = typesetSvg({ ...request(source), foreground: "#123456", emPx: 32 });
   const after = geometryCacheStatus();
-  assert.deepEqual(second.viewBox, originalBox);
   assert.equal(after.typesets - before.typesets, 1);
   assert.equal(after.hits - before.hits, 1);
-  assert.match(second.inner, /#123456/u);
-  assert.doesNotMatch(second.inner, /#dddddd/u);
+  assert.match(second.svg, /#123456/u);
+  assert.doesNotMatch(second.svg, /#dddddd|currentColor/u);
   assert.ok(second.widthPx > first.widthPx);
   assert.throws(() => typesetSvg({ ...request(source), foreground: "red" }), /parameters/u);
   assert.throws(() => typesetSvg(request(String.raw`\warmprivate`)));

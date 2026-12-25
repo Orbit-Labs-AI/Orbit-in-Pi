@@ -4,8 +4,10 @@ import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync, inflateSync } from "node:zlib";
 import xterm from "@xterm/headless";
 import { checkFigures, drawFigures } from "../figures/draw.mjs";
+import { readGraphics } from "../figures/graphics.mjs";
 import { renderFigure, validateSvg } from "../figures/render.mjs";
 import { screenPage } from "../figures/screen-page.mjs";
 import { measureText, wrapText } from "../figures/text.mjs";
@@ -75,6 +77,45 @@ test("every drawing and every screenshot carries Orbit's mark in its own outline
     for (const picture of [...drawings, screenPage({ terminal, graphics, theme, title: "pi" })])
       for (const part of markOf(theme)) assert.ok(picture.includes(part), part);
   }
+});
+
+test("a screenshot has the pictures of a terminal, whether they came as a PNG or as bare pixels", async () => {
+  const pixels = Buffer.from([255, 0, 0, 255, 0, 255, 0, 128]);
+  const command = (keys, data) => `\x1b_G${keys};${data.toString("base64")}\x1b\\`;
+  const packed = deflateSync(pixels).toString("base64");
+  const output = [
+    command("a=T,U=1,f=32,s=2,v=1,i=1,c=2,r=1", pixels),
+    `\x1b_Ga=T,U=1,f=32,o=z,s=2,v=1,i=2,c=2,r=1,m=1;${packed.slice(0, 8)}\x1b\\\x1b_Gm=0;${packed.slice(8)}\x1b\\`,
+    command("a=q,f=100,t=f,i=4", Buffer.from("/tmp/frame.png")),
+  ].join("");
+  const terminal = { write: () => {}, cursor: () => ({ column: 0, row: 0 }) };
+  const { pictures, sizeOf } = await readGraphics(output, terminal);
+  assert.deepEqual([...pictures.keys()], ["1", "2"]);
+  const png = pictures.get("2");
+  assert.deepEqual(png, pictures.get("1"));
+  assert.deepEqual(sizeOf("2"), { width: 2, height: 1 });
+  const data = png.indexOf("IDAT") + 4;
+  // Each line of a PNG begins with the number of its filter.
+  assert.deepEqual(
+    inflateSync(png.subarray(data, data + png.readUInt32BE(data - 8))),
+    Buffer.concat([Buffer.alloc(1), pixels]),
+  );
+  const again = await readGraphics(command("a=T,U=1,f=100,i=3,c=2,r=1", png), terminal);
+  assert.deepEqual(again.pictures.get("3"), png);
+});
+
+test("a screenshot keeps the words in front of a picture on their row", async () => {
+  const terminal = new xterm.Terminal({ cols: 24, rows: 1, allowProposedApi: true });
+  const picture = "\x1b_Ga=T,U=1,f=100,i=1,c=2,r=1;AAAA\x1b\\";
+  const cells = "\x1b[38;2;0;0;1m\u{10eeee}\u0305\u0305\u{10eeee}\u0305\u030d\x1b[39m";
+  const graphics = await readGraphics(`${picture}Then ${cells} follows`, {
+    write: (text) => new Promise((resolve) => terminal.write(text, resolve)),
+    cursor: () => ({ column: 0, row: 0 }),
+  });
+  const page = screenPage({ terminal, graphics, theme: "dark", title: "pi" });
+  assert.match(page, />Then </);
+  assert.match(page, /AAAA/);
+  assert.match(page, /> follows/);
 });
 
 test("--check passes on fresh drawings and names one that is missing, changed or no longer drawn", async (t) => {

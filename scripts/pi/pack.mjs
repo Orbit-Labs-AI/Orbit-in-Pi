@@ -12,10 +12,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { buildSync } from "esbuild";
+import { ResolverFactory } from "oxc-resolver";
 import { isMain, print, runMain, toolArgument } from "./cli.mjs";
+import { isFile, ModuleGraph, walk } from "./imports.mjs";
 import { BUNDLE, bundle } from "./rules/bundle.mjs";
-import { runtime, listedFiles, packageRoot } from "./runtime.mjs";
+import { runtime, listedFiles, packageName, packageRoot } from "./runtime.mjs";
 
 const KIT = join("src", "kit");
 
@@ -30,8 +33,87 @@ function copy(from, to) {
  */
 export function stageVendor(toolDir, target, vendor = {}) {
   for (const [name, files] of Object.entries(vendor)) {
-    const root = packageRoot(toolDir, name);
-    for (const file of files) copy(join(root, file), join(target, "vendor", name, file));
+    const root = realpathSync(packageRoot(toolDir, name));
+    for (const file of listedFiles(root, files)) copy(join(root, file), join(target, "vendor", name, file));
+  }
+}
+
+/** Assets keep their bytes. JavaScript keeps its package-relative directory so it still resolves beside them. */
+function bundleEntries(toolDir, target) {
+  const resolver = new ResolverFactory({ conditionNames: ["node", "import", "node-addons", "module-sync"] });
+  const engines = new Map();
+  function entry(name, { specifier, resolveOnly }) {
+    if (!engines.has(name)) engines.set(name, { root: realpathSync(packageRoot(toolDir, name)), points: new Map() });
+    const { root, points } = engines.get(name);
+    const { path, error } = resolver.sync(toolDir, specifier);
+    if (error || !path.startsWith(root + sep))
+      throw new Error(`Cannot bundle ${specifier}: ${error ?? "outside package"}`);
+    const file = relative(root, path);
+    const asset = join("vendor", name, file);
+    if (resolveOnly && isFile(join(target, asset))) return asset;
+    const output = file.replace(/\.[cm]?[jt]sx?$/, "");
+    if (output === file) throw new Error(`${specifier}: list the resolved asset ${file} in orbit.bundle.`);
+    if (points.has(output) && points.get(output) !== path)
+      throw new Error(`Two entries of ${name} would write ${output}.mjs.`);
+    points.set(output, path);
+    return join("vendor", name, output + ".mjs");
+  }
+  return { engines, entry };
+}
+
+/** Keep a package's ESM entry points separate so a worker or a lazy import loads only its own code. */
+function stageModules(toolDir, target, modules, graph, bundle) {
+  const { engines, entry } = bundleEntries(toolDir, target);
+  for (const [source, file] of modules) {
+    const edits = new Map();
+    for (const edge of graph.read(source).edges) {
+      const { specifier, typeOnly, start, end } = edge;
+      const name = packageName(specifier);
+      if (typeOnly || !Object.hasOwn(bundle, name)) continue;
+      if (start === undefined || specifier.split(/[\\/]/).includes(".."))
+        throw new Error(`${file}: use a literal ESM import for ${specifier}.`);
+      const path = relative(dirname(file), entry(name, edge)).split(sep).join("/");
+      edits.set(start, { start, end, path: path.startsWith(".") ? path : "./" + path });
+    }
+    if (!edits.size) continue;
+    let text = readFileSync(source, "utf8");
+    for (const { start, end, path } of [...edits.values()].sort((a, b) => b.start - a.start))
+      text = text.slice(0, start) + JSON.stringify(path) + text.slice(end);
+    writeFileSync(join(target, file), text);
+  }
+
+  for (const name of Object.keys(bundle)) {
+    if (!engines.has(name)) throw new Error(`No runtime import of orbit.bundle package: ${name}`);
+    const { root, points } = engines.get(name);
+    if (!points.size) continue;
+    const { metafile, outputFiles } = buildSync({
+      absWorkingDir: toolDir,
+      entryPoints: Object.fromEntries(points),
+      outdir: join(target, "vendor", name),
+      outExtension: { ".js": ".mjs" },
+      platform: "node",
+      target: "node22",
+      format: "esm",
+      bundle: true,
+      // A plug-in such as mhchem must register with the same KaTeX instance that renders the formula.
+      splitting: true,
+      minify: true,
+      legalComments: "inline",
+      banner: { js: "/*! Bundled and minified for Orbit in Pi. See the accompanying LICENSE. */" },
+      metafile: true,
+      write: false,
+    });
+    // A new dependency of an engine needs its own license and notices before it can be shipped.
+    for (const input of Object.keys(metafile.inputs)) {
+      const path = realpathSync(resolve(toolDir, input));
+      if (!path.startsWith(root + sep) || relative(root, path).split(sep).includes("node_modules"))
+        throw new Error(`Unlisted bundled dependency: ${input}. Review its license and notices.`);
+    }
+    for (const { path, contents } of outputFiles) {
+      if (existsSync(path)) throw new Error(`Bundled module would overwrite ${relative(target, path)}.`);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, contents);
+    }
   }
 }
 
@@ -64,20 +146,36 @@ export function stage(toolDir, target, required = new Set()) {
   if (manifest.name === BUNDLE) {
     const { folders, problems } = bundle(toolDir, manifest);
     if (problems.length) throw new Error(problems.map(({ message }) => message).join("\n"));
+    published.dependencies = {};
     for (const folder of folders) {
       const nested = new Set(["package.json"]);
       stage(join(toolDir, folder), join(target, folder), nested);
+      const plugin = JSON.parse(readFileSync(join(target, folder, "package.json"), "utf8"));
+      Object.assign(published.dependencies, plugin.dependencies);
       for (const file of nested) required.add(`${folder}/${file}`);
     }
     published.files = [...published.files, ...folders];
   } else {
-    stageVendor(toolDir, target, manifest.orbit?.vendor);
-    if (manifest.orbit?.vendor) published.files = [...new Set([...published.files, "vendor"])];
-    for (const [source, file] of runtime(toolDir, manifest, { listed })) {
+    const { vendor, bundle: engines } = manifest.orbit ?? {};
+    for (const name of Object.keys(engines ?? {}))
+      if (Object.hasOwn(vendor ?? {}, name))
+        throw new Error(`${name} cannot appear in both orbit.vendor and orbit.bundle.`);
+    stageVendor(toolDir, target, { ...vendor, ...engines });
+    if (vendor || engines) published.files = [...new Set([...published.files, "vendor"])];
+    const graph = new ModuleGraph(toolDir);
+    const modules = runtime(toolDir, manifest, { listed, graph });
+    for (const [source, file] of modules) {
       if (file.startsWith(KIT + sep)) copy(source, join(target, file));
       if (!existsSync(join(target, file))) throw new Error(`Missing runtime file from files: ${file}`);
       required.add(file.split(sep).join("/"));
     }
+    if (engines) {
+      stageModules(toolDir, target, modules, graph, engines);
+      for (const name of Object.keys(engines))
+        for (const field of ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"])
+          delete published[field]?.[name];
+    }
+    for (const path of walk(join(target, "vendor"))) required.add(relative(target, path).split(sep).join("/"));
   }
   writeFileSync(join(target, "package.json"), `${JSON.stringify(published, null, 2)}\n`);
   for (const name of listed.filter((entry) => /^README[^/]*\.md$/.test(entry))) {

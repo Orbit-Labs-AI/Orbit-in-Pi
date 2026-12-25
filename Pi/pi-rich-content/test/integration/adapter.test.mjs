@@ -4,7 +4,7 @@ import { stripVTControlCharacters as strip } from "node:util";
 import { sample } from "../../src/app/demo.ts";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
-import { typeset } from "../../src/pictures/math-worker.mjs";
+import { typeset } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, plainTheme, styledTheme } from "../support/host.mjs";
 import { renderedCells } from "../support/terminal.mjs";
 
@@ -123,7 +123,7 @@ test("top-level display math becomes a real multi-row Kitty image without changi
     "image reservation rows must be exactly empty",
   );
   assert.match(lines[0], /^ +\x1b_G/);
-  assert.doesNotMatch(lines.join("\n"), /Equation · MathJax|[─╭╰]/);
+  assert.doesNotMatch(lines.join("\n"), /[─╭╰]/);
   assert.equal(component.text, source);
   assert.equal(state.requests[0].source, String.raw`\frac{1}{2}`);
   assert.deepEqual(component.render(80), lines, "cached rendering is stable");
@@ -160,12 +160,12 @@ test("iTerm2 image rows remain empty before the final image anchor", (t) => {
     lines.slice(0, -1).every((line) => line === ""),
     "rows before the iTerm2 anchor remain exactly empty",
   );
-  assert.doesNotMatch(lines.join("\n"), /Equation · MathJax/);
+  assert.doesNotMatch(lines.join("\n"), /Equation · /);
 });
 
 test("pending rasterization uses Unicode and updates when the image becomes ready", (t) => {
   let ready = false;
-  const { markdown, adapter } = fixture(t, { math: () => (ready ? image : undefined) });
+  const { markdown, adapter } = fixture(t, { math: () => (ready ? image : "waiting") });
   tui.setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
   const component = markdown(String.raw`$$\frac{1}{2}$$`);
   const pending = component.render(80).map(strip);

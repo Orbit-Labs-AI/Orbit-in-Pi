@@ -1,7 +1,6 @@
 // Kitty placeholders wrap as text; an inline graphics APC would make Pi treat the whole row as an image.
 // https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
 export const PLACEHOLDER = String.fromCodePoint(0x10_ee_ee);
-export const PLACEHOLDER_CELLS = /(?:\u{10EEEE}\p{M}*)+/gu;
 const CHUNK_SIZE = 4096;
 
 // Kitty's rowcolumn-diacritics.txt, also used by the MIT-licensed pi-math extension.
@@ -29,50 +28,82 @@ const DIACRITIC_CODE_POINTS = [
 ];
 
 const DIACRITICS = DIACRITIC_CODE_POINTS.map((codePoint) => String.fromCodePoint(codePoint));
-export const FIRST_COLUMN = DIACRITICS[0]!;
+/** The cells of one picture in a text without styles, where another one can follow. That begins at its first column. */
+export const PICTURE_CELLS = /\u{10EEEE}\p{M}*(?:\u{10EEEE}\p{M}(?!\u0305)\p{M}+)*/gu;
 export const MAX_PLACEHOLDER_DIMENSION = DIACRITICS.length;
 const MARKS = new Map(DIACRITICS.map((mark, index) => [mark, index]));
 
 export const LOSES_IMAGES = /\x1b\[(?:2J|\?1049[hl])|\x1b_Ga=d,d=A[,\x1b]/;
 
-export function graphicsCommand(controls: string, base64Data: string): string {
+export function graphicsCommand(controls: string, base64Data: string, continues = false): string {
   const chunks: string[] = [];
   for (let offset = 0; offset < base64Data.length; offset += CHUNK_SIZE) {
     const chunk = base64Data.slice(offset, offset + CHUNK_SIZE);
-    const more = offset + CHUNK_SIZE < base64Data.length ? 1 : 0;
-    chunks.push(offset === 0 ? `\x1b_G${controls},m=${more};${chunk}\x1b\\` : `\x1b_Gm=${more},q=2;${chunk}\x1b\\`);
+    const more = continues || offset + CHUNK_SIZE < base64Data.length ? 1 : 0;
+    chunks.push(
+      offset === 0 && controls ? `\x1b_G${controls},m=${more};${chunk}\x1b\\` : `\x1b_Gm=${more},q=2;${chunk}\x1b\\`,
+    );
   }
   return chunks.join("");
 }
 
 // The low 24 bits are the text color, the high byte a mark. Pi would misread RGB in SGR 58.
+const colored = (id: number, cells: string): string =>
+  `\x1b[38;2;${(id >> 16) & 0xff};${(id >> 8) & 0xff};${id & 0xff}m${cells}\x1b[39m`;
+
+function cellsOf(row: number, columns: number, high: number): string {
+  let cells = "";
+  for (let column = 0; column < columns; column++)
+    cells += `${PLACEHOLDER}${DIACRITICS[row]}${DIACRITICS[column]}${DIACRITICS[high]}`;
+  return cells;
+}
+
 export function placeholderRows(id: number, columns: number, rows: number): string[] {
-  const color = `${(id >> 16) & 0xff};${(id >> 8) & 0xff};${id & 0xff}`;
-  return Array.from({ length: rows }, (_, row) => {
-    let line = `\x1b[38;2;${color}m`;
-    for (let column = 0; column < columns; column++)
-      line += `${PLACEHOLDER}${DIACRITICS[row]}${DIACRITICS[column]}${DIACRITICS[id >>> 24]}`;
-    return line + "\x1b[39m";
+  return Array.from({ length: rows }, (_, row) => colored(id, cellsOf(row, columns, id >>> 24)));
+}
+
+/** A mark that joins the character before it and takes a cell of its own. */
+const JOINED_CELL = "\u0903";
+
+/**
+ * The rows of a picture while a text is laid out: each is one character, as wide as the picture. So Pi measures, wraps
+ * and aligns it like any other, and cannot cut it. Its marks count from one, because Pi takes the mark for zero for a
+ * Katakana and would break the line on both sides of it.
+ */
+export function foldedRows(id: number, columns: number, rows: number): string[] {
+  return Array.from({ length: rows }, (_, row) =>
+    colored(id, PLACEHOLDER + DIACRITICS[row + 1] + DIACRITICS[(id >>> 24) + 1] + JOINED_CELL.repeat(columns - 1)),
+  );
+}
+
+const FOLDED = new RegExp(`${PLACEHOLDER}(\\p{M})(\\p{M})(${JOINED_CELL}*)(?!\\p{M})`, "gu");
+
+/** A finished line with the cells of its pictures. */
+export function unfolded(line: string): string {
+  if (!line.includes(PLACEHOLDER)) return line;
+  return line.replace(FOLDED, (folded, row: string, high: string, others: string) => {
+    const [fromRow, fromHigh] = [MARKS.get(row), MARKS.get(high)];
+    return fromRow && fromHigh ? cellsOf(fromRow - 1, others.length + 1, fromHigh - 1) : folded;
   });
 }
 
-export const PLACEHOLDER_RUN = /\x1b\[38;2;(\d+);(\d+);(\d+)m((?:\u{10EEEE}\p{M}*)+)/gu;
-function imageId(r: string, g: string, b: string, high: string): number {
-  return (MARKS.get(high) ?? 0) * 0x100_0000 + ((Number(r) << 16) | (Number(g) << 8) | Number(b));
-}
+/**
+ * The cells of a picture behind the last color before them. Where Pi breaks a line it opens the active styles in one
+ * sequence, and after them the link the text is in.
+ */
+export const PLACEHOLDER_RUN =
+  /\x1b\[[\d;]*?38;2;(\d+);(\d+);(\d+)[\d;]*m(?:\x1b\[(?![\d;]*38;)[\d;]*m|\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\))*(\u{10EEEE}(\p{M})\p{M}(\p{M})(?:\u{10EEEE}\p{M}*)*)/gu;
 
 // A run starts at an exact row of a placement. Its high ID byte is in the third mark, not the color.
 export function* placements(line: string) {
   for (const match of line.matchAll(PLACEHOLDER_RUN)) {
-    const cells = match[4]!;
-    const coordinate = /^\u{10EEEE}(\p{M})\p{M}(\p{M})/u.exec(cells);
-    if (coordinate)
-      yield {
-        id: imageId(match[1]!, match[2]!, match[3]!, coordinate[2]!),
-        row: MARKS.get(coordinate[1]!),
-        at: match.index,
-        cells,
-      };
+    const [run, red, green, blue, cells, row, high] = match;
+    yield {
+      id: (MARKS.get(high!) ?? 0) * 0x100_0000 + ((Number(red) << 16) | (Number(green) << 8) | Number(blue)),
+      row: MARKS.get(row!),
+      at: match.index + run.length - cells!.length,
+      cells: cells!,
+    };
   }
 }
 
@@ -96,15 +127,7 @@ export function markCell(row: string, column: number, mark: string): string {
   return at < 0 ? row : row.slice(0, at) + mark + row.slice(at);
 }
 
-const COLORED_CELLS = /38;2;(\d+);(\d+);(\d+)[\d;]*m(?:\x1b\[[\d;]*m)*\u{10EEEE}\p{M}\p{M}(\p{M})/gu;
-
-export function imagesIn(text: string): Set<number> {
-  const ids = new Set<number>();
-  for (const [, red, green, blue, mark] of text.matchAll(COLORED_CELLS)) {
-    ids.add(imageId(red!, green!, blue!, mark!));
-  }
-  return ids;
-}
+export const imagesIn = (text: string): Set<number> => new Set(Array.from(placements(text), ({ id }) => id));
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -120,9 +143,36 @@ function boundedBase64(data: unknown): data is string {
   );
 }
 
-export function pngPixels(base64Data: string): number | undefined {
-  if (!boundedBase64(base64Data)) return undefined;
-  const head = Buffer.from(base64Data.slice(0, 44), "base64");
+// Keep worker pixels immutable across cache hits and terminal resends.
+export class DeflatedPixels {
+  readonly #bytes: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+
+  constructor(bytes: Uint8Array, width: number, height: number) {
+    this.#bytes = bytes;
+    this.width = width;
+    this.height = height;
+    Object.freeze(this);
+  }
+
+  get length() {
+    return this.#bytes.byteLength;
+  }
+
+  base64() {
+    return Buffer.from(this.#bytes.buffer, this.#bytes.byteOffset, this.length).toString("base64");
+  }
+}
+
+export function pixelCount(data: string | DeflatedPixels): number | undefined {
+  if (data instanceof DeflatedPixels) {
+    if (data.length < 1 || data.length > 2_000_000 || !Number.isInteger(data.width) || !Number.isInteger(data.height))
+      return;
+    return boundedPixels(data.width, data.height);
+  }
+  if (!boundedBase64(data)) return undefined;
+  const head = Buffer.from(data.slice(0, 44), "base64");
   if (
     head.length < 24 ||
     !head.subarray(0, 8).equals(PNG_SIGNATURE) ||
@@ -130,8 +180,10 @@ export function pngPixels(base64Data: string): number | undefined {
     head.subarray(12, 16).toString() !== "IHDR"
   )
     return undefined;
-  const width = head.readUInt32BE(16),
-    height = head.readUInt32BE(20),
-    pixels = width * height;
-  return !width || !height || width > 4096 || height > 4096 || pixels > 4_000_000 ? undefined : pixels;
+  return boundedPixels(head.readUInt32BE(16), head.readUInt32BE(20));
+}
+
+function boundedPixels(width: number, height: number) {
+  const pixels = width * height;
+  return width < 1 || height < 1 || width > 4096 || height > 4096 || pixels > 4_000_000 ? undefined : pixels;
 }

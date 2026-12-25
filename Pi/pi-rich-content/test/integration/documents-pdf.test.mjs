@@ -35,13 +35,13 @@ test("PDF: turn pages, zoom, search and follow a link without opening the docume
 test("PDF: a wrong password leaves the question open and the right one shows the page", async (t) => {
   const f = documents(t);
   const page = await f.browser.page(f.write("locked.pdf", lockedPdf));
-  const start = performance.now();
   await page.refresh();
-  assert.ok(
-    performance.now() - start < 5000,
-    "the viewer can show the password field without waiting for a reader timeout",
-  );
   await until(() => page.caret, "the password field to receive focus");
+  assert.equal(
+    await f.evaluate("globalThis.documentReady.then(() => document.activeElement.type)"),
+    "password",
+    "the password prompt itself is a completed first view",
+  );
   for (const [question, answer] of [
     [/has a password/, "no"],
     [/does not open it/, "book"],
@@ -70,5 +70,5 @@ test("PDF: a scan larger than 64 MB opens in parts, including its final page", a
   await f.waitFor(".at", 'e.value === "2"');
   await until(async () => /Last chapter/.test(await f.text(page)), "render the second page");
   assert.ok(parts.length >= 2 && parts.every((n) => n <= 4 * 1024 * 1024), String(parts));
-  assert.ok(parts.reduce((sum, n) => sum + n, 0) < 8 * 1024 * 1024, "the empty middle is never requested");
+  assert.ok(parts.reduce((sum, n) => sum + n, 0) < 1024 * 1024, "less than a megabyte for the first page and index");
 });

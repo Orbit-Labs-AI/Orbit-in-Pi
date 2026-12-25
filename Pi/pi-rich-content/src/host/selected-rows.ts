@@ -14,12 +14,24 @@ interface Box {
   readonly children: readonly Box[];
   readonly scrollView?: object;
   readonly lines?: Lines;
-  readonly rect: { x: number; y: number };
+  readonly rect: { x: number; y: number; width: number; height: number };
   readonly lineOffset?: number;
 }
 export interface Selection {
   readonly start: { row: number; scrollView?: object };
   readonly end: { row: number };
+}
+/** A place in the rows of a component: in front of the cell in this column. */
+export interface CellPlace {
+  readonly row: number;
+  readonly column: number;
+}
+/** A component as it stands in the rows of a screen. */
+export interface ShownComponent {
+  readonly component: object;
+  readonly rows: Lines;
+  readonly top: number;
+  readonly left: number;
 }
 
 // Pi keeps the exact child outputs behind padded and zoned rows.
@@ -59,9 +71,14 @@ function visitRows(
   }
   if (root) walk(root);
 }
+interface ScrollView {
+  readonly scrollTop: number;
+  readonly viewportHeight: number;
+  scrollTo(row: number): void;
+}
 interface Layout {
   root?: Box;
-  primaryScrollView?: { scrollTop: number; viewportHeight: number };
+  primaryScrollView?: ScrollView;
 }
 export interface DrawnScreen {
   readonly currentLayout?: Layout;
@@ -82,6 +99,22 @@ export function selectedRows<T>(root: Box | undefined, selection: Selection, met
     }
   });
   return result;
+}
+
+/** The chat, and where on the screen it is drawn. */
+export function chatArea({ currentLayout }: DrawnScreen): { view: ScrollView; rect: Box["rect"] } | undefined {
+  const view = currentLayout?.primaryScrollView;
+  const find = (box: Box): Box | undefined =>
+    box.scrollView === view ? box : box.children.map(find).find((child) => child !== undefined);
+  const box = view && currentLayout?.root && find(currentLayout.root);
+  return box && { view, rect: box.rect };
+}
+
+/** What is drawn in the selected rows, the outer components before those inside them. */
+export function selectedComponents(root: Box | undefined, selection: Selection): ShownComponent[] {
+  const found: ShownComponent[] = [];
+  visitRows(root, selection, (component, rows, top, left) => found.push({ component, rows, top, left }));
+  return found;
 }
 
 const visible = new WeakMap<Layout, WeakSet<object>>();

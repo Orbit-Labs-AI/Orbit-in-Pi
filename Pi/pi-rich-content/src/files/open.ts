@@ -29,8 +29,8 @@ function localTarget(path: string): { real: string; info: Stats } | undefined {
 export function openableFile(path: string): boolean {
   const target = localTarget(path);
   const type = target?.info.isFile() ? namedType(target.real) : undefined;
-  if (!target || !type) return false;
-  if (!type.source) return true;
+  if (!target || !type?.system) return false;
+  if (type.system === "document") return true;
   return process.platform === "win32"
     ? !WINDOWS_SCRIPTS.has(extname(target.real).toLowerCase())
     : (target.info.mode & 0o111) === 0;

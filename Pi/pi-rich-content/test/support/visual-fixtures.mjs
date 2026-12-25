@@ -171,8 +171,8 @@ if (!isMainThread && workerData?.visualHangFixture) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
       return;
     }
-    const frame = await browser.render(message.request);
+    const frame = await browser.render(message.requests[0]);
     rendered = true;
-    parentPort.postMessage({ type: "result", id: message.id, frame });
+    parentPort.postMessage({ type: "result", id: message.id, offset: 0, results: [{ result: frame }] });
   });
 }

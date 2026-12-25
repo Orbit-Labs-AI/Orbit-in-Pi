@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
 import { tempDir as folder, setEnv } from "../../../../scripts/pi/testkit/files.mjs";
-import { artifactTool } from "../../src/artifacts/tool.ts";
+import { artifactStream, artifactTool } from "../../src/artifacts/tool.ts";
 import { sdk, sdkFile } from "../support/host.mjs";
 import { richSession } from "../support/session.mjs";
 
@@ -19,6 +19,7 @@ function fixture(t, report = {}) {
     pictures: () => true,
     online: () => true,
     opening: () => "⌃⇧V",
+    returning: () => "⌃⇧V toggles the viewer",
     present: async (artifact, wants) => {
       shown.push({ ...artifact, ...wants });
       return {
@@ -151,6 +152,30 @@ test("stopping the turn does not wait for a page that is still loading", async (
   );
 });
 
+test("only a live artifact call warms the viewer once its source is known", (t) => {
+  const warm = t.mock.fn();
+  const stream = artifactStream(warm);
+  const delta = (args, name = "artifact", id = "a") =>
+    stream({
+      type: "toolcall_delta",
+      contentIndex: 0,
+      partial: { content: [{ type: "toolCall", name, id, arguments: args }] },
+    });
+  delta({ path: "one.html" }, "read");
+  delta({ title: "Page" });
+  assert.equal(warm.mock.callCount(), 0);
+  for (const html of ["", "<b>", "<b>Hello"]) delta({ html });
+  stream({
+    type: "toolcall_end",
+    toolCall: { type: "toolCall", name: "artifact", id: "a", arguments: { html: "<b>Hello" } },
+  });
+  delta({ path: "file.html" }, "artifact", "b");
+  assert.deepEqual(
+    warm.mock.calls.map((call) => call.arguments),
+    [[true], [false]],
+  );
+});
+
 test("the transcript shows progress while the page is written, then its file or its first problem", async (t) => {
   sdk.initTheme("dark", false);
   const f = fixture(t);
@@ -165,7 +190,7 @@ test("the transcript shows progress while the page is written, then its file or 
   const result = (details, options = {}) =>
     draw(f.tool.renderResult({ content: [{ type: "text", text: "the whole report" }], details }, options, theme, {}));
   const details = { title: "Board", path: "/tmp/board.html", bytes: 2048, problems: [] };
-  assert.match(result(details), /^board\.html · 2 KB\s*\nOpen it with ⌃⇧V/);
+  assert.match(result(details), /^board\.html · 2 KB\s*\n⌃⇧V toggles the viewer/);
   assert.match(
     result({ ...details, problems: ["TypeError: a", "TypeError: b"] }),
     /2 problems in the page: TypeError: a/,

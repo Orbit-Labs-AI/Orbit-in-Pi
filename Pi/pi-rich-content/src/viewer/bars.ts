@@ -1,10 +1,20 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { formatKey } from "../kit/keys.ts";
 import { plainLine } from "../kit/text.ts";
-import type { StageQuestion } from "./stage.ts";
+import type { ViewerTheme as Theme, ViewHost } from "./display.ts";
+import type { Stage, StageQuestion } from "./stage.ts";
 
 const NOTICE_MS = 4000;
 const TITLE_COLUMNS = 14;
+/** With less room than this for the status, the keys go. */
+const STATUS_COLUMNS = 12;
+
+/** Without its beginning where it is too long: the end of a path says more. */
+function ending(text: string, columns: number): string {
+  const width = visibleWidth(text);
+  if (width <= columns || columns < STATUS_COLUMNS) return text;
+  return `…${sliceByColumn(text, width - columns + 1, columns - 1)}`;
+}
 
 /** A part of the title bar; the ones with the highest rank go first when the bar is too narrow. */
 export interface Segment {
@@ -21,9 +31,24 @@ interface BarPlace {
 }
 
 interface Footer {
-  readonly status: string;
-  readonly hints: readonly string[];
-  readonly question?: StageQuestion | undefined;
+  readonly stage: Stage;
+  readonly key: string;
+  readonly focused: boolean;
+  readonly pane: ViewHost["pane"];
+  readonly count: number;
+}
+
+function hintsFor(edge: number, { stage, key, pane, focused, count }: Footer): string[] {
+  if (!focused && (edge || pane)) {
+    const action = pane?.canHide === false ? "close" : "hide";
+    const toggle = key ? `${formatKey(key)} ${action}` : "";
+    const use = stage.takesKeys ? "Click to type in the page" : "Click to use the keys here";
+    return [[use, toggle].filter(Boolean).join(" · "), toggle];
+  }
+  const escape = edge || pane ? "Esc back to the chat" : "Esc close";
+  if (stage.takesKeys) return [`Keys go to the page · ${escape}`, escape];
+  const next = count > 1 ? "←/→ next · " : "";
+  return [[stage.hint(), `${next}${escape}`].filter(Boolean).join(" · "), `${next}${escape}`, escape];
 }
 
 interface Button {
@@ -103,13 +128,19 @@ export class ViewerBars {
   }
 
   /** What is on show, or what just happened, and the keys that help here; a question of the page comes first. */
-  footer(place: BarPlace, { hints, question, status }: Footer): string[] {
+  footer(place: BarPlace, footer: Footer): string[] {
+    const { stage } = footer;
+    const { question } = stage;
     if (question) return this.#asked(place, question);
+    const status = stage.status();
+    const hints = hintsFor(place.edge, footer);
     const theme = this.#theme();
     const { columns } = place;
+    // The last hint is the shortest: how to get out of here is worth more than the folders of a path.
+    const room = columns - visibleWidth(hints.at(-1) ?? "") - 4;
     const left = this.#notice
       ? theme.fg("accent", ` ${this.#notice.text}`)
-      : theme.fg("muted", ` ${plainLine(status)}`);
+      : theme.fg("muted", ` ${ending(plainLine(status), room)}`);
     const used = visibleWidth(left);
     const right = hints.find((hint) => used + visibleWidth(hint) + 3 <= columns) ?? "";
     const gap = " ".repeat(Math.max(1, columns - used - visibleWidth(right) - 1));

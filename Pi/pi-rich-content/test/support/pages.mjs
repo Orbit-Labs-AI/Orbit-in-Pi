@@ -6,14 +6,16 @@ export const cell = { width: 8, height: 20 };
 export const at = (x, y) => ({ x, y, modifiers: 0 });
 
 /** A folder with pages and the private browser of a session, with everything a page asks for recorded. */
-export function fixture(t, options = {}) {
+export function fixture(t, options = {}, Browser = PageBrowser) {
   t.after(() => browser.dispose());
   const directory = tempDir(t, "rich-page-");
   const log = [];
+  /** What the chat has at its prompt from these pages. */
+  const waiting = { marks: [], bar: { shown: true, reply: "⌃⇧R", aside: "⌃⇧Q" } };
   const record = (name) => (value) => {
     log.push([name, value]);
   };
-  const browser = new PageBrowser({
+  const browser = new Browser({
     executable: () => undefined,
     online: () => true,
     scale: () => 2,
@@ -30,6 +32,10 @@ export function fixture(t, options = {}) {
       notice: record("notice"),
       question: () => {},
       caret: () => {},
+      quote: (passage, aside) => {
+        log.push([aside ? "aside" : "quote", passage]);
+      },
+      marks: () => waiting,
     }),
     ...options,
   });
@@ -52,5 +58,12 @@ export function fixture(t, options = {}) {
     await page.responds();
   };
   const text = async (page) => (await page.describe()).text;
-  return { directory, browser, log, write, open, click, text };
+  /** Drags over the page as a hand does. */
+  const drag = async (page, from, to) => {
+    await page.controls.press(at(...from), cell, 1);
+    for (const part of [0.3, 0.6, 1])
+      await page.controls.move(at(from[0] + (to[0] - from[0]) * part, from[1] + (to[1] - from[1]) * part), 1);
+    await page.controls.release(at(...to), 1, true);
+  };
+  return { directory, browser, log, waiting, write, open, click, drag, text };
 }

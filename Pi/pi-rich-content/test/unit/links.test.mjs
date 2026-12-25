@@ -133,6 +133,8 @@ test("a click opens documents, pictures, media, text and source files and plain 
       assert.equal(openableFile(join(cwd, name)), false, `${name}, with a key in the viewer either`);
   }
   assert.equal(linked("deploy.sh", 0o755), undefined, "an executable script is a program");
+  assert.ok(linked("data.json", 0o755));
+  assert.ok(linked("notes.txt", 0o755));
   assert.ok(linked("scan.pdf", 0o755), "a document is one, also on a disk where every file is executable");
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   t.after(() => Object.defineProperty(process, "platform", platform));

@@ -10,8 +10,9 @@ import { xlcalcBundle } from "./vendor-xlcalc.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const read = (file) => readFileSync(join(root, "node_modules", file), "utf8");
+const licenseFile = /^(?:licen[cs]e|notice|copying|third[._-]party(?:[._-]notices)?)(?:\.md|\.txt)?$/i;
 const version = (name) => JSON.parse(read(name + "/package.json")).version;
-const destination = (name) => join(root, "vendor", name, "THIRD_PARTY_NOTICES");
+const destination = (name, folder = root) => join(folder, "vendor", name, "THIRD_PARTY_NOTICES");
 const section = (name, text) =>
   "=== " +
   name +
@@ -91,7 +92,7 @@ function npmLicenses(specs) {
       const extract = (file) => run("tar", ["-xOf", filename, "package/" + file]);
       const terms = files
         .map((file) => file.path)
-        .filter((path) => /^(?:licen[cs]e|notice|copying|third.party.notices)(?:\.md|\.txt)?$/i.test(path))
+        .filter((path) => licenseFile.test(path))
         .map(extract);
       if (name === "fastdom") terms.push(extract("README.md").split("## License\n")[1]);
       assert.ok(terms.join("").trim().length > 500, "Missing license for " + id);
@@ -182,6 +183,18 @@ function pdfNotices(lock, decoder, brotli, mpl) {
   ].join("\n");
 }
 
+function snappyNotice() {
+  const notice = read("hyparquet/src/snappy.js").match(/^\/\*\*[^]*?\*\//)?.[0];
+  assert.ok(notice?.includes("Zhipeng Jia"), "Review the Snappy port in hyparquet");
+  return section("hyparquet@" + version("hyparquet"), notice + "\n\n" + read("hyparquet/LICENSE"));
+}
+
+function chemistryNotice() {
+  const notice = read("katex/dist/contrib/mhchem.mjs").match(/\/\*{10,}[^]*?Martin Hensel[^]*?\*\//)?.[0];
+  assert.ok(notice?.includes("Apache License"), "Review the KaTeX chemistry port");
+  return section("KaTeX mhchem (adapted from MathJax)", notice + "\n\n" + read("pdfjs-dist/LICENSE"));
+}
+
 function katexNotices(ofl) {
   const credits = new Set();
   for (const file of readdirSync(join(root, "node_modules/katex/dist/fonts")).filter((file) => file.endsWith(".ttf"))) {
@@ -197,7 +210,9 @@ function katexNotices(ofl) {
   return (
     section(bundles.katex[0], read("katex/LICENSE")) +
     "\n" +
-    section("KaTeX fonts", [...credits].sort().join("\n\n") + "\n\n" + ofl)
+    section("KaTeX fonts", [...credits].sort().join("\n\n") + "\n\n" + ofl) +
+    "\n" +
+    chemistryNotice()
   );
 }
 
@@ -230,6 +245,7 @@ async function generate() {
       )
       .join("\n"),
     katex: katexNotices(ofl),
+    hyparquet: snappyNotice(),
   };
   for (const [name, text] of Object.entries(made)) {
     mkdirSync(join(root, "vendor", name), { recursive: true });
@@ -238,8 +254,21 @@ async function generate() {
 }
 
 export function checkNotices(folder = root) {
+  const { vendor, bundle } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).orbit;
+  for (const [name, files] of Object.entries({ ...vendor, ...bundle })) {
+    const notices = readdirSync(join(root, "node_modules", name)).filter((file) => licenseFile.test(file));
+    assert.ok(notices.length, "Missing license for " + name);
+    for (const file of notices) {
+      if (file === "THIRD_PARTY_NOTICES" && bundles[name]) continue;
+      assert.ok(files.includes(file), "Missing from vendored files: " + name + "/" + file);
+      if (folder !== root)
+        assert.equal(readFileSync(join(folder, "vendor", name, file), "utf8"), read(name + "/" + file));
+    }
+  }
+  assert.equal(readFileSync(destination("hyparquet", folder), "utf8"), snappyNotice());
   for (const [name, specs] of Object.entries(bundles)) {
-    const text = readFileSync(join(folder, "vendor", name, "THIRD_PARTY_NOTICES"), "utf8");
+    const text = readFileSync(destination(name, folder), "utf8");
+    if (name === "katex") assert.ok(text.includes(chemistryNotice()), "Refresh the KaTeX chemistry notice");
     const parts = text.split(/^=== (.+) ===$/m);
     const notices = new Map();
     for (let index = 1; index < parts.length; index += 2)

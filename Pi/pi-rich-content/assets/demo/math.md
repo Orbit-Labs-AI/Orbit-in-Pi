@@ -28,6 +28,14 @@ $$
 
 This approximation applies when $\theta$ is close to zero, measured in radians.
 
+## Text and tall formulas
+
+$$
+\text{准确率} = \frac{TP + TN}{\text{全部样本}}
+$$
+
+A mean such as $\displaystyle\bar{x} = \frac{1}{n}\sum_{i=1}^{n} x_i$, too tall for its line, gets rows of its own, and the text goes on after it.
+
 ## Fractions and radicals
 
 $$

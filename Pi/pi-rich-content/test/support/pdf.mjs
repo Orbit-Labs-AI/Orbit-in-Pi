@@ -6,8 +6,8 @@ export const lockedPdf = Buffer.from(
   "base64",
 );
 
-// A real two-page PDF. A sparse, unreferenced stream can separate the two pages by more than one Chrome message.
-export function writePdf(path, gap = 0) {
+// A sparse stream can separate the page objects from the index by more than one Chrome message.
+export function writePdf(path, gap = 0, pages = 2) {
   const file = openSync(path, "w");
   let offset = 0;
   const emit = (text) => {
@@ -20,24 +20,27 @@ export function writePdf(path, gap = 0) {
   };
   const page = (n) =>
     object(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 3 0 R >> >> /Contents ${n} 0 R ${n === 5 ? "/Annots [8 0 R]" : ""} >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 3 0 R >> >> /Contents ${n} 0 R ${n === 5 ? `/Annots [${4 + 2 * pages} 0 R]` : ""} >>`,
     );
   const content = (title) => {
-    const stream = `BT /F1 18 Tf 60 520 Td (${title}) Tj ET\n`;
+    const detail =
+      pages > 2 ? Array.from({ length: 22 }, (_, n) => `0 -20 Td (Section ${n + 1} - ${title}) Tj`).join("\n") : "";
+    const stream = `BT /F1 18 Tf 60 520 Td (${title}) Tj ${detail} ET\n`;
     object(`<< /Length ${stream.length} >>\nstream\n${stream}endstream`);
   };
   try {
     emit("%PDF-1.7\n");
     object("<< /Type /Catalog /Pages 2 0 R >>");
-    object("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>");
+    const kids = Array.from({ length: pages }, (_, index) => `${4 + 2 * index} 0 R`);
+    object(`<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${pages} >>`);
     object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-    page(5);
-    content("First chapter");
-    page(7);
-    content("Last chapter");
+    for (let index = 0; index < pages; index++) {
+      page(5 + 2 * index);
+      content(index === 0 ? "First chapter" : index === pages - 1 ? "Last chapter" : `Chapter ${index + 1}`);
+    }
     object("<< /Type /Annot /Subtype /Link /Rect [55 510 220 545] /A << /S /URI /URI (https://example.org/book) >> >>");
     offsets.push(offset);
-    emit(`9 0 obj\n<< /Length ${gap} >>\nstream\n`);
+    emit(`${offsets.length} 0 obj\n<< /Length ${gap} >>\nstream\n`);
     offset += gap;
     emit("\nendstream\nendobj\n");
     const xref = offset;

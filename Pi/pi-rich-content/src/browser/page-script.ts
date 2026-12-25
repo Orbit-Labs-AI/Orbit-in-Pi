@@ -2,7 +2,7 @@
 export const BINDING = "__piArtifact";
 
 interface PageReport {
-  type: "send" | "copy" | "open" | "caret";
+  type: "send" | "copy" | "open" | "caret" | "toolbar";
   value: string;
 }
 
@@ -52,9 +52,16 @@ const SCRIPT = String.raw`(state => {
       location.href = url.href;
     }
   });
+  // Chrome stops what plays when the viewer is put away, and leaves it at that.
+  let playing = [];
+  document.addEventListener('freeze', () => { playing = [...document.querySelectorAll('video,audio')].filter(media => !media.paused); });
+  document.addEventListener('resume', () => { for (const media of playing.splice(0)) media.play().catch(() => {}); });
+  addEventListener('pi:toolbar', event => tell('toolbar', event.detail === true ? 'open' : ''));
   const measure = document.createElement('canvas').getContext('2d');
   const caret = () => {
     const field = document.activeElement;
+    // The field for a comment says itself where its cursor is.
+    if (field?.localName === 'pi-replies') return;
     let box;
     if (field && 'selectionEnd' in field && typeof field.value === 'string') {
       const area = field.getBoundingClientRect(), style = getComputedStyle(field), line = field.value.slice(0, field.selectionEnd ?? undefined).split('\n');
@@ -82,7 +89,8 @@ export function pageReport(payload: unknown): PageReport | undefined {
   if (typeof payload !== "string" || payload.length > 1_000_000) return undefined;
   try {
     const { type, value } = JSON.parse(payload) as Partial<PageReport>;
-    return (type === "send" || type === "copy" || type === "open" || type === "caret") && typeof value === "string"
+    return (type === "send" || type === "copy" || type === "open" || type === "caret" || type === "toolbar") &&
+      typeof value === "string"
       ? { type, value }
       : undefined;
   } catch {
@@ -134,7 +142,8 @@ export interface Hit {
 /**
  * The point to press inside a terminal cell, and what is there. A cell is wider and taller than many controls, so when its
  * center misses, the nearest of a few other points that hits something to operate is used. A label is no such thing:
- * pressing it works for a checkbox, but a slider beside it has to be hit itself.
+ * pressing it works for a checkbox, but a slider beside it has to be hit itself. The point is a whole pixel: Chrome presses
+ * at a fraction of one but drags from the pixel, and where the two are on different letters nothing gets selected.
  */
 export const AIM = String.raw`((x, y, width, height) => {${LOOK}
   const control = ':is(a[href],button,input,select,textarea,summary,option,[role=button],[role=checkbox],[role=radio],[role=switch],[role=slider],[role=tab],[role=menuitem],[role=option],[contenteditable],[draggable=true],[onclick]):not(html,body)';
@@ -144,7 +153,7 @@ export const AIM = String.raw`((x, y, width, height) => {${LOOK}
     return inner || node;
   };
   const operable = node => Boolean(node && (closest(node, control) || getComputedStyle(node).cursor === 'pointer'));
-  const points = [[0, 0], [0, -h], [0, h], [-w, 0], [w, 0], [-w, -h], [w, -h], [-w, h], [w, h]].map(([dx, dy]) => [x + dx, y + dy]);
+  const points = [[0, 0], [0, -h], [0, h], [-w, 0], [w, 0], [-w, -h], [w, -h], [-w, h], [w, h]].map(([dx, dy]) => [Math.round(x + dx), Math.round(y + dy)]);
   const [px, py] = points.find(point => operable(at(...point))) ?? points[0];
   const node = at(px, py);
   if (!node) return { x: px, y: py, filled: false };
@@ -163,13 +172,12 @@ export const AIM = String.raw`((x, y, width, height) => {${LOOK}
     ...(seen ? { link: URL.parse(link.href.baseVal ?? link.href, document.baseURI)?.href, written: link.getAttribute('href') ?? undefined } : {}) };
 })`;
 
-/** The selected text, also of a field, whose selection is not that of the document. */
-export const SELECTION = String.raw`(() => {
-  const field = document.activeElement;
-  if (typeof field?.selectionStart === "number" && field.selectionEnd > field.selectionStart)
-    return field.value.slice(field.selectionStart, field.selectionEnd);
-  return String(getSelection() ?? "");
-})()`;
+/** Lets a press on selected text begin a new selection. Chrome would drag the text away, which a terminal has no use for. */
+export const RESELECT = String.raw`((x, y) => {
+  const selection = getSelection(), caret = document.caretPositionFromPoint?.(x, y);
+  if (!caret || !selection?.rangeCount || selection.isCollapsed) return;
+  if (selection.getRangeAt(0).comparePoint(caret.offsetNode, caret.offset) === 0) selection.removeAllRanges();
+})`;
 
 /** Fonts, then two frames, and what a page starts right after its load event. */
 export const DRAWN = `Promise.race([

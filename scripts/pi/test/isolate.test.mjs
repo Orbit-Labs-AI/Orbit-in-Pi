@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { host } from "../host.mjs";
 import { connectTarget, isLoopback } from "../network.mjs";
 import { tempDir, writeFiles } from "./support.mjs";
 
@@ -124,6 +125,22 @@ test("a test file sees no tool settings or terminal context of its host, and a t
     PI_SDK_PATH: "/sdk/index.js",
   });
   assert.equal(given.REX_BLOCK, "fake-block");
+});
+
+test("neither a test nor a Pi it starts reaches what the user has copied", (t) => {
+  const code = `
+    const { getNativeClipboard } = require("node:module").createRequire(${JSON.stringify(host().sdkEntry)})("@earendil-works/pi-tui");
+    const helper = getNativeClipboard();
+    // Without the guard this test must not do the damage itself.
+    const native = helper && /native code/.test(helper.setText);
+    const copy = async () => (await helper.setText("of a test"), helper.getText());
+    (helper && !native ? copy() : Promise.resolve(null)).then((text) => console.log(JSON.stringify({ helper: !!helper, native, text })));
+  `;
+  for (const guard of [isolate, new URL("../testkit/guard.mjs", import.meta.url).href]) {
+    const { helper, native, text } = JSON.parse(node(tempDir(t), [`--import=${guard}`, "-e", code]));
+    if (process.platform === "darwin") assert.equal(helper, true);
+    if (helper) assert.deepEqual([native, text], [false, "of a test"], guard);
+  }
 });
 
 test("loopback servers and Unix sockets stay reachable", (t) => {

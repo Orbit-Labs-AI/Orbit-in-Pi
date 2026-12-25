@@ -1,5 +1,5 @@
 import { basename, join, normalize, sep } from "node:path";
-import { packageFolder } from "../files/packages.ts";
+import { mermaidBundle, packageFolder } from "../files/packages.ts";
 import { PAGE_FOLDER } from "./page-files.ts";
 
 /** What the plugin itself serves to a page; no file beside a page is reached under a name that begins with a dot. */
@@ -21,6 +21,7 @@ export const CONVERTED_ADDRESS = `${OWN}converted`;
 export function readerFile(path: string): string | undefined {
   if (!path.startsWith(OWN)) return undefined;
   const wanted = path.slice(OWN.length);
+  if (wanted === "mermaid.js") return mermaidBundle();
   const name = PACKAGES.find((item) => wanted.startsWith(`${item}/`));
   if (!name && !wanted.startsWith("page/")) return undefined;
   const folder = name ? packageFolder(name) : PAGE_FOLDER.replace(/[\\/]$/, "");

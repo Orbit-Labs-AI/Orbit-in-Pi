@@ -11,6 +11,7 @@ const general = about("General");
 const rendering = about("Rendering");
 const input = about("Input");
 const attachments = about("Attachments");
+const replies = about("Replies");
 const artifacts = about("Artifacts");
 const shortcuts = about("Shortcuts");
 const updates = about("Updates");
@@ -85,13 +86,16 @@ const SCHEMA = {
   "input.mode": choice(
     "rich",
     ["rich", "source"],
-    input("Input view", "rich renders completed blocks inside the editor; source always shows raw text."),
+    input(
+      "Input view",
+      "rich shows Markdown as it will look while you write it; source shows the text with its marks.",
+    ),
   ),
   "input.assist": toggle(
     true,
     input(
       "Typing assist",
-      "Continue lists and quotes, close brackets and backticks, and complete LaTeX commands with Tab. What you do not use is not sent.",
+      "Lists, quotes and code go on with a new line, Tab and Shift+Tab move list items, brackets close and Tab completes LaTeX commands. What you do not use is not sent.",
     ),
   ),
   "input.dock": toggle(false, input("Draft dock", "A separate rendered preview of the whole draft above the editor.")),
@@ -144,16 +148,31 @@ const SCHEMA = {
     { min: 1, max: 50, steps: [5, 10, 20, 32, 50] },
     attachments("Max image size", "Largest accepted image file, in MB."),
   ),
+  "replies.bar": toggle(
+    true,
+    replies(
+      "Bar beside a selection",
+      "Show Reply and Ask aside beside a selection in the chat, a page or a document. Their shortcuts work either way.",
+    ),
+  ),
   "artifacts.enabled": toggle(true, {
     ...artifacts("Artifacts", "Give the model a tool that shows pages and documents inside Pi; off removes it."),
     reload: true,
   }),
+  "viewer.place": choice(
+    "auto",
+    ["auto", "pane", "dock", "window"],
+    artifacts(
+      "Viewer",
+      "auto prefers a separate terminal pane, then a dock in fullscreen Pi, then a private browser window.",
+    ),
+  ),
   "artifacts.open": choice(
     "side",
     ["side", "full", "off"],
     artifacts(
       "New artifacts open",
-      "side opens a new artifact beside the chat where the terminal is wide enough, full over the whole screen, off waits until you open it.",
+      "side opens a new artifact automatically (beside the chat, or below when narrow), full uses the whole screen in Pi's dock, off waits until you open it.",
     ),
   ),
   "artifacts.libraries": toggle(
@@ -174,7 +193,7 @@ const SCHEMA = {
     { mac: "ctrl+shift+v", other: "ctrl+alt+v" },
     shortcuts(
       "Viewer",
-      "Open the viewer on the pictures, diagrams and artifacts of the session, or of the draft if it has any; again to close it. Empty disables the shortcut.",
+      "Toggle the viewer. A waiting artifact comes first. In Rex, tmux and the dock, hiding it keeps your place for ten minutes. Empty disables the shortcut.",
     ),
   ),
   "keys.approve": shortcut(
@@ -184,9 +203,27 @@ const SCHEMA = {
       "Allow previews of local draft images outside the working directory. Empty disables it.",
     ),
   ),
+  "keys.source": shortcut(
+    { mac: "ctrl+shift+s", other: "ctrl+alt+s" },
+    shortcuts("Markdown source", "Switch the input field between rendered Markdown and its source. Empty disables it."),
+  ),
   "keys.attachments": shortcut(
     { mac: "ctrl+shift+a", other: "ctrl+alt+p" },
     shortcuts("Attachments", "Open the attachments in the viewer. Empty disables it."),
+  ),
+  "keys.reply": shortcut(
+    { mac: "ctrl+shift+r", other: "ctrl+alt+r" },
+    shortcuts(
+      "Reply",
+      "Reply to the selected text in the chat or viewer; without a selection, pick from the last answer or the clipboard. Empty disables it.",
+    ),
+  ),
+  "keys.aside": shortcut(
+    { mac: "ctrl+shift+q", other: "ctrl+alt+q" },
+    shortcuts(
+      "Ask aside",
+      "Ask about the selected text in a side conversation; in one, take its answer back to the main chat. Empty disables it.",
+    ),
   ),
   "update.check": toggle(
     false,
@@ -195,6 +232,7 @@ const SCHEMA = {
 } satisfies SettingsSchema;
 
 export type Settings = SettingsStore<typeof SCHEMA>;
+export type ShortcutKey = Extract<keyof typeof SCHEMA, `keys.${string}`>;
 export type Compression = (typeof SCHEMA)["attachments.compress"]["values"][number];
 
 export const createSettings = (agentDir: string): Settings =>

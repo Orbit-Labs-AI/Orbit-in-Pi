@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+  foldedRows,
+  imageIdAt,
+  imagesIn,
+  placeholderRows,
+  placements,
+  unfolded,
+} from "../../src/terminal/kitty-wire.ts";
 import { KittyTransport, placeholderSupport } from "../../src/terminal/kitty.ts";
+import { tui } from "../support/host.mjs";
 
 const enabled = { enabled: () => true };
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -28,6 +37,42 @@ test("kitty virtual images use the canonical placeholder and diacritic encoding"
   assert.equal([...rows[0].matchAll(/\u{10eeee}/gu)].length, 3);
   assert.equal(transport.status().images, 1);
   transport.dispose();
+});
+
+test("a picture is one character of its width while Pi lays out a text, and then its cells", () => {
+  for (let high = 0; high < 256; high += 15)
+    for (const [columns, rows] of [
+      [1, 1],
+      [2, 32],
+      [40, 3],
+      [200, 1],
+    ]) {
+      const id = high * 0x1000000 + 0x02080a;
+      const folded = foldedRows(id, columns, rows);
+      assert.deepEqual(folded.map(unfolded), placeholderRows(id, columns, rows));
+      for (const row of folded) {
+        const [before, line] = tui.wrapTextWithAnsi(`a (${row}) b`, columns + 1);
+        assert.equal(before, "a", "Pi takes it for a letter of its word");
+        assert.ok(line.startsWith(`(${row.replace("\x1b[39m", "")}`));
+        assert.equal(tui.visibleWidth(line), columns + 1);
+      }
+    }
+  const cells = placeholderRows(7, 3, 1)[0];
+  assert.equal(unfolded(cells), cells, "cells stay as they are");
+});
+
+test("a picture is found behind a line break within bold text and a link", () => {
+  const id = 0x05060708;
+  const text = `\x1b[1m${tui.hyperlink(`before${foldedRows(id, 4, 1)[0]}after`, "https://example.com")}\x1b[22m`;
+  const [first, second] = tui.wrapTextWithAnsi(text, 8).map(unfolded);
+  assert.equal(imagesIn(first).size, 0);
+  assert.deepEqual([...imagesIn(second)], [id]);
+  assert.deepEqual(
+    [...placements(second)].map((placed) => [placed.id, placed.row, tui.visibleWidth(second.slice(0, placed.at))]),
+    [[id, 0, 0]],
+  );
+  assert.equal(imageIdAt(second, 3, tui.visibleWidth), id);
+  assert.equal(imageIdAt(second, 4, tui.visibleWidth), undefined);
 });
 
 test("large payloads are chunked and repeated transmissions are suppressed", async () => {

@@ -1,12 +1,12 @@
 import { codeFence } from "../files/code-fence.ts";
 import { command } from "../identity.ts";
 import { terminalThumbnail, type Thumbnail } from "../pictures/thumbnails.ts";
-import { FIRST_COLUMN, PLACEHOLDER, PLACEHOLDER_CELLS } from "../terminal/kitty.ts";
+import { placements, unfolded } from "../terminal/kitty-wire.ts";
 import { sampleBackground } from "./background.ts";
 import { createDiagramRenderer } from "./diagrams.ts";
 import type { FormulaRenderer } from "./formula-renderer.ts";
 import { htmlToMarkdown } from "./html.ts";
-import { heading, list, panel, table, type Token } from "./layout.ts";
+import { heading, headingPrefix, list, panel, table, type Token } from "./layout.ts";
 import {
   spaceAfter,
   visualScope,
@@ -14,7 +14,6 @@ import {
   type Frame,
   type NativeMarkdown,
   type RenderHost,
-  type Tui,
 } from "./render-frame.ts";
 import { roleMarker } from "./selection.ts";
 
@@ -22,18 +21,9 @@ import { roleMarker } from "./selection.ts";
 const MAX_HTML_DEPTH = 4;
 /** Mermaid pictures of one answer, as many as the viewer lists. */
 const MAX_VISUALS = 64;
-function wholeImages(tui: Tui, rows: readonly string[], cells: number): boolean {
-  let shown = 0;
-  for (const row of rows) {
-    if (!row.includes(PLACEHOLDER)) continue;
-    for (const [run] of tui.stripTerminalSequences(row).matchAll(PLACEHOLDER_CELLS)) {
-      const marks = [...run];
-      if (marks[2] !== FIRST_COLUMN) return false;
-      shown += marks.filter((mark) => mark === PLACEHOLDER).length;
-    }
-  }
-  return shown === cells;
-}
+/** The longest word a column of Pi's own tables keeps whole, while there is room for the words of all columns. */
+const PI_WORD = 30;
+type Place = Pick<Frame, "inlineWidth" | "inlineFlush" | "inlineLed">;
 type Drawing = ReturnType<ReturnType<typeof createDiagramRenderer>["render"]>;
 
 function isPictureParagraph(token: Token): token is Token & { tokens: Token[] } {
@@ -65,6 +55,8 @@ export class BlockRenderer {
 
   render(b: BlockRender): string[] {
     const { component, token, width, next, style } = b;
+    if (token.type === "space" || token.type === "hr")
+      return this.#host.native.renderToken.call(component, token, width, next, style);
     const laidOut = this.#layoutToken(b);
     if (laidOut) return laidOut;
     const html = token.type === "html" ? this.#htmlBlock(component, token, width, next) : undefined;
@@ -81,27 +73,44 @@ export class BlockRenderer {
     if (math) return math;
     if (token.type === "code") return this.#codeBlock(b);
     if (token.type === "blockquote") return this.#quoteLines(b);
-    const native = () => this.#host.native.renderToken.call(component, token, width, next, style);
-    // Pi wraps these lines after this returns; a formula image that would be cut there is one cut here.
-    return this.#whole(b.frame, native, (lines) =>
-      lines.flatMap((line) => this.#host.tui.wrapTextWithAnsi(line, Math.max(1, width))),
-    );
+    if (token.type === "table") return this.#nativeTable(b);
+    // Pi writes the marks of a lower heading before its text.
+    return this.#native(b, { inlineLed: token.type === "heading" && (token.depth ?? 1) > 2 });
+  }
+
+  #native({ component, frame, token, width, next, style }: BlockRender, place: Partial<Place>): string[] {
+    return this.#within(frame, place, () => this.#host.native.renderToken.call(component, token, width, next, style));
   }
 
   /**
-   * A block whose inline formula images stay in one piece. Images move to the next line like words; where a cell or a
-   * long word would still cut one, this block alone is drawn again with its formulas as text.
+   * Only Pi knows how wide the columns of its own table get. Where one is too narrow, a formula would push the border
+   * aside, or what stands beside its middle row would come between its rows. Then the formulas stay text.
    */
-  #whole(frame: Frame, draw: () => string[], layout: (lines: string[]) => string[] = (lines) => lines): string[] {
-    const before = frame.inlineCells;
-    const lines = draw();
-    const placed = frame.inlineCells - before;
-    if (!placed || frame.inlineDisabled || wholeImages(this.#host.tui, layout(lines), placed)) return lines;
-    frame.inlineDisabled = true;
+  #nativeTable(b: BlockRender): string[] {
+    const { visibleWidth } = this.#host.tui;
+    const count = b.token.header?.length || 1;
+    const share = Math.floor((b.width - 3 * count - 1) / count);
+    const lines = this.#native(b, { inlineWidth: Math.min(PI_WORD, share), inlineFlush: true });
+    const pictures = lines.map((line) => [...placements(unfolded(line))]);
+    const whole = pictures.every(
+      (row, y) =>
+        !row.length ||
+        (visibleWidth(lines[y]!) === visibleWidth(lines[0]!) &&
+          row.every(
+            ({ id, row: part }) => !part || pictures[y - 1]!.some((up) => up.id === id && up.row === part - 1),
+          )),
+    );
+    return whole ? lines : this.#native(b, { inlineWidth: 0 });
+  }
+
+  /** Draws text in a place of its own within its block. */
+  #within<T>(frame: Frame, place: Partial<Place>, draw: () => T): T {
+    const { inlineWidth, inlineFlush, inlineLed } = frame;
+    Object.assign(frame, place);
     try {
       return draw();
     } finally {
-      frame.inlineDisabled = false;
+      Object.assign(frame, { inlineWidth, inlineFlush, inlineLed });
     }
   }
 
@@ -109,22 +118,13 @@ export class BlockRenderer {
     if (this.#host.options.layout?.() === false) return undefined;
     if (token.type === "heading") {
       const depth = Math.max(1, Math.min(6, token.depth ?? 1));
-      return spaceAfter(
-        this.#whole(frame, () =>
-          heading(this.#host.tui, component.theme, {
-            level: depth,
-            width,
-            lines: this.#host.native.renderToken.call(
-              component,
-              { ...token, depth: Math.min(2, depth) },
-              width,
-              undefined,
-              style,
-            ),
-          }),
-        ),
-        next,
+      const native = { ...token, depth: Math.min(2, depth) };
+      const inlineWidth = Math.max(1, width - headingPrefix(depth, width).length);
+      const lines = this.#within(frame, { inlineWidth, inlineFlush: true }, () =>
+        this.#host.native.renderToken.call(component, native, width, undefined, style),
       );
+      const title = { level: depth, width, lines, roles: frame.copyRoles };
+      return spaceAfter(heading(this.#host.tui, component.theme, title), next);
     }
     if (token.type === "list") {
       return list(
@@ -139,17 +139,16 @@ export class BlockRenderer {
       );
     }
     if (token.type !== "table") return undefined;
-    const roles = frame.copyRoles.length;
     return spaceAfter(
-      this.#whole(frame, () => {
-        frame.copyRoles.length = roles;
-        return table(this.#host.tui, token, {
-          width,
-          theme: component.theme,
-          inline: (tokens) => component.renderInlineTokens(tokens, style),
-          open: this.#host.options.frames?.() === "open",
-          roles: frame.copyRoles,
-        });
+      table(this.#host.tui, token, {
+        width,
+        theme: component.theme,
+        inline: (tokens, inlineWidth, inlineLed = false) =>
+          this.#within(frame, { inlineWidth, inlineFlush: true, inlineLed }, () =>
+            component.renderInlineTokens(tokens, style),
+          ),
+        open: this.#host.options.frames?.() === "open",
+        roles: frame.copyRoles,
       }),
       next,
     );
@@ -300,6 +299,22 @@ export class BlockRenderer {
     );
   }
 
+  // Pi expands tabs before lexing, and can reuse a single drawing for equal blocks. Only an unambiguous
+  // fenced block can carry its original tabs in the normal copy roles.
+  #codeRows({ component, token }: BlockRender): true | string[] {
+    if (!component.text.includes("\t")) return true;
+    const lexed = component.cachedTokens?.deref();
+    if (!lexed || lexed.source !== component.text.replaceAll("\t", "   ")) return true;
+    const at = lexed.tokens.indexOf(token);
+    if (at < 0 || lexed.tokens.some((other) => other !== token && other.raw === token.raw)) return true;
+    const prefix = lexed.tokens
+      .slice(0, at)
+      .map((part) => part.raw)
+      .join("");
+    if (!lexed.source.startsWith(prefix + token.raw) || !/^ {0,3}(?:`{3,}|~{3,})/.test(token.raw)) return true;
+    return component.text.split("\n").slice(prefix.split("\n").length);
+  }
+
   #codeBlock(b: BlockRender): string[] {
     const { component, token, width, next } = b;
     const lang = token.lang?.split(/\s+/)[0] || "code";
@@ -315,7 +330,13 @@ export class BlockRenderer {
     const highlighted =
       theme.highlightCode?.(code, token.lang) ?? code.split("\n").map((line) => theme.codeBlock(line));
     return spaceAfter(
-      panel(this.#host.tui, { width, label, content: highlighted, paint: this.#host.paint(component), code: true }),
+      panel(this.#host.tui, {
+        width,
+        label,
+        content: highlighted,
+        paint: this.#host.paint(component),
+        code: this.#codeRows(b),
+      }),
       next,
     );
   }

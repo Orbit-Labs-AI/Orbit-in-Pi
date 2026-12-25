@@ -22,7 +22,7 @@ test(
     await ui.see(/fixture/i, "the local model is ready");
     const first = "echo $HOME please, find all *.ts files and the _private field (check";
     ui.type(first);
-    await ui.see("(check)", "the editor offers the closing bracket");
+    await ui.see("(check )", "the editor offers the closing bracket");
     for (let turn = 1; turn <= 9; turn++) {
       const prompt = turn === 1 ? first : "Next group " + turn;
       if (turn > 1) ui.type(prompt);
@@ -48,7 +48,7 @@ test("reload and undo never commit an offered bracket", { timeout: 30000 }, asyn
   ui.send("/arm");
   await ui.see("Ready to reload");
   ui.type("check (pending");
-  await ui.see("check (pending)");
+  await ui.see("check (pending )");
   ui.type("\x18");
   await ui.see(/Reload complete|Reloaded/);
   ui.type("\x1f");

@@ -1,19 +1,49 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
+import { walk } from "../../../../scripts/pi/imports.mjs";
+import { packageRoot } from "../../../../scripts/pi/runtime.mjs";
 import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
-import { packedTool } from "../../../../scripts/pi/testkit/packed.mjs";
+import { packedPackage } from "../../../../scripts/pi/testkit/packed.mjs";
 import { checkNotices } from "../../scripts/vendor-notices.mjs";
 import { sdkPath } from "../support/host.mjs";
+import * as legacy from "../support/legacy-office.mjs";
+import * as office from "../support/office.mjs";
+import { word } from "../support/ooxml.mjs";
+import { fixture } from "../support/pages.mjs";
 import { toolDir } from "../support/pi.mjs";
 
-const root = packedTool(toolDir);
+const { root, entry } = packedPackage(toolDir);
 const moduleUrl = (name) => pathToFileURL(join(root, name));
+
+test("the tarball and the full installation including this platform's dependencies stay within budget", () => {
+  const folders = new Set([root]);
+  let installed = entry.unpackedSize;
+  for (const folder of folders) {
+    if (folder !== root) for (const path of walk(folder)) installed += statSync(path).size;
+    const { dependencies, optionalDependencies, peerDependencies, peerDependenciesMeta } = readJson(
+      join(folder, "package.json"),
+    );
+    for (const name of Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies })) {
+      if (peerDependenciesMeta?.[name]?.optional && !dependencies?.[name] && !optionalDependencies?.[name]) continue;
+      const found = packageRoot(folder, name, { optional: Boolean(optionalDependencies?.[name]) });
+      if (found) folders.add(realpathSync(found));
+    }
+  }
+  for (const [what, bytes, limit] of [
+    ["npm tarball", entry.size, 17_000_000],
+    ["installed plugin and dependencies", installed, 54_000_000],
+  ])
+    assert.ok(
+      bytes <= limit,
+      `${what}: ${bytes} bytes exceeds the ${limit}-byte budget. Review vendored files and runtime dependencies.`,
+    );
+});
 
 test("the packed plugin contains its kit, demos, readers and notices, not build tools or an extra copy of Pi", async () => {
   const manifest = readJson(join(root, "package.json"));
@@ -21,6 +51,8 @@ test("the packed plugin contains its kit, demos, readers and notices, not build 
   assert.equal(readFileSync(join(root, "LICENSE"), "utf8"), readFileSync(join(toolDir, "../../LICENSE"), "utf8"));
   for (const path of [
     "src/kit/settings/store.ts",
+    "src/kit/rex/client.ts",
+    "src/pane/main.mjs",
     "assets/demo/overview.md",
     "assets/demo/math.md",
     "assets/demo/blocks.md",
@@ -39,26 +71,53 @@ test("the packed plugin contains its kit, demos, readers and notices, not build 
     assert.ok(existsSync(join(root, path)), path);
   }
   assert.ok(!lstatSync(join(root, "src/kit")).isSymbolicLink());
-  for (const name of ["test", "scripts", "package-lock.json", "src/kit/rex/client.ts", "vendor/pdfjs-dist/types"])
+  for (const name of ["test", "scripts", "package-lock.json", "vendor/pdfjs-dist/types"])
     assert.ok(!existsSync(join(root, name)), name);
   for (const field of ["scripts", "devDependencies", "orbit"]) assert.equal(manifest[field], undefined);
   assert.deepEqual(manifest.pi.extensions, ["./index.ts"]);
-  assert.equal(manifest.dependencies["pdfjs-dist"], undefined, "the PDF reader ships only its browser files");
+  for (const name of ["pdfjs-dist", "@silurus/ooxml", "katex", "highlight.js"])
+    assert.equal(manifest.dependencies[name], undefined, `npm should not install a second copy of ${name}`);
   // Node does not strip types under node_modules. Use the very loader Pi uses there.
   const { createJiti } = createRequire(sdkPath)("jiti");
   const jiti = createJiti(import.meta.url, { moduleCache: false });
   const { readerFile } = await jiti.import(join(root, "src/documents/reader-files.ts"));
   assert.equal(readerFile("/.pi/pdfjs-dist/web/pdf_viewer.mjs"), join(root, "vendor/pdfjs-dist/web/pdf_viewer.mjs"));
   const { markdownPage } = await jiti.import(join(root, "src/documents/markdown-page.ts"));
-  const html = markdownPage("# Fixture\n\n$x^2$\n\n```mermaid\ngraph TD; A-->B;\n```");
+  const html = markdownPage("# Fixture\n\n$x^2 + \\ce{H2O}$\n\n```mermaid\ngraph TD; A-->B;\n```");
   assert.match(html, /class="katex"/);
   assert.match(html, /data-mermaid/);
-  assert.match(html, /data:font/);
+  assert.match(html, /data:font\/woff2;base64,/);
+  assert.doesNotMatch(html, /url\(fonts\/|data:font\/(woff|ttf);/);
+  const { codeHtml } = await jiti.import(join(root, "src/documents/code.ts"));
+  assert.match(codeHtml("const answer = 42", "typescript"), /hljs-keyword/);
+  assert.match(codeHtml("func answer() {}", "swift"), /hljs-keyword/);
   const { escapeHtml } = await jiti.import(join(root, "src/documents/html.ts"));
   for (const file of ["LICENSE", "vendor/katex/THIRD_PARTY_NOTICES", "vendor/mermaid/THIRD_PARTY_NOTICES"]) {
     assert.ok(html.includes(escapeHtml(readFileSync(join(root, file), "utf8"))), file);
   }
   assert.doesNotMatch(markdownPage("# Plain text"), /SIL OPEN FONT LICENSE|Pele/);
+});
+
+test("the installed Office reader opens all nine formats and a Word equation without development files", async (t) => {
+  const { createJiti } = createRequire(sdkPath)("jiti");
+  const { PageBrowser } = await createJiti(import.meta.url).import(join(root, "src/browser/pages.ts"));
+  const reader = fixture(t, { scale: () => 1 }, PageBrowser);
+  const docx = word(
+    '<w:p><w:r><w:t>OrbitText</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x+1</m:t></m:r></m:oMath></w:p>',
+  );
+  for (const [format, data] of Object.entries({ ...office, ...legacy, docx })) {
+    const page = await reader.open("report." + format, data);
+    assert.deepEqual(page.problems, [], format);
+    assert.match(await reader.text(page), /OrbitText|Only a picture/, format);
+  }
+});
+
+test("the installed PowerPoint font worker can request just the glyphs a slide needs", async () => {
+  const { collectSlideFontDemand } = await import(moduleUrl("vendor/@silurus/ooxml/dist/pptx-font-demand.mjs"));
+  const textBody = { paragraphs: [{ bullet: { type: "none" }, runs: [{ type: "text", text: "OrbitText" }] }] };
+  const points = collectSlideFontDemand({ elements: [{ type: "shape", textBody }] }, undefined, 1024);
+  for (const char of "OrbitText") assert.ok(points.includes(char.codePointAt(0)), char);
+  assert.ok(!points.includes("Z".codePointAt(0)));
 });
 
 test("the tarball includes notices for every bundled package and the upstream ports", () => {
@@ -81,27 +140,30 @@ test("the tarball includes notices for every bundled package and the upstream po
   assert.ok(notices("xlcalc").includes(ports));
   const worker = readFileSync(join(root, "vendor/xlcalc/xlcalc.mjs"), "utf8");
   assert.match(worker.slice(0, worker.indexOf("*/")), /SheetJS[^]*Changed: Excel's J1/);
+  assert.match(notices("hyparquet"), /Copyright \(c\) 2016 Zhipeng Jia[^]*Permission is hereby granted/);
   assert.match(notices("katex"), /Design Science[^]*Reserved Font Name KaTeX_Main[^]*SIL OPEN FONT LICENSE/);
 });
 
 test("all three installed rendering workers can load their local resources", async () => {
-  async function workerJob(name, request, type) {
+  async function workerJob(name, request) {
     const worker = new Worker(moduleUrl(name), { stdout: true, stderr: true });
     let timer;
     try {
       return await new Promise((resolve, reject) => {
         timer = setTimeout(() => reject(new Error(`Packed worker timed out: ${name}`)), 15_000);
         worker.once("error", reject);
-        worker.once("message", resolve);
-        worker.postMessage({ id: 1, request, type });
+        worker.once("message", (message) => resolve(message.results[0].result));
+        worker.postMessage({ type: "render", id: 1, requests: [request] });
       });
     } finally {
       clearTimeout(timer);
       await worker.terminate();
     }
   }
-  const math = await workerJob("src/pictures/math-worker.mjs", { source: "x^2", foreground: "#ffffff", emPx: 16 });
-  assert.equal(Buffer.from(math.result.data, "base64").subarray(1, 4).toString(), "PNG");
+  // Every family of KaTeX's fonts, and the commands of its extension for chemistry.
+  const source = String.raw`x^2+\mathbf{b}\boldsymbol{\alpha}\mathbb{R}\mathcal{F}\mathfrak{g}\mathscr{L}\mathsf{s}\mathtt{t}\Bigg(\bigg(\Big(\sum\ce{H2O}`;
+  const math = await workerJob("src/pictures/math-worker.mjs", { source, foreground: "#ffffff", emPx: 16 });
+  assert.equal(Buffer.from(math.data, "base64").subarray(1, 4).toString(), "PNG");
   const png = await readFile(join(root, "assets/demo.png"));
   const thumb = await workerJob("src/pictures/thumbnail-worker.mjs", {
     base64: png.toString("base64"),
@@ -111,18 +173,14 @@ test("all three installed rendering workers can load their local resources", asy
     widthPx: png.readUInt32BE(16),
     heightPx: png.readUInt32BE(20),
   });
-  assert.ok(thumb.result.pixels.length > 0);
-  const visual = await workerJob(
-    "src/pictures/visual-worker.mjs",
-    {
-      kind: "image",
-      source: `data:image/png;base64,${png.toString("base64")}`,
-      widthPx: 128,
-      heightPx: 64,
-      columns: 16,
-      rows: 4,
-    },
-    "render",
-  );
-  assert.equal(Buffer.from(visual.frame.data, "base64").subarray(1, 4).toString(), "PNG");
+  assert.ok(thumb.pixels.length > 0);
+  const visual = await workerJob("src/pictures/visual-worker.mjs", {
+    kind: "image",
+    source: `data:image/png;base64,${png.toString("base64")}`,
+    widthPx: 128,
+    heightPx: 64,
+    columns: 16,
+    rows: 4,
+  });
+  assert.equal(Buffer.from(visual.data, "base64").subarray(1, 4).toString(), "PNG");
 });

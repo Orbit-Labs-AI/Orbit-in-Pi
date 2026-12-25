@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
 import { installAdapter } from "../../src/markdown/adapter.ts";
-import { typesetCells } from "../../src/pictures/math-worker.mjs";
+import { typesetCells } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, plainTheme } from "../support/host.mjs";
 
 function renderer(t, kitty) {

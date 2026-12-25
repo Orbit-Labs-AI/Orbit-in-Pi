@@ -37,6 +37,7 @@ function state({ settings = {}, renderer = {}, ...rest } = {}) {
     enabled: true,
     showImages: true,
     terminal: report(),
+    viewer: "window · Pi is not fullscreen",
     folder: "/agent/pi-rich-content",
     settings: {
       math: "auto",
@@ -138,12 +139,13 @@ test("compact summary groups real rendering, terminal capability, preferences an
   assert.match(text, /Math now\s+Images when ready · inline \+ display/);
   assert.match(text, /Pending or unsupported formulas retain text/);
   assert.match(text, /Ghostty · regular TUI/);
+  assert.match(text, /Viewer\s+window · Pi is not fullscreen/);
   assert.match(text, /Pi images\s+On · terminal.showImages/);
   assert.match(text, /Attachments\s+On · sends image data, compression balanced/);
   assert.match(text, /\/rich settings/);
   assert.match(text, /\/rich demo math/);
   assert.match(text, /d diagnostics/);
-  assert.doesNotMatch(text, /MathJax|Last job|Completed|Failed jobs/);
+  assert.doesNotMatch(text, /Formulas · local worker|Last job|Completed|Failed jobs/);
   assert.equal(f.reads, 1);
 });
 

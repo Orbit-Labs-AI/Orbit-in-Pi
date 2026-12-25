@@ -25,8 +25,8 @@ class Terminal {
 }
 
 /** Pi's fullscreen TUI around `component`, with a clipboard that records what a selection copies. */
-export function fullscreen(t, component) {
-  const terminal = new Terminal();
+export function fullscreen(t, component, columns = 60) {
+  const terminal = Object.assign(new Terminal(), { columns });
   const copied = [];
   const host = new tui.TuiAltScreen(terminal, false, tmpdir(), {
     copySelection: async (text) => {
@@ -40,7 +40,7 @@ export function fullscreen(t, component) {
   host.start();
   t.after(() => host.stop());
   host.renderNow(true);
-  return { terminal, copied, rows: root.render(terminal.columns).length };
+  return { terminal, copied, screen: host, rows: root.render(terminal.columns).length };
 }
 
 /** Drags over every row and returns what Pi copied. */

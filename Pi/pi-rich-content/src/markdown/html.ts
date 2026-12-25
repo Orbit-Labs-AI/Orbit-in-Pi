@@ -363,7 +363,7 @@ function parseInline(tokens: readonly Token[]): Node {
 function plainText(children: readonly (Token | Node)[]): string | undefined {
   let text = "";
   for (const child of children) {
-    if (isNode(child) || child.type !== "text") return undefined;
+    if (isNode(child) || child.type !== "text" || child.formula) return undefined;
     text += child.text ?? "";
   }
   return text;

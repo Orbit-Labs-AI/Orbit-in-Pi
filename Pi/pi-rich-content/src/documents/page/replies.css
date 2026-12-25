@@ -1,0 +1,21 @@
+:host { all: initial; position: fixed; inset: 0; z-index: 2147483647; pointer-events: none; color: var(--fg); font: 14px/1.45 var(--sans); }
+[hidden] { display: none !important; }
+
+/* One box: the bar is its top edge, and the field for a comment opens below without moving it. */
+.box { position: absolute; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); box-shadow: 0 1px 2px #0003, 0 6px 20px #0000002e; pointer-events: auto; cursor: pointer; }
+.bar { display: flex; }
+/* A terminal cell is about 8 by 17 px, so a button is two cells high and no cell lies on two of them. */
+button { min-height: 34px; padding: 0 14px; border: 0; background: transparent; color: var(--accent); font: 600 14px/1 var(--sans); white-space: nowrap; cursor: pointer; }
+button + button { border-left: 1px solid var(--line); }
+button:hover, button:focus-visible, .open .reply { background: var(--code); outline: none; }
+kbd { margin-left: 7px; color: var(--muted); font: 500 13px/1 var(--sans); }
+
+form { display: flex; flex-direction: column; width: min(380px, calc(100vw - 24px)); border-top: 1px solid var(--line); }
+textarea { min-height: 72px; max-height: 40vh; padding: 9px 12px; border: 0; outline: none; background: transparent; color: var(--fg); font: 15px/1.5 var(--sans); resize: none; field-sizing: content; }
+textarea::placeholder { color: var(--muted); }
+.ends { display: flex; justify-content: flex-end; border-top: 1px solid var(--line); }
+
+/* What was answered to in a sheet, which is a picture and has no text to color. */
+.mark { position: absolute; box-sizing: border-box; border: 2px solid var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+/* The number of the reply at the prompt, on the corner of its passage. */
+.number { position: absolute; transform: translate(2px, -45%); padding: 0 5px; border-radius: 8px; background: var(--accent); color: var(--paper); font: 700 11px/15px var(--sans); }

@@ -13,7 +13,7 @@ export function terminal(columns, rows = 30) {
 export const writeTerminal = (term, ansi) => new Promise((resolve) => term.write(ansi, resolve));
 
 const GRAPHICS =
-  /\x1b_G([^;\x1b]*)[^\x1b]*\x1b\\|(\x1b\[2J|\x1b\[\?1049[hl])|38;2;(\d+);(\d+);(\d+)[\d;]*m(?:\x1b\[[\d;]*m)*\u{10EEEE}\p{M}{2}(\p{M})/gu;
+  /\x1b_G([^;\x1b]*)[^\x1b]*\x1b\\|(\x1b\[2J|\x1b\[\?1049[hl])|38;2;(\d+);(\d+);(\d+)[\d;]*m(?:\x1b\[(?![\d;]*38;)[\d;]*m|\x1b\]8;[^\x1b]*\x1b\\)*\u{10EEEE}\p{M}{2}(\p{M})/gu;
 // Learn the wire alphabet, but track uploads, erases and visible cells independently.
 const highBytes = new Map(
   Array.from({ length: 256 }, (_, n) => [Array.from(placeholderRows(n * 0x1000000 + 1, 1, 1)[0].split("m")[1])[3], n]),

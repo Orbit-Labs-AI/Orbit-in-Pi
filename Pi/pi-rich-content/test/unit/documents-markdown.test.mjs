@@ -90,6 +90,18 @@ $$
   assert.match(output, /Escaped: \$x\$/);
 });
 
+test("a page typesets the commands the terminal has beyond KaTeX's", () => {
+  const output = body(
+    markdownPage(String.raw`$$\norm{x}+\ce{H2O}+\text{准确率}$$
+
+$$\begin{multline}a\\b\end{multline}$$
+
+$$\htmlClass{toolbar}{x}$$`),
+  );
+  assert.equal((output.match(/class="katex"/g) ?? []).length, 3);
+  assert.doesNotMatch(output, /class="math-source"|class="[^"]*toolbar/);
+});
+
 test("nested display math is typeset in full previews, not only top-level blocks", () => {
   const output = body(markdownPage("> $$\\frac12$$\n\n- Example\n\n  $$x^2$$"));
   assert.equal((output.match(/class="equation"/g) ?? []).length, 2);

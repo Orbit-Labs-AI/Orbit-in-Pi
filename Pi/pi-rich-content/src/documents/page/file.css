@@ -1,17 +1,4 @@
 body { margin: 0; background: var(--paper); color: var(--fg); font: 14px/1.55 var(--sans); }
-.note { margin: 0; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--math); color: var(--muted); }
-.source { display: flex; min-width: fit-content; font: 13px/1.55 var(--mono); tab-size: 4; }
-.source pre { margin: 0; padding: 12px 16px; font: inherit; }
-.lines { position: sticky; left: 0; border-right: 1px solid var(--line); background: var(--paper); color: var(--muted); text-align: right; user-select: none; opacity: .8; }
-.folder { padding: 20px 24px; }
-.folder h1 { margin: 0 0 4px; font-size: 18px; overflow-wrap: anywhere; }
-.folder p { margin: 0 0 14px; color: var(--muted); }
-.folder table { width: 100%; border-collapse: collapse; }
-.folder td, .folder th { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; }
-.folder th { color: var(--muted); font-weight: 500; font-size: 12px; }
-.folder td:not(:first-child), .folder th:not(:first-child) { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
-.folder td:first-child { overflow-wrap: anywhere; }
-.folder .dir { font-weight: 600; }
 .message { display: grid; place-content: center; height: 100vh; text-align: center; background: var(--bg); }
 .message h1 { margin: 0 0 4px; font-size: 16px; overflow-wrap: anywhere; }
 .message p { margin: 0; color: var(--muted); }

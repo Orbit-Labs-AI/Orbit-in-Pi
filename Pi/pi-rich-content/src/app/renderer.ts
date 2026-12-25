@@ -9,7 +9,7 @@ import type { SessionScope } from "../host/scope.ts";
 import { command, IDENTITY } from "../identity.ts";
 import { createDraftPreview } from "../input/draft.ts";
 import { installRichInput } from "../input/editor.ts";
-import { formatKey } from "../kit/keys.ts";
+import { errorMessage } from "../kit/text.ts";
 import { installAdapter } from "../markdown/adapter.ts";
 import { fileLink } from "../markdown/links.ts";
 import type { AdapterOptions } from "../markdown/render-frame.ts";
@@ -23,7 +23,8 @@ import { Repaint, type RepaintScope } from "./repaint.ts";
 
 const INPUT_NOTICE =
   "Rich input is unavailable because the native editor API is incompatible or already customized. Source editing is retained; the draft dock remains available.";
-/** An input block without a renderer keeps its source. */
+const INPUT_FAILURE = "The input field shows plain source until you run /reload, because drawing it failed:";
+/** A picture of the input field without a renderer: its source stays. */
 const NOTHING = { lines: [], provisional: false };
 
 /** Everything that draws rich content in one session: answers, prompts, the draft and the editor. */
@@ -36,7 +37,6 @@ export class Renderer {
   readonly #visuals: ReturnType<typeof createVisuals>;
   readonly #thumbnails: ThumbnailCache;
   readonly #math = new MathCache(() => this.#repaint.request("waiting"));
-  readonly #draftMath = new MathCache(() => this.#repaint.request("draft"));
   readonly #cellSize = new CellSize(tui);
   readonly #shade = new PanelShade();
   #draft: ReturnType<typeof createDraftPreview> | undefined;
@@ -45,8 +45,7 @@ export class Renderer {
   constructor(scope: SessionScope, openVisual: (visual: VisualSource) => void) {
     this.#scope = scope;
     this.#openVisual = openVisual;
-    const { ctx, settings, surface } = scope;
-    const zoomKey = settings.get("keys.viewer");
+    const { ctx, surface } = scope;
     this.#thumbnails = new ThumbnailCache({
       cwd: ctx.cwd,
       onChange: () => this.#repaint.request("waiting"),
@@ -62,7 +61,7 @@ export class Renderer {
       theme: () => ctx.ui.theme.appearance,
       onChange: () => this.#repaint.request("waiting"),
       browser: () => scope.browser,
-      zoomKey: () => (zoomKey ? formatKey(zoomKey) : ""),
+      zoomKey: () => scope.shortcut("keys.viewer"),
       screen: () => surface.rows,
       gaveUp: () => this.refresh(),
     });
@@ -108,9 +107,7 @@ export class Renderer {
 
   reset(): void {
     this.#math.clear();
-    this.#draftMath.clear();
     this.#thumbnails.clear();
-    this.#draft?.reset();
     this.#adapter.clearImages();
     this.releaseVisuals();
     this.refresh();
@@ -135,7 +132,7 @@ export class Renderer {
       this.#adapter.attachTerminal(screen.terminal);
       this.#visuals.attach(screen.terminal);
     }
-    void this.#draft?.dispose().catch(() => this.#scope.notifySoon("Draft renderer shutdown failed.", "warning"));
+    this.#draft?.dispose();
     this.#draft = createDraftPreview(tui, {
       ui: ctx.ui,
       host: screen,
@@ -144,7 +141,6 @@ export class Renderer {
         this.enabled && (settings.get("input.dock") || (settings.get("input.mode") === "rich" && this.inputReady)),
       dock: () => settings.get("input.dock"),
       showImages: () => surface.showImages,
-      protocol: () => surface.protocol,
       markdownTheme: getMarkdownTheme,
       useDraft: (component) => this.#adapter.useDraft(component),
       useInput: (component) => this.#adapter.useInput(component),
@@ -155,10 +151,7 @@ export class Renderer {
         this.#visuals.clearDraftData();
         this.#input.invalidate();
       },
-      approveKey: () => {
-        const key = settings.get("keys.approve");
-        return key ? formatKey(key) : "";
-      },
+      approveKey: () => this.#scope.shortcut("keys.approve"),
       requestRender: () => this.#repaint.request("draft"),
     });
     return this.#draft;
@@ -167,15 +160,13 @@ export class Renderer {
   async dispose(): Promise<void> {
     this.#repaint.cancel();
     this.#cellSize.dispose();
-    const draft = this.#draft?.dispose();
+    this.#draft?.dispose();
     this.#input.dispose();
     this.#adapter.dispose();
     const results = await Promise.allSettled([
-      draft,
       this.#thumbnails.dispose(),
       this.#visuals.dispose(),
       this.#math.dispose(),
-      this.#draftMath.dispose(),
     ]);
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
@@ -207,13 +198,11 @@ export class Renderer {
       surface: () => surface.mode ?? "unknown",
       screen: () => surface.rows,
       gaveUp: () => this.refresh(),
-      environmentChanged: () => {
-        this.#math.readmit();
-        this.#draftMath.readmit();
-      },
+      environmentChanged: () => this.#math.readmit(),
+      warmMath: () => this.#math.prewarm(),
       visible: (component) => surface.visible(component),
-      math: (request, visible) => this.#math.get(request, visible),
-      draftMath: (request) => this.#draftMath.get(request),
+      math: (request, visible, look) => this.#math.get(request, visible, look),
+      draftMath: (request) => this.#math.get(request, () => true),
       diagrams: (streaming) => surface.diagrams(streaming),
       visual: (source, width, scope, pending, visible) =>
         this.#visuals.render(source, width, { scope, pending, visible }),
@@ -246,22 +235,26 @@ export class Renderer {
     };
   }
 
-  /** Rich input draws the editor through the draft preview; an incompatible native editor keeps source editing. */
+  /** The draft preview draws the pictures of the field; an incompatible native editor keeps source editing. */
   #installInput(): ReturnType<typeof installRichInput> {
-    const { settings } = this.#scope;
-    return installRichInput(CustomEditor, tui, VERSION, {
-      enabled: () => this.enabled && settings.get("input.mode") === "rich",
-      assist: () => settings.get("input.assist"),
+    const { ctx, settings } = this.#scope;
+    return installRichInput(CustomEditor, tui, {
+      rendered: () => this.enabled && settings.get("input.mode") === "rich",
+      assists: () => this.enabled && settings.get("input.assist"),
       nativeEditor: () => this.#nativeEditor,
+      sourceKey: () => (this.enabled ? this.#scope.shortcut("keys.source") : ""),
+      theme: () => ({ ...getMarkdownTheme(), mark: (text) => ctx.ui.theme.fg("dim", text) }),
       epoch: () => this.#adapter.epoch(),
       changed: () => this.#draft?.sync(),
-      render: (text, width) => this.#adapter.renderInput(() => this.#draft?.renderInput(text, width) ?? NOTHING),
+      picture: (source, width) => this.#adapter.renderInput(() => this.#draft?.picture(source, width) ?? NOTHING),
+      image: (path, width) => this.#adapter.renderInput(() => this.#draft?.image(path, width) ?? NOTHING),
       retain: (rows) => {
         this.#adapter.retainInput(rows);
         this.#visuals.retain("input", rows);
       },
       clear: () => this.#adapter.clearInput(),
       invalidate: () => this.#draft?.invalidate(),
+      failed: (error) => this.#scope.notifySoon(`${INPUT_FAILURE} ${errorMessage(error, "Unknown error.")}`, "warning"),
     });
   }
 
@@ -269,7 +262,7 @@ export class Renderer {
     if (this.#hinted || process.env.TERM_PROGRAM !== "Apple_Terminal") return;
     this.#hinted = true;
     this.#scope.notifySoon(
-      `This terminal cannot show typeset LaTeX images. Run ${command("setup")} for the Ghostty/Kitty path; text math remains available meanwhile.`,
+      `This terminal cannot show formula images. Run ${command("setup")} to check terminal options; Unicode text math is still shown.`,
       "info",
     );
   }

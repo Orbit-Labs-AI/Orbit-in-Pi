@@ -41,6 +41,20 @@ test("the proxies of macOS are those that are turned on, and unknown when a scri
   );
 });
 
+test("only the viewer's separate window opts out of headless Chrome, without exposing a port", () => {
+  for (const window of [true, false]) {
+    const args = chromeArguments("/profile", { scale: 1, hosts: [], window }, []);
+    assert.equal(args.includes("--headless=new"), !window);
+    assert.equal(
+      args.some((arg) => arg.startsWith("--force-device-scale-factor=")),
+      !window,
+      "a native window keeps the real display scale",
+    );
+    assert.ok(args.includes("--remote-debugging-pipe"));
+    assert.ok(!args.some((flag) => flag.includes("remote-debugging-port")));
+  }
+});
+
 test("Chrome resolves the hosts of libraries and its proxies, and nothing else", () => {
   assert.equal(rules([], []), "MAP * ~NOTFOUND");
   assert.equal(rules(["cdn.example"], []), "MAP * ~NOTFOUND , EXCLUDE cdn.example");

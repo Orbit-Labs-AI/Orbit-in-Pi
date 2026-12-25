@@ -3,9 +3,11 @@ export class ByteCache {
   #entries = new Map();
   #maxEntries;
   #maxBytes;
+  #unread;
   #bytes = 0;
 
-  constructor(maxEntries, maxBytes) {
+  constructor(maxEntries, maxBytes, unread) {
+    this.#unread = unread;
     this.#maxEntries = maxEntries;
     this.#maxBytes = maxBytes;
   }
@@ -20,11 +22,17 @@ export class ByteCache {
   // An entry may hold an unsuccessful result (null or undefined).
   entry(key, refresh = true) {
     const entry = this.#entries.get(key);
+    if (entry) entry.read = true;
     if (entry && refresh) {
       this.#entries.delete(key);
       this.#entries.set(key, entry);
     }
     return entry;
+  }
+
+  /** A look, which does not count as a delivery. */
+  peek(key) {
+    return this.#entries.get(key);
   }
 
   *values() {
@@ -34,7 +42,7 @@ export class ByteCache {
   set(key, value, cost) {
     this.#remove(key);
     if (cost > this.#maxBytes) return;
-    this.#entries.set(key, { value, cost });
+    this.#entries.set(key, { value, cost, read: false });
     this.#bytes += cost;
     while (this.size > this.#maxEntries || this.#bytes > this.#maxBytes) {
       this.#remove(this.#entries.keys().next().value);
@@ -45,6 +53,7 @@ export class ByteCache {
     const entry = this.#entries.get(key);
     if (entry) {
       this.#bytes -= entry.cost;
+      if (!entry.read) this.#unread?.(key, entry.value);
       this.#entries.delete(key);
     }
   }

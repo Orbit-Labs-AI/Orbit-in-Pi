@@ -131,7 +131,7 @@ test("open frames draw code, diagrams and tables without side borders, so a sele
   const table = markdown("| Name | Count |\n| --- | ---: |\n| apple | 3 |")
     .render(40)
     .map((line) => strip(line).trimEnd());
-  assert.deepEqual(table.filter(Boolean), ["Name   Count", "─────  ─────", "apple      3"]);
+  assert.deepEqual(table.filter(Boolean), ["Name   Count", "────────────", "apple      3"]);
   state.frames = "boxed";
   const boxed = markdown("```ts\nx\n```").render(30).map(strip);
   assert.match(boxed[0], /^╭─ ts/);

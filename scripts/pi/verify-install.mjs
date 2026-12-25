@@ -7,6 +7,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { npmPack, stageVendor } from "./pack.mjs";
 import { bundle } from "./rules/bundle.mjs";
+import { listedFiles } from "./runtime.mjs";
 import { installer, interactive, nextRelease, releases } from "./test/release-server.mjs";
 import { commitAll, HARNESS, initRepo, readJson, tempDir, writeFiles } from "./test/support.mjs";
 
@@ -227,14 +228,17 @@ test("install the release in empty Pi homes", async (t) => {
   const all = plugins.map((dir) => basename(dir));
   await t.test("npm installs the bundle, updates it in place and disables just one plugin", async (t) => {
     const server = await releases(t, folder, manifest.name);
-    server.add(release, { dependencies: manifest.dependencies });
+    const { dependencies } = JSON.parse(
+      execFileSync("tar", ["-xOf", release.file, "package/package.json"], { encoding: "utf8" }),
+    );
+    server.add(release, { dependencies });
     const pi = await install(t, env, SOURCE, server.url);
     const root = installed(pi, manifest.name);
     assert.equal(readJson(join(root, "package.json")).version, release.version);
     const first = await start(t, pi, all, { online: true });
     assert.ok(first.decisions && first.tools.includes("artifact"));
     const next = nextRelease(t, ROOT, folder);
-    server.add(next, { dependencies: manifest.dependencies });
+    server.add(next, { dependencies });
     first.ui.send("/metrics update");
     await first.ui.see("Update Orbit in Pi " + release.version + " → " + next.version);
     first.ui.key("Enter");
@@ -268,7 +272,7 @@ test("install the release in empty Pi homes", async (t) => {
       const { packageFolder } = await import(pathToFileURL(join(rich, "src/files/packages.ts")).href);
       for (const [name, files] of Object.entries(readJson(join(rich, "package.json")).orbit.vendor)) {
         assert.equal(packageFolder(name), join(rich, "vendor", name));
-        for (const file of files) assert.ok(existsSync(join(rich, "vendor", name, file)));
+        listedFiles(packageFolder(name), files);
         assert.ok(!existsSync(join(root, "node_modules", name)));
       }
       const { ui } = await start(t, pi, all);

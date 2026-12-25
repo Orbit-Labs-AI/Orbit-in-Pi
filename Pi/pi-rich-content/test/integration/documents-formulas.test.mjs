@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { PageServer } from "../../src/browser/page-server.ts";
 import { readZipRecords, writeZip } from "../../vendor/xlcalc/xlcalc.mjs";
 import { documents } from "../support/documents.mjs";
 import { xlsx } from "../support/office.mjs";
@@ -17,6 +18,21 @@ async function spreadsheet(...args) {
 
 test("the Excel reader fills missing results, including chart bars and the text Pi searches", async (t) => {
   const f = documents(t);
+  const answer = PageServer.prototype.answer;
+  t.mock.method(PageServer.prototype, "answer", async function (request, frame) {
+    const result = await answer.call(this, request, frame);
+    if (!request.request.url.endsWith("/dist/xlsx.mjs")) return result;
+    result.body = Buffer.from(`
+      export * from "./xlsx.mjs?engine";
+      import {XlsxWorkbook as Engine} from "./xlsx.mjs?engine";
+      export const XlsxWorkbook = { load(...args) {
+        const counts=document.body.dataset;
+        counts.parses=Number(counts.parses || 0)+1;
+        return Engine.load(...args);
+      }};
+    `).toString("base64");
+    return result;
+  });
   for (const [name, formula, copies] of [
     ["openpyxl.xlsx", openpyxl, undefined],
     ["writer.xlsx", xlsxWriter, [0, 0]],
@@ -39,6 +55,12 @@ test("the Excel reader fills missing results, including chart bars and the text 
     const page = await f.open(name, file);
     assert.deepEqual(page.problems, []);
     assert.match(await f.text(page), /Rome \| 12 \| 30 \| 42/);
+    if (!copies)
+      assert.equal(
+        await f.inspect("document.body.dataset.parses"),
+        "1",
+        "a small calculated workbook is parsed just once",
+      );
     assert.equal(await f.element(".note", "e.textContent"), "Calculated");
     await until(
       () =>

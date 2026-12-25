@@ -29,12 +29,15 @@ export class EditorChips {
   readonly #options: EditorChipsOptions;
   readonly #patch: MethodPatch | undefined;
   #inserting = false;
+  /** What `addLine` is about to put into the editor. */
+  #line: string | undefined;
 
   constructor(options: EditorChipsOptions) {
     this.#options = options;
     // SAFETY: these are private methods of tui.Editor; patchMethods replaces them only when they are all there.
     const prototype = Editor.prototype as unknown as PromptEditor;
     const chipsFor = (editor: PromptEditor, text: string) => this.#chipsFor(editor, text);
+    const lineFor = (editor: PromptEditor) => this.#lineFor(editor);
     const insert = (write: () => void) => this.#insert(write);
     const mention = (editor: PromptEditor, item: CompletionItem) => this.#mention(editor, item);
     const isPrompt = (editor: PromptEditor): boolean => editor instanceof CustomEditor;
@@ -52,7 +55,8 @@ export class EditorChips {
           return isPrompt(this) ? options.linked(this.getText(), rows) : rows;
         },
         handlePaste(text: string) {
-          const shown = isPrompt(this) ? chipsFor(this, text) : undefined;
+          const line = isPrompt(this) ? lineFor(this) : undefined;
+          const shown = line ?? (isPrompt(this) ? chipsFor(this, text) : undefined);
           if (shown === undefined) {
             native.handlePaste.call(this, text);
             return;
@@ -61,6 +65,7 @@ export class EditorChips {
           this.exitHistoryBrowsing?.();
           this.lastAction = null;
           this.pushUndoSnapshot?.();
+          if (line !== undefined && this.state) this.setCursorCol(this.state.lines[this.state.cursorLine]?.length ?? 0);
           insert(() => native.insertTextAtCursorInternal.call(this, shown));
         },
         insertTextAtCursorInternal(text: string) {
@@ -92,6 +97,16 @@ export class EditorChips {
     return this.#patch !== undefined;
   }
 
+  /** Adds a line below the one the cursor is on, as one step to undo. Pi's own way in leads to the editor in use. */
+  addLine(text: string): void {
+    this.#line = text;
+    try {
+      this.#options.scope.ctx.ui.pasteToEditor(text);
+    } finally {
+      this.#line = undefined;
+    }
+  }
+
   dispose(): void {
     this.#patch?.undo();
   }
@@ -99,6 +114,12 @@ export class EditorChips {
   get #enabled(): boolean {
     const { scope } = this.#options;
     return scope.enabled && scope.settings.get("attachments.enabled");
+  }
+
+  #lineFor({ state }: PromptEditor): string | undefined {
+    const text = this.#line;
+    this.#line = undefined;
+    return text !== undefined && state?.lines[state.cursorLine]?.trim() ? `\n${text}` : text;
   }
 
   #chipsFor(editor: PromptEditor, pasted: string): string | undefined {

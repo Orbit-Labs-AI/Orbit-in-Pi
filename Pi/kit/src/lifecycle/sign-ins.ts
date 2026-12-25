@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { readJsonFile, HOST_JSON_BYTES } from "../json.ts";
+import { piCli } from "../pi-cli.ts";
 
 export function storedSignIns(agentDir: string, ids: readonly string[] = []): string[] {
   if (!ids.length) return [];
@@ -9,14 +10,6 @@ export function storedSignIns(agentDir: string, ids: readonly string[] = []): st
     throw new Error(`Cannot check sign-ins: auth.json was not read because ${read.reason}.`);
   if (read.state === "missing") return [];
   return [...new Set(ids)].filter((id) => Object.hasOwn(read.value, id));
-}
-
-/** The pi CLI of this process; undefined when an SDK program embeds Pi. */
-function piCli(): string[] | undefined {
-  if (/(?:^|[\\/])pi(?:\.exe)?$/i.test(process.execPath)) return [process.execPath];
-  const entry = process.argv[1] ?? "";
-  const launcher = /(?:^|[\\/])pi(?:\.m?js)?$|[\\/]pi-coding-agent[\\/]dist[\\/](?:bundle[\\/])?cli\.m?js$/;
-  return launcher.test(entry) ? [process.execPath, entry] : undefined;
 }
 
 /** Signs accounts out through `pi auth logout`, which takes Pi's own lock on auth.json. Returns those that stay. */

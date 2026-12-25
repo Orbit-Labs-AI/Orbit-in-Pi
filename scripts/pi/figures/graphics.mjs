@@ -1,3 +1,5 @@
+import { crc32, deflateSync, inflateSync } from "node:zlib";
+
 /** Kitty's marks for rows and columns of a picture, in order (its rowcolumn-diacritics.txt), as hexadecimal code points. */
 const MARKS = new Map(
   (
@@ -28,6 +30,40 @@ const PLACEHOLDERS = /\x1b\[38;2;(\d+);(\d+);(\d+)m((?:\u{10eeee}\p{M}*)+)/gu;
 const LINKS = /\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const COMMAND = /\x1b_G([^;\x1b]*)(?:;([^\x1b]*))?\x1b\\/g;
 
+function pngChunk(type, data) {
+  const chunk = Buffer.alloc(data.length + 12);
+  chunk.writeUInt32BE(data.length, 0);
+  chunk.write(type, 4, "latin1");
+  data.copy(chunk, 8);
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, data.length + 8)), data.length + 8);
+  return chunk;
+}
+
+/** Raw pixels of four bytes each as a PNG, which a page can show. */
+function pngOf(pixels, width, height) {
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  // Eight bits for each of red, green, blue and alpha.
+  head.set([8, 6], 8);
+  const line = width * 4;
+  const rows = Array.from({ length: height }, (_, y) => [Buffer.alloc(1), pixels.subarray(y * line, (y + 1) * line)]);
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", head),
+    pngChunk("IDAT", deflateSync(Buffer.concat(rows.flat()))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+/** What a command carries: a PNG (100), or the bare pixels (32) of a picture, which may be compressed. */
+function pictureOf({ f: format = "32", o: packed, s: width, v: height }, data) {
+  const bytes = Buffer.from(data, "base64");
+  if (format === "100") return bytes;
+  if (format !== "32") throw new Error(`The picture has the format ${format}, which this tool cannot read.`);
+  return pngOf(packed === "z" ? inflateSync(bytes) : bytes, Number(width), Number(height));
+}
+
 /** The size of a PNG in pixels. */
 const sizeOf = (png) => ({ width: png.readUInt32BE(16), height: png.readUInt32BE(20) });
 
@@ -45,7 +81,9 @@ export async function readGraphics(output, { write, cursor }) {
   let at = 0;
   const finish = ({ controls, data }) => {
     const { a: action = "t", c, h, i: id, r, U, w, x = 0, y = 0 } = controls;
-    if (data) pictures.set(id, Buffer.from(data, "base64"));
+    // A question whether the terminal could read a file.
+    if (action === "q") return;
+    if (data) pictures.set(id, pictureOf(controls, data));
     const grid = { columns: Number(c), rows: Number(r) };
     if (U) grids.set(id, grid);
     else if (action === "T" || action === "p") {

@@ -60,3 +60,13 @@ export const workbook = (rows) =>
     "xl/_rels/workbook.xml.rels": relationships("worksheets/sheet1.xml", "worksheet"),
     "xl/worksheets/sheet1.xml": `<worksheet xmlns="${namespace("spreadsheetml")}"><sheetData>${rows}</sheetData></worksheet>`,
   });
+
+/** A presentation of one slide with some lines of text. */
+export function slides(...lines) {
+  const text = lines.map((line) => `<a:p><a:r><a:t>${line}</a:t></a:r></a:p>`).join("");
+  return office("ppt/presentation.xml", {
+    "ppt/presentation.xml": `<p:presentation xmlns:p="${namespace("presentationml")}" xmlns:r="${rel}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>`,
+    "ppt/_rels/presentation.xml.rels": relationships("slides/slide1.xml", "slide"),
+    "ppt/slides/slide1.xml": `<p:sld xmlns:p="${namespace("presentationml")}" xmlns:a="${namespace("drawingml")}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="123000" y="200000"/><a:ext cx="5000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/>${text}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+  });
+}

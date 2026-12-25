@@ -67,23 +67,32 @@ function parse(file, source, root) {
     paths = [],
     problems = parsed.errors.map((error) => error.message);
   const base = dirname(file);
-  const add = (specifier, names, typeOnly = false) => {
+  const add = (specifier, names, typeOnly = false, range, resolveOnly = false) => {
     if (typeof specifier !== "string") {
       problems.push("Use a literal dynamic import or require so the runtime files are known.");
       return;
     }
-    edges.push({ specifier, names, typeOnly, ...(specifier.startsWith(".") ? local(base, specifier) : {}) });
+    edges.push({
+      specifier,
+      names,
+      typeOnly,
+      resolveOnly,
+      start: range?.start,
+      end: range?.end,
+      ...(specifier.startsWith(".") ? local(base, specifier) : {}),
+    });
   };
   for (const { moduleRequest, entries } of parsed.module.staticImports)
     add(
       moduleRequest.value,
       entries.map((e) => e.importName.name ?? (e.importName.kind === "Default" ? "default" : "*")),
       entries.length > 0 && entries.every((e) => e.isType),
+      moduleRequest,
     );
   for (const { entries } of parsed.module.staticExports) {
     for (const { exportName, importName, moduleRequest, isType } of entries) {
       if (exportName.kind !== "None") exports.push(exportName.name ?? "default");
-      if (moduleRequest) add(moduleRequest.value, [importName.name ?? "*"], isType);
+      if (moduleRequest) add(moduleRequest.value, [importName.name ?? "*"], isType, moduleRequest);
     }
   }
   const bound = new Map();
@@ -99,12 +108,14 @@ function parse(file, source, root) {
       if (variable && right.type === "ArrayExpression") identifiers.set(variable, right.elements.map(literal));
     },
     ImportExpression(node) {
-      add(literal(node.source), bound.get(node) ?? ["*"]);
+      add(literal(node.source), bound.get(node) ?? ["*"], false, node.source);
     },
     CallExpression(node) {
       const { callee, arguments: args } = node;
       const method = property(callee.property ?? callee);
       if (callee.type === "Identifier" && method === "require") add(literal(args[0]), bound.get(node) ?? ["*"]);
+      if (callee.object?.type === "MetaProperty" && callee.object.meta.name === "import" && method === "resolve")
+        add(literal(args[0]), [], false, args[0], true);
       const receiver = property(callee.object);
       const first = literal(args[0]) ?? identifiers.get(args[0]?.name);
       for (const value of Array.isArray(first) ? first : [first])

@@ -1,12 +1,8 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { Markdown, TUI } from "@earendil-works/pi-tui";
-import { Lexer } from "marked";
 import { DraftImages } from "../pictures/draft-images.ts";
 import { parseDraft, isPromptDraft, imageName } from "../pictures/references.ts";
-import { ThumbnailCache } from "../pictures/thumbnail-cache.ts";
-import { terminalThumbnail } from "../pictures/thumbnails.ts";
-
-export { parseDraft };
+import type { Drawing } from "./rows.ts";
 
 type Tui = typeof import("@earendil-works/pi-tui");
 interface DraftOptions {
@@ -14,18 +10,15 @@ interface DraftOptions {
   host: TUI;
   cwd: string;
   enabled(): boolean;
-
   dock?(): boolean;
   showImages(): boolean;
-  protocol(): ReturnType<Tui["getCapabilities"]>["images"];
   markdownTheme(): ConstructorParameters<Tui["Markdown"]>[3];
   useDraft(component: Markdown): void;
   useInput?(component: Markdown): void;
-  renderImage?(source: string, width: number, rows: number, scope: "draft" | "input"): string[];
+  /** An approved image, given as a data address, in so many rows and one that says how it is drawn. */
+  renderImage(source: string, width: number, rows: number, scope: "draft" | "input"): string[];
   clearMath(): void;
-
   clearVisuals?(): void;
-
   approveKey?(): string;
   requestRender(): void;
 }
@@ -35,44 +28,14 @@ function pendingHint(state: { state: string; problem?: string } | undefined, app
   return state?.state === "unavailable" ? `no preview · ${state.problem}` : "loading preview…";
 }
 
-interface ReadyImage {
-  href: string;
-  data: string;
-  mime: string;
-  dimensions: { widthPx: number; heightPx: number };
-}
-
+const dataUrl = ({ data, mime }: { data: string; mime: string }): string => `data:${mime};base64,${data}`;
 const fit = (tui: Tui, text: string, width: number): string => tui.truncateToWidth(text, width, "…");
-
-function imageOnly(part: { markdown: string; images: string[] }): boolean {
-  return (
-    part.images.length > 0 &&
-    Lexer.lex(part.markdown).every(
-      (token) =>
-        token.type === "space" ||
-        token.type === "def" ||
-        (token.type === "paragraph" &&
-          token.raw
-            .trim()
-            .split("\n")
-            .filter((line) => line.trim())
-            .every((line) => /^\*\*Image · .*\*\*$/.test(line))),
-    )
-  );
-}
-
-interface InputRows {
-  lines: string[];
-  provisional: boolean;
-}
 
 // The dock and editor are read-only views. Never write preview text back to the source.
 class DraftPreview {
   readonly #tui: Tui;
   readonly #options: DraftOptions;
-  readonly #native = new Map<string, { image: InstanceType<Tui["Image"]>; key: string }>();
   readonly #images: DraftImages;
-  readonly #thumbnails: ThumbnailCache;
   #disposed = false;
   #source = "";
   #parsed = parseDraft("");
@@ -87,19 +50,6 @@ class DraftPreview {
     };
     const dimensions = (data: string, mime: string) => tui.getImageDimensions(data, mime) ?? undefined;
     this.#images = new DraftImages({ cwd: options.cwd, onChange: repaint, dimensions });
-    this.#thumbnails = new ThumbnailCache({ cwd: options.cwd, onChange: repaint, dimensions });
-  }
-
-  #removeNative(href: string): void {
-    const image = this.#native.get(href)?.image;
-    this.#native.delete(href);
-    const id = image?.getImageId();
-    if (id === undefined) return;
-    try {
-      this.#options.host.terminal.write(this.#tui.deleteKittyImage(id));
-    } catch {
-      /* Closing terminal. */
-    }
   }
 
   /** Follow the draft's text: images it no longer names lose their data and their approval. */
@@ -122,13 +72,9 @@ class DraftPreview {
       options.clearVisuals?.();
     }
     this.#images.update(selected);
-    for (const href of this.#native.keys()) {
-      if (!options.showImages() || options.dock?.() === false || !this.#parsed.images.includes(href))
-        this.#removeNative(href);
-    }
   }
 
-  #imageCard(href: string, width: number, height: number, pixels: boolean): string[] {
+  #imageCard(href: string, width: number, height: number): string[] {
     const theme = this.#options.ui.theme;
     const caption = `[Image · ${imageName(href)}]`;
     if (!this.#options.showImages() || !this.#parsed.images.includes(href))
@@ -139,107 +85,37 @@ class DraftPreview {
         fit(this.#tui, theme.fg("muted", `${caption} · ${pendingHint(state, this.#options.approveKey?.())}`), width),
       ];
     }
-    const lines = [fit(this.#tui, theme.fg("muted", caption), width)];
-    const remaining = Math.min(6, height - 1);
-    if (remaining < 1) return lines;
-    const image = { href, data: state.data, mime: state.mime, dimensions: state.dimensions };
-    lines.push(...this.#imageBody(image, width, remaining, pixels));
-    return lines;
-  }
-
-  #imageBody(image: ReadyImage, width: number, remaining: number, pixels: boolean): readonly string[] {
-    const options = this.#options,
-      tui = this.#tui;
-    if (options.renderImage && remaining > 1) {
-      return options.renderImage(
-        `data:${image.mime};base64,${image.data}`,
-        width,
-        remaining - 1,
-        pixels ? "draft" : "input",
-      );
-    }
-    const cell = tui.getCellDimensions(),
-      protocol = options.protocol();
-    const safeWidth =
-      protocol === "iterm2"
-        ? Math.floor(
-            (remaining * cell.heightPx * image.dimensions.widthPx) / (image.dimensions.heightPx * cell.widthPx),
-          )
-        : 48;
-    // Native image reservation rows are safe only in the bounded dock. The
-    // scrollable input uses ordinary ANSI cells so clipping cannot orphan pixels.
-    if (pixels && safeWidth >= 1 && protocol) {
-      return this.#nativeImage(image, width, remaining, Math.max(1, Math.min(48, width, safeWidth)));
-    }
-    return this.#thumbnail(image, width, remaining, (2 * cell.widthPx) / cell.heightPx);
-  }
-
-  #nativeImage(image: ReadyImage, width: number, remaining: number, maxWidth: number): readonly string[] {
-    const tui = this.#tui,
-      theme = this.#options.ui.theme;
-    const key = `${remaining}:${maxWidth}:${image.mime}`;
-    let cached = this.#native.get(image.href);
-    if (cached?.key !== key) {
-      this.#removeNative(image.href);
-      cached = {
-        key,
-        image: new tui.Image(
-          image.data,
-          image.mime,
-          { fallbackColor: (text) => this.#options.ui.theme.fg("dim", text) },
-          { maxWidthCells: maxWidth, maxHeightCells: remaining, filename: imageName(image.href) },
-          image.dimensions,
-        ),
-      };
-      this.#native.set(image.href, cached);
-    }
-    try {
-      const bitmap = cached.image.render(width);
-      return bitmap.length <= remaining ? bitmap : [];
-    } catch {
-      return [fit(tui, theme.fg("dim", "Image preview unavailable"), width)];
-    }
-  }
-
-  #thumbnail(image: ReadyImage, width: number, remaining: number, aspect: number): readonly string[] {
-    const tui = this.#tui;
-    const columns = Math.max(
-      1,
-      Math.min(
-        32,
-        width,
-        Math.floor((2 * remaining * image.dimensions.widthPx) / (image.dimensions.heightPx * aspect)),
-      ),
-    );
-    const thumb = this.#thumbnails.get(`data:${image.mime};base64,${image.data}`, columns, aspect);
-    const bitmap = thumb ? terminalThumbnail(tui, thumb) : [];
-    if (bitmap.length && bitmap.length <= remaining) return bitmap;
+    const rows = Math.min(6, height - 1);
     return [
-      fit(tui, this.#options.ui.theme.fg("dim", "Image ready · pixel preview needs a compatible terminal"), width),
+      fit(this.#tui, theme.fg("muted", caption), width),
+      ...(rows > 1 ? this.#options.renderImage(dataUrl(state), width, rows - 1, "draft") : []),
     ];
   }
 
-  #inputText(markdown: string, width: number): string[] {
+  /** A formula or diagram of the input field, given as Markdown. */
+  picture(markdown: string, width: number): Drawing {
     const tui = this.#tui;
+    if (!this.#draws(width)) return { lines: [], provisional: false };
     const component = new tui.Markdown(markdown, 0, 0, this.#options.markdownTheme());
     this.#options.useInput?.(component);
-    const lines = [...component.render(width)];
-    while (lines.length) {
-      const tail = lines.at(-1);
-      if (tail === undefined || tui.stripTerminalSequences(tail).trim()) break;
-      lines.pop();
-    }
-    return lines;
+    const lines = component.render(width);
+    const end = lines.findLastIndex((line) => tui.stripTerminalSequences(line).trim());
+    return { lines: lines.slice(0, end + 1), provisional: false };
   }
 
-  renderInput(text: string, width: number): InputRows {
-    const options = this.#options;
-    if (this.#disposed || !options.enabled() || !options.useInput || width < 1)
-      return { lines: [], provisional: false };
-    const part = parseDraft(text);
-    const lines = part.limited || imageOnly(part) ? [] : this.#inputText(part.markdown, width);
-    for (const href of part.images) lines.push(...this.#imageCard(href, width, 5, false));
-    return { lines, provisional: part.images.length > 0 };
+  /** What stands under the line of the input field that names an image; the line itself says its name. */
+  image(href: string, width: number): Drawing {
+    const { approveKey, showImages, ui } = this.#options;
+    const drawing = (lines: readonly string[]): Drawing => ({ lines: [...lines], provisional: true });
+    if (!this.#draws(width) || !showImages() || !this.#parsed.images.includes(href)) return drawing([]);
+    const state = this.#images.get(href);
+    if (state?.state !== "ready")
+      return drawing([fit(this.#tui, ui.theme.fg("muted", pendingHint(state, approveKey?.())), width)]);
+    return drawing(this.#options.renderImage(dataUrl(state), width, 3, "input"));
+  }
+
+  #draws(width: number): boolean {
+    return !this.#disposed && this.#options.enabled() && this.#options.useInput !== undefined && width > 0;
   }
 
   async approveImages(): Promise<void> {
@@ -259,8 +135,7 @@ class DraftPreview {
     });
   }
 
-  /** The draft's tail above the image cards. Truncated output is explicitly labeled. Draft math
-   * uses ordinary Kitty cells or text, never native image reservation rows. */
+  /** The draft's tail above the image cards. Truncated output is explicitly labeled. */
   #dockText(width: number, height: number): readonly string[] {
     const options = this.#options;
     if (!this.#markdown) {
@@ -296,31 +171,24 @@ class DraftPreview {
     if (!options.showImages()) return lines;
     for (const href of this.#parsed.images) {
       if (lines.length >= height - 1) break;
-      lines.push(...this.#imageCard(href, width, height - lines.length - 1, true));
+      lines.push(...this.#imageCard(href, width, height - lines.length - 1));
     }
     return lines;
   }
 
   invalidate(): void {
     this.#markdown = undefined; // Rebuild with the active theme, not saved ANSI colors.
-    for (const entry of this.#native.values()) entry.image.invalidate();
   }
 
-  reset() {
-    this.#thumbnails.clear();
-  }
-
-  dispose(): Promise<void> {
-    if (this.#disposed) return this.#thumbnails.dispose();
+  dispose(): void {
+    if (this.#disposed) return;
     this.#disposed = true;
-    for (const href of this.#native.keys()) this.#removeNative(href);
     this.#images.dispose();
     this.#options.clearMath();
     this.#options.clearVisuals?.();
     this.#source = "";
     this.#parsed = parseDraft("");
     this.#markdown = undefined;
-    return this.#thumbnails.dispose();
   }
 }
 

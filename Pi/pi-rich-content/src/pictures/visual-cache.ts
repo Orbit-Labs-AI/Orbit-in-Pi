@@ -5,16 +5,18 @@ import { command } from "../identity.ts";
 import { BrowserGuard, type BrowserOptions } from "./browser-guard.ts";
 import { pictureProblem } from "./fit-picture.ts";
 import { boundedRaster } from "./raster.mjs";
+import type { Priority } from "./render-backlog.ts";
 import { validThumbnail } from "./thumbnails.ts";
 import { cameraGeometry } from "./visual-geometry.mjs";
 import { thumbnailSize, visualRequest } from "./visual-request.mjs";
 import type { VisualFrame, VisualRequest, VisualState } from "./visual-types.ts";
-import { deadline, fingerprint, WorkerQueue, type Priority } from "./worker-queue.ts";
+import { deadline, fingerprint, WorkerQueue } from "./worker-queue.ts";
 
 export const VISUAL_LIMITS = Object.freeze({
   sourceChars: 64_000,
   inputBytes: 8 * 1024 * 1024,
-  pendingJobs: 8,
+  pendingWork: 8,
+  idleMs: 60_000,
   pendingBytes: 24 * 1024 * 1024,
   cacheEntries: 64,
   cacheBytes: 16 * 1024 * 1024,
@@ -112,7 +114,6 @@ export class VisualCache extends WorkerQueue<Job, VisualFrame, VisualRequest> {
   constructor(options: VisualCacheOptions) {
     super(VISUAL_LIMITS, {
       url: new URL("./visual-worker.mjs", import.meta.url),
-      replyType: "result",
       onChange: options.onChange,
       now: options.now ?? Date.now,
       timeoutMs: deadline(options.renderMs, VISUAL_LIMITS.renderMs),
@@ -184,7 +185,7 @@ export class VisualCache extends WorkerQueue<Job, VisualFrame, VisualRequest> {
     };
   }
 
-  protected decode(request: VisualRequest, { frame }: Record<string, unknown>) {
+  protected decode(request: VisualRequest, frame: unknown) {
     return validFrame(frame, request) ? frame : undefined;
   }
 

@@ -28,7 +28,8 @@ const DATA_PREFIX = /^data:(image\/(?:png|jpeg|gif|webp));base64,/i;
 const JOB_TIMEOUT_MS = 5000;
 const LIMITS = Object.freeze({
   attempts: 4096,
-  pendingJobs: 8,
+  pendingWork: 8,
+  idleMs: 30_000,
   pendingBytes: MAX_PENDING_BYTES,
   cacheEntries: 96,
   cacheBytes: MAX_CACHE_BYTES,
@@ -130,7 +131,7 @@ export class ThumbnailCache extends WorkerQueue<ThumbnailRequest, Thumbnail, Thu
     };
   }
 
-  protected decode(request: ThumbnailRequest, { result }: Record<string, unknown>) {
+  protected decode(request: ThumbnailRequest, result: unknown) {
     return validThumbnail(result) && result.widthPx <= request.columns ? result : undefined;
   }
 

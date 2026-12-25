@@ -409,7 +409,7 @@ test("pending work is capped at eight, with a separate request-byte cap and hash
   const source = uri(demo);
   for (let columns = 1; columns <= 20; columns++) cache.get(source, columns);
   assert.equal(cache.status().pending, 8);
-  assert.ok([...cache.attempted].every((key) => /^[a-f0-9]{64}$/.test(key)));
+  assert.ok([...cache.backlog.attempted].every((key) => /^[a-f0-9]{64}$/.test(key)));
   await idle(cache);
   assert.equal(cache.status().completed, 8);
   assert.equal(cache.get(source, 9), undefined, "Queue overflow may be retried when there is capacity");
@@ -419,9 +419,9 @@ test("pending work is capped at eight, with a separate request-byte cap and hash
   const byteLimited = cacheFor(t, { dimensions: () => undefined });
   for (let columns = 1; columns <= 8; columns++) byteLimited.get(large, columns);
   assert.equal(byteLimited.status().pending, 1);
-  assert.ok(byteLimited.pendingBytes <= 24 * 1024 * 1024);
+  assert.ok(byteLimited.diagnostics().pendingBytes <= 24 * 1024 * 1024);
   await idle(byteLimited);
-  assert.equal(byteLimited.pendingBytes, 0);
+  assert.equal(byteLimited.diagnostics().pendingBytes, 0);
   assert.equal(byteLimited.status().failures, 1);
 });
 
@@ -466,13 +466,13 @@ test("failed requests are not repeated, with bounded bookkeeping that never refu
     assert.equal(cache.status().pending, 0);
   }
   assert.equal(calls, 4096);
-  assert.equal(cache.attempted.size, 4096);
+  assert.equal(cache.diagnostics().attempted, 4096);
   cache.get(source, 64, 1 + 4095 / 10000);
   assert.equal(cache.status().pending, 0);
   cache.get(source, 64, 2);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls, 4097);
-  assert.equal(cache.attempted.size, 4096);
+  assert.equal(cache.diagnostics().attempted, 4096);
 });
 
 test("the job deadline terminates a stuck job, advances the queue, and never retries it", async (t) => {

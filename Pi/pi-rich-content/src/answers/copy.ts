@@ -1,4 +1,5 @@
-import { Marked, type Token, type Tokens, type TokenizerExtension } from "marked";
+import type { Token, Tokens } from "marked";
+import { markdownReader } from "../documents/markdown-parser.ts";
 
 /** Something `/rich copy` can put on the clipboard, without frames or terminal styling. */
 export interface CopyTarget {
@@ -8,30 +9,6 @@ export interface CopyTarget {
 }
 
 const MAX_SOURCE = 512_000;
-const DISPLAY_MATH = /^ {0,3}(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n|$)/;
-const DISPLAY_START = /(?:^|\n) {0,3}(?:\$\$|\\\[)/;
-
-interface DisplayMath {
-  type: "displayMath";
-  raw: string;
-  text: string;
-}
-
-/** Block `$$…$$` and `\[…\]`, as Pi's renderer recognizes them; code blocks are lexed before this runs. */
-const displayMath: TokenizerExtension = {
-  name: "displayMath",
-  level: "block",
-  start(source) {
-    const match = DISPLAY_START.exec(source);
-    if (!match) return undefined;
-    return match[0].startsWith("\n") ? match.index + 1 : match.index;
-  },
-  tokenizer(source): DisplayMath | undefined {
-    const match = DISPLAY_MATH.exec(source);
-    const text = (match?.[1] ?? match?.[2])?.trim();
-    return match && text ? { type: "displayMath", raw: match[0], text } : undefined;
-  },
-};
 
 function preview(text: string, width = 48): string {
   const line =
@@ -45,8 +22,8 @@ function preview(text: string, width = 48): string {
 const isCode = (token: Token): token is Tokens.Code => token.type === "code" && typeof token.text === "string";
 const isTable = (token: Token): token is Tokens.Table =>
   token.type === "table" && "header" in token && Array.isArray(token.header);
-const isMath = (token: Token): token is Token & DisplayMath =>
-  token.type === "displayMath" && typeof token.text === "string";
+const isMath = (token: Token): token is Tokens.Generic & { text: string } =>
+  token.type === "displayMath" && typeof token.text === "string" && token.text.trim() !== "";
 
 function walk(tokens: readonly Token[], visit: (token: Token) => void) {
   for (const token of tokens) {
@@ -61,9 +38,7 @@ export function copyTargets(source: string): CopyTarget[] {
   if (!source.trim() || source.length > MAX_SOURCE) return [];
   const targets: CopyTarget[] = [{ label: "Whole answer · Markdown", text: source }];
   const count = { code: 0, table: 0, math: 0 };
-  const parser = new Marked({ gfm: true });
-  parser.use({ extensions: [displayMath] });
-  walk(parser.lexer(source), (token) => {
+  walk(markdownReader.lexer(source), (token) => {
     if (isMath(token) || (isCode(token) && token.lang?.trim().toLowerCase() === "math")) {
       targets.push({ label: `Math ${++count.math} · ${preview(token.text)}`, text: token.text.trim() });
     } else if (isCode(token)) {

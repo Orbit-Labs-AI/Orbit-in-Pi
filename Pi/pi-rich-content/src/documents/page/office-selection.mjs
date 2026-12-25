@@ -14,42 +14,23 @@ export function cellsText(cells) {
     .join("\n");
 }
 
-/** The part of a run the user selected. */
-function selectedPart(run, range) {
-  const part = document.createRange();
-  part.selectNodeContents(run);
-  if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
-  if (run.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
-  return part.toString();
+const columnName = (column) =>
+  column > 0 ? columnName(Math.floor((column - 1) / 26)) + String.fromCharCode(65 + ((column - 1) % 26)) : "";
+
+export function cornersOf(cells) {
+  const [rows, columns] = [cells.map(({ address }) => address.row), cells.map(({ address }) => address.col)];
+  return { top: Math.min(...rows), left: Math.min(...columns), bottom: Math.max(...rows), right: Math.max(...columns) };
 }
 
-/** Where a run stands: Word documents name its paragraph, slides only its shape and height. */
-function placeOf({ dataset, style }) {
-  if (dataset.sourcePath) return { block: dataset.sourceStoryInstance, path: JSON.parse(dataset.sourcePath) };
-  return { block: dataset.shapeId, path: [style.top] };
+/** What a spreadsheet calls the cells between two corners, such as `B2:C4`. */
+export function rangeName({ top, left, bottom, right }) {
+  const [from, to] = [columnName(left) + top, columnName(right) + bottom];
+  return from === to ? from : `${from}:${to}`;
 }
 
-function between(one, other) {
-  if (!one || (one.block === other.block && String(one.path) === String(other.path))) return "";
-  // A paragraph in a table is at [table, row, cell, paragraph].
-  const row = ({ block, path }) => (path.length > 3 ? [block, ...path.slice(0, -2)].join() : undefined);
-  const cell = ({ path }) => path.at(-2);
-  return row(one) !== undefined && row(one) === row(other) && cell(one) !== cell(other) ? "\t" : "\n";
-}
-
-/** The selected words in the lines of the document. On its page every run stands alone, without the end of a paragraph. */
-export function wordsText() {
-  const selection = getSelection();
-  if (!selection.rangeCount || selection.isCollapsed) return undefined;
-  const range = selection.getRangeAt(0);
-  let text = "";
-  let last;
-  for (const run of document.querySelectorAll("[data-ooxml-selection-run]")) {
-    const part = range.intersectsNode(run) && selectedPart(run, range);
-    if (!part) continue;
-    const place = placeOf(run);
-    text += between(last, place) + part;
-    last = place;
-  }
-  return text || undefined;
+/** One box around two. */
+export function around(one, other) {
+  const [left, top] = [Math.min(one.left, other.left), Math.min(one.top, other.top)];
+  const [right, bottom] = [Math.max(one.right, other.right), Math.max(one.bottom, other.bottom)];
+  return { left, top, right, bottom, width: right - left, height: bottom - top };
 }

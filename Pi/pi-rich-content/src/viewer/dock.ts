@@ -19,7 +19,6 @@ interface LayoutNode {
 
 const OWNER = Symbol.for("orbit.pi-rich-content.dock");
 const LAYOUT_NODE = "@earendil-works/pi-tui/layout-node";
-export const MIN_CHAT_COLUMNS = 56;
 const MAX_PICTURE_ROWS = 200;
 const PICTURE = "\x1b_G";
 

@@ -1,10 +1,12 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { plainLine } from "../kit/text.ts";
 import type { Area } from "./camera.ts";
+import type { ChatLink } from "./chat-link.ts";
+import type { ViewerTheme } from "./display.ts";
 
 export interface StageHost {
-  theme(): Theme;
+  theme(): ViewerTheme;
+  readonly chat: ChatLink;
   changed(): void;
   /** False once Pi no longer draws the viewer, for example after it left fullscreen mode. */
   mounted(): boolean;
@@ -29,6 +31,10 @@ export interface StageQuestion {
 export interface Stage {
   /** Keys go to a page of its own; other stages leave the common ones to the viewer. */
   readonly takesKeys?: boolean;
+  /** Something on it is closed with Escape first. */
+  readonly holdsEscape?: boolean;
+  readonly editing?: boolean;
+  readonly inUse?: boolean;
   readonly buttons: readonly StageButton[];
   /** What the stage asks the user before anything else happens on it. */
   readonly question?: StageQuestion | undefined;
@@ -38,6 +44,7 @@ export interface Stage {
   hint(): string;
   key(data: string): boolean;
   mouse(event: TuiMouseEvent, area: Area): TuiMouseEventResult | undefined;
+  suspend?(): void;
   dispose(): void;
 }
 

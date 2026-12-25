@@ -6,7 +6,7 @@ import { shellWords } from "../files/shell-words.ts";
 import { namedType } from "../files/types.ts";
 
 // Shared by the rendered input, dock, viewer and consent snapshots.
-export const MAX_DRAFT = 16_384;
+const MAX_DRAFT = 16_384;
 export const MAX_FILES = 4;
 export const MAX_HREF = 8192;
 const MAY_HOLD_IMAGE = /!\[|\.(?:png|jpe?g|gif|webp)(?![a-z\d])/i;

@@ -15,14 +15,11 @@ import { registry } from "./registry.ts";
 
 const TIMEOUT_MS = 10_000;
 const TERMINAL = "com.superlogical.terminal.shell";
-/** Where Rex for macOS keeps its command line tool, for shells without it on PATH. */
-const APP_BINARIES = [
-  "/Applications/Rex.app/Contents/MacOS/rex",
-  join(
-    homedir(),
-    "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
-  ),
-];
+/** On case-insensitive disks Rex.app/Contents/MacOS/rex is the GUI, not the CLI. */
+const MAC_CLI = join(
+  homedir(),
+  "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+);
 
 export type Exec = ExtensionAPI["exec"];
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -34,6 +31,8 @@ export interface PaneProgram {
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | null>>;
   readonly focus?: boolean;
+  /** Starts it with what the user's shell sets up, such as PATH and keys, instead of the bare variables of Rex. */
+  readonly inShell?: boolean;
 }
 
 interface RexOptions {
@@ -51,7 +50,7 @@ function parsed(output: string, what: string): unknown {
   }
 }
 
-const notInstalled = (text: string): boolean => /enoent|not found|no such file/i.test(text);
+const notInstalled = (text: string): boolean => /\bENOENT\b|command not found/i.test(text);
 
 export class RexClient {
   readonly block: string;
@@ -81,7 +80,7 @@ export class RexClient {
     return typeof block === "string" && /^block:./.test(block) && block !== this.block;
   }
 
-  /** REX_BLOCK is inherited, so a Pi started elsewhere from such a shell has it too: this asks Rex whether it holds. */
+  /** Does Rex still recognize the block named by the environment? */
   async current(): Promise<boolean> {
     try {
       const who = parsed(await this.run(["whoami", "--json"]), "whoami");
@@ -93,12 +92,9 @@ export class RexClient {
 
   async run(args: readonly string[]): Promise<string> {
     let result = await this.#attempt(args);
-    if (result.missing && this.#binary === "rex") {
-      const binary = APP_BINARIES.find((candidate) => existsSync(candidate));
-      if (binary) {
-        this.#binary = binary;
-        result = await this.#attempt(args);
-      }
+    if (result.missing && this.#binary === "rex" && existsSync(MAC_CLI)) {
+      this.#binary = MAC_CLI;
+      result = await this.#attempt(args);
     }
     if (result.error) throw new Error(`rex ${args.slice(0, 3).join(" ")}: ${result.error}`);
     return result.output;
@@ -122,7 +118,7 @@ export class RexClient {
 
   async open(
     { anchor, ...place }: Placement,
-    { label, command, cwd, env = {}, focus = false }: PaneProgram,
+    { label, command, cwd, env = {}, focus = false, inShell = false }: PaneProgram,
   ): Promise<string> {
     const created = await this.call("session.new_split", {
       anchor_id: anchor,
@@ -133,7 +129,7 @@ export class RexClient {
           flavor: TERMINAL,
           label,
           options: {
-            shell: "none",
+            ...(inShell ? { interactive: true } : { shell: "none" }),
             command,
             ...(cwd ? { cwd } : {}),
             env,

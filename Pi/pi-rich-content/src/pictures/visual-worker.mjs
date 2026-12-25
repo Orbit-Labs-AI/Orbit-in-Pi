@@ -1,6 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { VisualBrowser } from "./visual-browser.mjs";
 import { authorizedRaster, rasterFrame, visualRequest } from "./visual-raster.mjs";
+import { answer, isBatch } from "./worker-messages.mjs";
 
 // The parent alone owns the queue and watchdog.
 let active = false;
@@ -46,11 +47,11 @@ parentPort?.on("message", async (message) => {
     await shutdown();
     return;
   }
-  if (message?.type !== "render" || stopping || active || !Number.isSafeInteger(message.id)) return;
+  if (!isBatch(message) || message.requests.length !== 1 || stopping || active) return;
   active = true;
   let frame, problem;
   try {
-    const request = visualRequest(message.request);
+    const request = visualRequest(message.requests[0]);
     if (request.kind === "image") {
       const raster = authorizedRaster(request.source);
       frame = raster.mime === "image/webp" ? await browser.render(request) : rasterFrame(request, raster);
@@ -62,7 +63,7 @@ parentPort?.on("message", async (message) => {
     active = false;
     if (!stopping)
       parentPort?.postMessage(
-        { type: "result", id: message.id, frame, problem },
+        answer(message.id, 0, [{ result: frame, problem }]),
         frame ? [frame.thumbnail.pixels.buffer] : [],
       );
   }

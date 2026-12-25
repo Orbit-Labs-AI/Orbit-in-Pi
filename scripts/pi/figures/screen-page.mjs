@@ -66,6 +66,7 @@ function* cellsOf(terminal, graphics, theme) {
       if (!cell || cell.getWidth() === 0) continue;
       const part = pictureCell(text);
       if (part) {
+        if (run) yield run;
         yield { row, column, width: 1, picture: { id: graphics.ids.get(cell.getFgColor()), ...part } };
         run = undefined;
         continue;

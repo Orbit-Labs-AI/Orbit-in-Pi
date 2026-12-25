@@ -4,6 +4,7 @@ export type TerminalWriter = { write(text: string): void };
 interface Observer {
   cleared(): void;
   drawing?(ids: ReadonlySet<number>): void;
+  pixels?(): number;
 }
 
 const frames = new WeakMap<TerminalWriter, FrameWriter>();
@@ -42,6 +43,11 @@ class FrameWriter {
     this.#observers.add(observer);
     return {
       write: this.#original.bind(this.#terminal),
+      otherPixels: () => {
+        let used = 0;
+        for (const other of this.#observers) if (other !== observer) used += other.pixels?.() ?? 0;
+        return used;
+      },
       dispose: () => {
         if (!this.#observers.delete(observer) || this.#observers.size) return;
         if (this.installed) this.#terminal.write = this.#original;

@@ -1,68 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
-import { installAdapter } from "../../src/markdown/adapter.ts";
 import { MAX_COMPONENT_IMAGES } from "../../src/markdown/formula-renderer.ts";
-import { typesetCells } from "../../src/pictures/math-worker.mjs";
-import { tui, sdk, sdkFile, piVersion, plainTheme } from "../support/host.mjs";
+import { formulas } from "../support/formulas.mjs";
+import { tui, sdk, sdkFile, plainTheme } from "../support/host.mjs";
+import { wholePictures } from "../support/pictures.mjs";
 import { renderedCells } from "../support/terminal.mjs";
 import { createTranslationCard } from "../support/translator.mjs";
 
 const PLACEHOLDER = /\u{10eeee}/u;
 const placeholderRun = (line) => (line.match(/\u{10eeee}[\u0300-\u036f]*/gu) ?? []).join("");
 
-function fixture(t, overrides = {}) {
-  const oldCaps = tui.getCapabilities();
-  tui.setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
-  tui.setCellDimensions({ widthPx: 9, heightPx: 18 });
-  const oldProgram = process.env.TERM_PROGRAM;
-  const oldWindow = process.env.KITTY_WINDOW_ID;
-  process.env.TERM_PROGRAM = "Ghostty";
-  delete process.env.KITTY_WINDOW_ID;
-  const writes = [];
-  const state = { ready: true, requests: [], warning: 0 };
-  const adapter = installAdapter(tui, piVersion, {
-    enabled: () => true,
-    images: () => true,
-    foreground: () => "#dddddd",
-    placeholders: () => true,
-    sequence: (text) => writes.push(text),
-    math: (request) => {
-      state.requests.push(request);
-      if (!state.ready) return undefined;
-      try {
-        return typesetCells({ ...request, ...request.cells });
-      } catch {
-        return undefined;
-      }
-    },
-    warn: () => state.warning++,
-    ...overrides,
-  });
-  t.after(() => {
-    adapter.dispose();
-    tui.setCapabilities(oldCaps);
-    if (oldProgram === undefined) delete process.env.TERM_PROGRAM;
-    else process.env.TERM_PROGRAM = oldProgram;
-    if (oldWindow === undefined) delete process.env.KITTY_WINDOW_ID;
-    else process.env.KITTY_WINDOW_ID = oldWindow;
-  });
-  const markdown = (source, options = {}) => {
-    const context = { messageType: "assistant", isStreaming: false, availableWidth: 80, ...options.context };
-    return new tui.Markdown(source, options.padding ?? 0, 0, options.theme ?? plainTheme, options.style, {
-      ...options.native,
-      transform: (value) => adapter.transform(value, context),
-    });
-  };
-  return { adapter, markdown, state, writes };
-}
-
 const imageIds = (writes) =>
   writes.flatMap((text) => [...text.matchAll(/[?&,]i=(\d+)/g)].map((match) => Number(match[1])));
 const noTransmission = (lines) => lines.every((line) => !line.includes("\x1b_G") && !line.includes("\x1b]1337;"));
 
 test("display equations become centered placeholder cells transmitted out of band", async (t) => {
-  const { markdown, writes } = fixture(t);
+  const { markdown, writes } = formulas(t);
   const source = String.raw`$$\int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}$$`;
   const lines = markdown(source).render(60);
   await Promise.resolve();
@@ -88,7 +42,7 @@ test("display equations become centered placeholder cells transmitted out of ban
 });
 
 test("inline formulas stay inside prose and do not disable wrapping", async (t) => {
-  const { markdown, writes } = fixture(t);
+  const { markdown, writes } = formulas(t);
   const source =
     "Alpha $E = mc^2$ beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau.";
   const lines = markdown(source).render(32);
@@ -107,7 +61,7 @@ test("inline formulas stay inside prose and do not disable wrapping", async (t) 
 });
 
 test("colored cards keep their background across placeholder rows", async (t) => {
-  const { markdown } = fixture(t);
+  const { markdown } = formulas(t);
   const box = new tui.Box(0, 0, (line) => `\x1b[48;2;40;60;90m${line}\x1b[49m`);
   box.addChild(markdown("**Color** and $x_i$.\n\n$$\\frac{1}{2}$$", { context: { messageType: "user" } }));
   const lines = box.render(30);
@@ -122,7 +76,7 @@ test("colored cards keep their background across placeholder rows", async (t) =>
 });
 
 test("a pending raster shows selectable text and upgrades without retransmission loops", async (t) => {
-  const { markdown, state, writes } = fixture(t);
+  const { markdown, state, writes } = formulas(t);
   state.ready = false;
   const component = markdown(String.raw`$$x^2$$`);
   const pending = component.render(40);
@@ -142,8 +96,38 @@ test("a pending raster shows selectable text and upgrades without retransmission
   assert.equal(writes.length, 1, "repainting does not retransmit");
 });
 
+test("an answer is laid out again with each picture on screen, elsewhere once with the last, or when many have come", async (t) => {
+  let seen;
+  const { adapter, inspect, markdown, state } = formulas(t, { visible: (component) => component === seen });
+  state.ready = new Set();
+  const answers = ["$a$ $b$", "$a$ $c$", "$a$ $b$ $c$"].map((source) => markdown(source));
+  const many = Array.from({ length: 80 }, (_, index) => "y_{" + index + "}");
+  const all = [...answers, markdown(many.map((source) => "$" + source + "$").join(" "))];
+  const pictures = () =>
+    Promise.all(all.map(async (component) => (await inspect(component.render(400), 400)).pictures.length));
+  const come = (...sources) => {
+    for (const source of sources) state.ready.add(source);
+    return adapter.refreshWaiting();
+  };
+  assert.deepEqual(await pictures(), [0, 0, 0, 0]);
+  [seen] = answers;
+  assert.equal(come("a"), 1, "the other two have it as well, but wait for another");
+  assert.deepEqual(await pictures(), [1, 0, 0, 0]);
+  assert.equal(come("b"), 1);
+  assert.equal(come("c"), 2);
+  assert.deepEqual(await pictures(), [2, 2, 3, 0]);
+  assert.equal(come(...many.slice(0, 63)), 0);
+  assert.equal(come(many[63]), 1);
+  assert.deepEqual(await pictures(), [2, 2, 3, 64]);
+  assert.equal(adapter.refreshWaiting(), 0);
+  adapter.invalidate();
+  state.requests.length = 0;
+  adapter.refreshWaiting();
+  assert.deepEqual(state.requests, [], "after a new theme nobody asks for pictures in the old color");
+});
+
 test("image IDs and placeholder lines are stable across append-only streamed components", async (t) => {
-  const { markdown, writes } = fixture(t);
+  const { markdown, writes } = formulas(t);
   const first = markdown("Before $x_i$ after.", { context: { isStreaming: true } }).render(40);
   const second = markdown("Before $x_i$ after and more streamed words follow here.", {
     context: { isStreaming: true },
@@ -157,7 +141,7 @@ test("image IDs and placeholder lines are stable across append-only streamed com
 });
 
 test("unsupported terminals and disabled images never emit placeholder or graphics cells", async (t) => {
-  const { markdown, writes } = fixture(t, { placeholders: () => false });
+  const { markdown, writes } = formulas(t, { placeholders: () => false });
   tui.setCapabilities({ images: null, trueColor: true, hyperlinks: true });
   const lines = markdown(String.raw`$$\sqrt{x}$$`).render(40);
   await Promise.resolve();
@@ -166,18 +150,89 @@ test("unsupported terminals and disabled images never emit placeholder or graphi
   assert.doesNotMatch(lines.map(strip).join("\n"), /\u{10eeee}/u);
 });
 
-test("oversized inline expressions fall back to Pi Unicode text, not broken images", async (t) => {
-  const { markdown, writes } = fixture(t);
-  const source = String.raw`Inline $\displaystyle\sum_{n=1}^{\infty}\frac{1}{n^2}=\frac{\pi^2}{6}$ end.`;
-  const lines = markdown(source).render(80);
+test("a formula is typeset once for a paragraph, a list, a table and any width it fits", async (t) => {
+  const { markdown, state, writes } = formulas(t);
+  const source = "Text $a+b$.\n\n- item $a+b$\n\n| $a+b$ |\n|---|\n| $a+b$ |\n\n$$c+d$$";
+  for (const width of [80, 50, 30]) markdown(source).render(width);
   await Promise.resolve();
-  assert.ok(noTransmission(lines));
-  assert.equal(writes.length, 0);
-  assert.match(lines.map(strip).join("\n"), /∑/);
+  assert.deepEqual(
+    state.requests.map((request) => request.source),
+    ["a+b", "c+d"],
+  );
+  assert.equal(writes.length, 2);
+  const long = "$$" + "a+".repeat(30) + "b$$";
+  const lines = markdown(long).render(60);
+  await Promise.resolve();
+  const [{ columns, rows }] = wholePictures(lines, writes);
+  assert.deepEqual({ columns, rows }, { columns: 60, rows: 1 }, "one too wide for its place is made to fit");
+  const sent = writes.length;
+  assert.deepEqual(markdown(long).render(60), lines);
+  await Promise.resolve();
+  assert.equal(writes.length, sent, "and stays that picture");
+});
+
+const equation = (body) => `$$\\begin{equation}${body}\\end{equation}$$`;
+const numbersOf = ({ pictures }) => pictures.map(({ number }) => number);
+
+for (const layout of [true, false])
+  test(`equations are numbered one after the other wherever they stand${layout ? "" : ", in Pi's own layout too"}`, async (t) => {
+    const { show } = formulas(t, { layout: () => layout });
+    const answer = [
+      "$$\\begin{align}a&=b\\\\c&=d\\end{align}$$",
+      "and $$x$$ and $\\begin{equation}y\\end{equation}$ in a text",
+      `- a list\n\n  ${equation("l")}`,
+      `> ${equation("q")}`,
+      "| a | b |\n|---|---|\n| $\\begin{equation}t\\end{equation}$ | $\\begin{equation}u\\end{equation}$ |",
+      "```math\n\\begin{gather}f\\\\g\\end{gather}\n```",
+      `<div>\n${equation("h")}\n</div>`,
+      equation("z"),
+    ].join("\n\n");
+    for (const width of [80, 60])
+      assert.deepEqual(numbersOf(await show(answer, width)), [1, undefined, 3, 4, 5, 6, 7, 8, 10, 11]);
+  });
+
+test("a tag or a number stands at the edge of its line, however large the cells are", async (t) => {
+  const { adapter, show, state } = formulas(t);
+  for (const widthPx of [9, 21, 28, 40]) {
+    tui.setCellDimensions({ widthPx, heightPx: 2 * widthPx });
+    adapter.invalidate();
+    state.requests.length = 0;
+    const { pictures, rows } = await show(`$$x\\tag{1}$$\n\n${equation("y")}`, 60);
+    assert.deepEqual(
+      pictures.map(({ columns }) => columns),
+      [60, 60],
+      rows.join("\n"),
+    );
+    assert.equal(state.requests.length, 2, "each is asked for once, for the room it has");
+  }
+});
+
+test("equal equations have numbers of their own, also while the answer still comes in", async (t) => {
+  const { inspect, markdown } = formulas(t);
+  const html = `<div>\n${equation("h")}\n</div>`;
+  const quote = `> ${equation("q")}`;
+  const parts = [equation("a"), equation("a"), quote, html, "Text.", quote, html, equation("a"), "End."];
+  const component = markdown(parts[0], { context: { isStreaming: true } });
+  for (let count = 1; count <= parts.length; count++) {
+    component.setText(parts.slice(0, count).join("\n\n"));
+    const equations = parts.slice(0, count).filter((part) => part.includes("equation"));
+    assert.deepEqual(
+      numbersOf(await inspect(component.render(60), 60)),
+      equations.map((_, index) => index + 1),
+      `${count} blocks`,
+    );
+  }
+});
+
+test("the text after a formula has the color of its quote again", async (t) => {
+  const { markdown } = formulas(t);
+  const cells = (await renderedCells(markdown("> one $x$ two").render(40), 40)).flat();
+  const colorOf = (letter) => cells.find((cell) => cell.text === letter).fg;
+  assert.equal(colorOf("w"), colorOf("e"));
 });
 
 test("disposing the adapter deletes every transmitted image", async (t) => {
-  const { markdown, adapter, writes } = fixture(t);
+  const { markdown, adapter, writes } = formulas(t);
   markdown(String.raw`$$x^2$$`).render(40);
   await Promise.resolve();
   const id = imageIds(writes)[0];
@@ -186,7 +241,7 @@ test("disposing the adapter deletes every transmitted image", async (t) => {
 });
 
 test("request admission counts pending/failed formulas, not just ready images", (t) => {
-  const { markdown, state, adapter } = fixture(t);
+  const { markdown, state, adapter } = formulas(t);
   state.ready = false;
   const component = markdown(Array.from({ length: MAX_COMPONENT_IMAGES + 50 }, (_, i) => `$x_{${i}}$`).join(" "));
   for (let render = 0; render < 2; render++) {
@@ -200,7 +255,7 @@ test("request admission counts pending/failed formulas, not just ready images", 
 });
 
 test("real assistant deltas enqueue only closed math fences and LaTeX tokens", (t) => {
-  const { adapter, state } = fixture(t);
+  const { adapter, state } = formulas(t);
   const component = new sdk.AssistantMessageComponent(undefined, false, plainTheme, "Thinking", 1, [
     (source, context) => adapter.transform(source, context),
   ]);
@@ -227,7 +282,7 @@ test("real assistant deltas enqueue only closed math fences and LaTeX tokens", (
 });
 
 test("inline renderLatex=false and thinking do not request image math", (t) => {
-  const { markdown, state } = fixture(t);
+  const { markdown, state } = formulas(t);
   const source = "Literal $x^2$ and $$x^2$$";
   assert.match(
     markdown(source, { native: { renderLatex: false } })
@@ -241,7 +296,7 @@ test("inline renderLatex=false and thinking do not request image math", (t) => {
 });
 
 test("real custom and Translator cards get image math without manual opt-in", async (t) => {
-  fixture(t);
+  formulas(t);
   sdk.initTheme("dark", false);
   const { theme } = await import(sdkFile("modes/interactive/theme/theme.js"));
   const markdownTheme = sdk.getMarkdownTheme();
@@ -268,10 +323,8 @@ test("real custom and Translator cards get image math without manual opt-in", as
   assert.equal(JSON.stringify(record), snapshot);
 });
 
-test("inline fragments never split across rows, including glued words and nested lists", (t) => {
-  const { markdown } = fixture(t);
-  const glued = markdown("a".repeat(17) + "$x_i$" + "b".repeat(17)).render(18);
-  assert.ok(!glued.some((line) => PLACEHOLDER.test(line)), "an unbreakable overlong run falls back intact");
+test("inline formulas keep their grid in nested lists", (t) => {
+  const { markdown } = formulas(t);
   const nested = markdown("- Item\n  - Inline $E=mc^2$ keeps its complete grid.").render(24);
   assert.ok(nested.every((line) => tui.visibleWidth(line) <= 24));
   assert.ok(nested.some((line) => PLACEHOLDER.test(line)));

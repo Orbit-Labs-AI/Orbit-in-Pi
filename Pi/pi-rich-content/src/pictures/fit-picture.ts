@@ -1,12 +1,18 @@
-import { resizeImage } from "@earendil-works/pi-coding-agent";
 import { getImageDimensions } from "@earendil-works/pi-tui";
 import { detectImageMime, PictureProblem } from "./assets.ts";
-import { boundedRaster, RASTER_LIMITS } from "./raster.mjs";
+import { boundedRaster, RASTER_LIMITS, PHOTO_LIMITS } from "./raster.mjs";
 
 export const PICTURE_BYTES = 32 * 1024 * 1024;
-const PICTURE_PIXELS = 50_000_000; // 200 MB of decoded RGBA.
+const PICTURE_PIXELS = PHOTO_LIMITS.pixels;
 /** Every format tells its size within its first bytes; a JPEG may have a profile before it. */
 const HEADER_BYTES = 2 * 1024 * 1024;
+
+/** Pi decodes all the base64 passed to it, even for a PNG whose size occupies eight bytes. */
+export function imageSize(data: string, mime: string) {
+  const size = getImageDimensions(data.slice(0, mime === "image/jpeg" ? 65536 : 96), mime);
+  if (size || mime !== "image/jpeg" || data.length <= 65536) return size ?? undefined;
+  return getImageDimensions(data.slice(0, 4 * Math.ceil(HEADER_BYTES / 3)), mime) ?? undefined;
+}
 
 function fittedSize(width: number, height: number): { maxWidth: number; maxHeight: number } {
   const { side, pixels } = RASTER_LIMITS,
@@ -35,6 +41,7 @@ export async function fitPicture(
   }
   // Asking for one pixel less forces Pi to re-encode an otherwise small but unsuitable image.
   const { maxWidth, maxHeight } = fittedSize(widthPx, heightPx);
+  const { resizeImage } = await import("@earendil-works/pi-coding-agent");
   const fitted = await resizeImage(bytes, mime, {
     maxWidth: Math.min(maxWidth, Math.max(1, widthPx - 1)),
     maxHeight,

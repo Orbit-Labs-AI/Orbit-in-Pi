@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename } from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import * as tui from "@earendil-works/pi-tui";
@@ -9,22 +10,25 @@ import { formatBytes } from "../kit/text.ts";
 import { splitReferences } from "../messages/chips.ts";
 import { textOf, type Content } from "../messages/content.ts";
 import { detectImageMime } from "../pictures/assets.ts";
+import { photoStamp, type PhotoFile } from "../pictures/photo.ts";
+import { PHOTO_LIMITS } from "../pictures/raster.mjs";
 import { collectVisuals } from "../pictures/visuals.ts";
+import { repliedIn, withoutPassages, type Replied } from "../replies/replied.ts";
 
 interface Item {
   /** The same however far the session grows, so the viewer finds its place again. */
   readonly key: string;
   readonly title: string;
 }
-export interface PictureItem extends Item {
+interface Picture extends Item {
   readonly kind: "picture";
-  readonly data: string;
-  readonly mimeType: string;
   readonly path?: string;
   readonly detail?: string;
   /** The user attached it: it opens beside the chat like every other attachment. */
   readonly attached?: boolean;
 }
+type InlinePicture = Picture & { readonly data: string; readonly mimeType: string };
+export type PictureItem = InlinePicture | (Picture & PhotoFile);
 interface DiagramItem extends Item {
   readonly kind: "diagram";
   readonly source: string;
@@ -49,9 +53,7 @@ export interface CardItem extends Item {
 }
 export type MediaItem = PictureItem | DiagramItem | LinkItem | PageItem | CardItem;
 
-const MAX_PICTURE_BYTES = 64 * 1024 * 1024;
-
-/** The item for a file, or one that says why there is no preview. A picture is read by `fileItem`. */
+/** The item for a file, or one that says why there is no preview. */
 export function documentItem(path: string, title = displayName(path), key = `page:${path}`): PageItem | CardItem {
   const type = fileType(path);
   if (type?.reader) return { kind: "page", key, title, path, pictures: [] };
@@ -61,21 +63,28 @@ export function documentItem(path: string, title = displayName(path), key = `pag
 
 export async function fileItem(path: string): Promise<MediaItem> {
   if (fileType(path)?.reader !== "picture") return documentItem(path);
-  const { size } = await stat(path);
-  const bytes = size <= MAX_PICTURE_BYTES ? await readFile(path) : Buffer.alloc(0);
-  const format = detectImageMime(bytes);
-  // Named like a picture, but none the terminal draws: the browser may know more.
-  if (!format) return documentItem(path);
-  return {
-    kind: "picture",
-    key: `file:${path}`,
-    title: displayName(path),
-    path,
-    data: bytes.toString("base64"),
-    mimeType: `image/${format}`,
-    detail: `${formatBytes(size)} · ${displayPath(path)}`,
-    attached: true,
-  };
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    const { size } = info;
+    if (!info.isFile() || size > PHOTO_LIMITS.bytes) return documentItem(path);
+    const { buffer } = await file.read(Buffer.alloc(12), 0, 12, 0);
+    const format = detectImageMime(buffer);
+    if (!format) return documentItem(path);
+    return {
+      kind: "picture",
+      key: `file:${path}`,
+      title: displayName(path),
+      path,
+      file: path,
+      stamp: photoStamp(info),
+      mimeType: `image/${format}`,
+      detail: `${formatBytes(size)} · ${displayPath(path)}`,
+      attached: true,
+    };
+  } finally {
+    await file.close();
+  }
 }
 
 /** Codemode names the file it saved a picture to, and read the file it showed, in the text before the picture. */
@@ -86,9 +95,9 @@ const TEMPORARY = /^pi-(?:codemode|clipboard)-[0-9a-f-]{8,}\./i;
 const MAY_HOLD_VISUALS = /!\[|<img\b|mermaid/i;
 
 /** The pictures among a message's content, each named by `title` unless the text before it names a file. */
-function pictures(id: string, content: Content, title: (index: number) => string, attached = false): PictureItem[] {
+function pictures(id: string, content: Content, title: (index: number) => string, attached = false): InlinePicture[] {
   if (typeof content === "string") return [];
-  const found: PictureItem[] = [];
+  const found: InlinePicture[] = [];
   let before = "";
   for (const block of content) {
     if (block.type === "text") before = block.text ?? "";
@@ -126,20 +135,21 @@ function artifactOf(id: string, details: unknown, content: Content): PageItem | 
 }
 
 /** The pictures and files the user attached to a message, under the numbers of their chips. */
-function attachedMedia(id: string, content: Content): MediaItem[] {
+function attachedMedia(id: string, content: Content, replied: Replied | undefined): MediaItem[] {
   const { body, references } = splitReferences(textOf(content));
-  const chips = [...body.matchAll(/\[Image #\d+\]/g)].map(([chip]) => chip);
+  // A passage the user answers to may name pictures of its own.
+  const chips = [...withoutPassages(body, replied).matchAll(/\[Image #\d+\]/g)].map(([chip]) => chip);
   return [
     ...pictures(id, content, (index) => chips[index] ?? `[Image #${index + 1}]`, true),
     ...references.filter(({ kind }) => kind !== "image").map(({ path }) => documentItem(path)),
   ];
 }
 
-function entryMedia(entry: SessionEntry): MediaItem[] {
+function entryMedia(entry: SessionEntry, replied: Replied | undefined): MediaItem[] {
   if (entry.type === "custom_message") return pictures(entry.id, entry.content, () => entry.customType);
   if (entry.type !== "message") return [];
   const { message } = entry;
-  if (message.role === "user") return attachedMedia(entry.id, message.content);
+  if (message.role === "user") return attachedMedia(entry.id, message.content, replied);
   if (message.role === "assistant")
     return message.content.flatMap((block, index) =>
       block.type === "text" ? markdownMedia(`${entry.id}:${index}`, block.text) : [],
@@ -153,7 +163,9 @@ function entryMedia(entry: SessionEntry): MediaItem[] {
 /** Everything the session has shown, in order. An artifact stands once, where it was shown last. */
 export function sessionMedia(entries: readonly SessionEntry[]): MediaItem[] {
   const items = new Map<string, MediaItem>();
-  for (const item of entries.flatMap(entryMedia)) {
+  const known = new Map(entries.map((entry) => [entry.id, entry]));
+  const session = { getEntry: (id: string) => known.get(id) };
+  for (const item of entries.flatMap((entry) => entryMedia(entry, repliedIn(session, entry)))) {
     const earlier = items.get(item.key);
     items.delete(item.key);
     const again = item.kind === "page" && earlier?.kind === "page";

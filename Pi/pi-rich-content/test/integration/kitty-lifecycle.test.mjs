@@ -4,9 +4,9 @@ import { test } from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
-import { typesetCells } from "../../src/pictures/math-worker.mjs";
+import { typesetCells } from "../../src/pictures/math-typeset.mjs";
 import { KittyTransport } from "../../src/terminal/kitty.ts";
-import { tui, piVersion, plainTheme } from "../support/host.mjs";
+import { sdk, tui, piVersion, plainTheme } from "../support/host.mjs";
 import { terminal as emulator, TerminalImages, writeTerminal } from "../support/terminal.mjs";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -85,6 +85,31 @@ for (const transition of ["renew", "move"])
     assert.equal(a.held.size + b.held.size, 0);
   });
 
+test("one resize without a terminal clear retires obsolete widths but never reuploads a reused picture", async (t) => {
+  const images = new TerminalImages();
+  const writes = [];
+  const transport = new KittyTransport({
+    enabled: () => true,
+    write: (value) => {
+      writes.push(value);
+      images.write(value);
+    },
+  });
+  t.after(() => transport.dispose());
+  for (const id of [1, 2]) transport.transmit(id, PNG, 10, 1);
+  await settle();
+  writes.length = 0;
+  transport.renew();
+  transport.placed(1);
+  transport.transmit(3, PNG, 8, 1);
+  assert.deepEqual([...images.held], [1, 2], "the old frame stays intact during layout");
+  await settle();
+  assert.deepEqual([...images.held], [1, 3]);
+  assert.equal(transport.status().images, 2);
+  assert.equal(transport.status().bytes, PNG.length * 2);
+  assert.equal(writes.filter((s) => s.includes("a=T")).length, 1);
+});
+
 test("reset before a queued flush cannot strand the replacement", async () => {
   const writes = [];
   const transport = new KittyTransport({ enabled: () => true, write: (text) => writes.push(text) });
@@ -104,6 +129,34 @@ function pngOf(width, height) {
   bytes.writeUInt32BE(height, 20);
   return bytes.toString("base64");
 }
+
+test("layers share terminal pixels and release their share on detach without forgetting offscreen data", async (t) => {
+  const terminal = new TerminalImages();
+  const sink = { write: (text) => terminal.write(text) };
+  const layer = () => {
+    const transport = new KittyTransport({ enabled: () => true });
+    transport.attach(sink);
+    t.after(() => transport.dispose());
+    return transport;
+  };
+  const math = layer(),
+    drawings = layer();
+  const fill = async (transport, from, count) => {
+    for (let n = 0; n < count; n++) transport.transmit(from + n, pngOf(2000, 2000), 10, 2);
+    await settle();
+  };
+  await fill(math, 1, 12);
+  assert.equal(math.status().sent, 12, "one busy layer can use more than half the screen");
+  await fill(drawings, 20, 6);
+  assert.ok(drawings.status().sent > 0 && drawings.status().sent <= 4, "the second layer makes room before upload");
+  assert.ok(terminal.held.size <= 16);
+  assert.equal(math.status().sent, 12, "transient layers cannot retire the transcript");
+  math.detach();
+  assert.equal(math.status().images, 12);
+  await fill(drawings, 30, 8);
+  assert.ok(drawings.status().sent >= 8, "the released pixels are available to the remaining layer");
+  assert.equal(terminal.held.size, drawings.status().sent);
+});
 
 /** A session of answers with this many formulas each, on a real host whose terminal keeps its images. */
 function session(t, { fullscreen, image, size = [80, 24], deferred = false }) {
@@ -167,6 +220,11 @@ function session(t, { fullscreen, image, size = [80, 24], deferred = false }) {
     host.renderNow();
     await settle();
   };
+  const add = (text, theme) => {
+    answers.push(new tui.Markdown(text, 0, 0, theme));
+    content.addChild(answers.at(-1));
+    return show();
+  };
   return {
     terminal,
     images,
@@ -174,21 +232,14 @@ function session(t, { fullscreen, image, size = [80, 24], deferred = false }) {
     adapter,
     view,
     answers,
+    add,
     show,
     get requests() {
       return requests;
     },
     answer(formulas) {
-      answers.push(
-        new tui.Markdown(
-          Array.from({ length: formulas }, (_, i) => `$x_{${answers.length},${i}}$`).join(" "),
-          0,
-          0,
-          plainTheme,
-        ),
-      );
-      content.addChild(answers.at(-1));
-      return show();
+      const sources = Array.from({ length: formulas }, (_, i) => `$x_{${answers.length},${i}}$`);
+      return add(sources.join(" "), plainTheme);
     },
   };
 }
@@ -232,6 +283,13 @@ for (const [name, image, rounds] of [
     assert.ok(s.images.peak <= 1024 + 400, `the terminal held ${s.images.peak} images at once`);
   });
 }
+
+test("fullscreen: a formula right behind the color of a quote, a heading or a link has its image", async (t) => {
+  const s = session(t, { fullscreen: true, image: pngOf(72, 36) });
+  sdk.initTheme("dark", false);
+  await s.add("> $q$ quoted\n\n### $h$ heading\n\n**[$l$ link](https://example.com)**", sdk.getMarkdownTheme());
+  assert.deepEqual(s.images.missing(s.host.getScreenLines()), { shown: 3, missing: 0 });
+});
 
 test("regular mode: new formulas are typeset and the oldest turn into text, never into empty cells", async (t) => {
   const s = session(t, { fullscreen: false, image: pngOf(72, 36) });

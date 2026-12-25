@@ -9,30 +9,32 @@ import { packageRoot } from "../runtime.mjs";
 const unpacked = new Map();
 
 /** A tool as npm installs it: packed, unpacked under node_modules, with this checkout's dependencies. Once per process. */
-export function packedTool(toolDir) {
+export function packedPackage(toolDir) {
   const known = unpacked.get(toolDir);
   if (known) return known;
   const { name } = JSON.parse(readFileSync(join(toolDir, "package.json"), "utf8"));
   const base = realpathSync(mkdtempSync(join(tmpdir(), "orbit-packed-")));
   process.once("exit", () => rmSync(base, { recursive: true, force: true }));
-  const { filename } = npmPack(toolDir, { destination: base });
+  const entry = npmPack(toolDir, { destination: base });
   const target = join(base, "node_modules", ...name.split("/"));
   mkdirSync(target, { recursive: true });
-  execFileSync("tar", ["-xzf", join(base, filename), "--strip-components=1", "-C", target]);
+  execFileSync("tar", ["-xzf", join(base, entry.filename), "--strip-components=1", "-C", target]);
   const pkg = JSON.parse(readFileSync(join(target, "package.json"), "utf8"));
   for (const name of Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies })) {
     if (HOST_PACKAGES.includes(name)) continue;
     const path = join(target, "node_modules", name);
-    let installed;
-    try {
-      installed = packageRoot(realpathSync(toolDir), name);
-    } catch (error) {
-      if (pkg.optionalDependencies?.[name] || pkg.peerDependenciesMeta?.[name]?.optional) continue;
-      throw error;
-    }
+    const installed = packageRoot(realpathSync(toolDir), name, {
+      optional: Boolean(pkg.optionalDependencies?.[name] || pkg.peerDependenciesMeta?.[name]?.optional),
+    });
+    if (!installed) continue;
     mkdirSync(dirname(path), { recursive: true });
     symlinkSync(installed, path, "dir");
   }
-  unpacked.set(toolDir, target);
-  return target;
+  const packed = { root: target, entry };
+  unpacked.set(toolDir, packed);
+  return packed;
+}
+
+export function packedTool(toolDir) {
+  return packedPackage(toolDir).root;
 }

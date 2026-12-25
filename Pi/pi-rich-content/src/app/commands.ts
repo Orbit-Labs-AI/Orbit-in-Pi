@@ -100,6 +100,12 @@ export function richCommands(host: CommandHost): Subcommand[] {
       true,
     ),
     inSession("source", "The last answer as Markdown", (session, _argument, ctx) => session.answers.source(ctx)),
+    inSession("reply", "Reply to selected text, or pick the clipboard or a part of the last answer", (session) =>
+      session.replies.reply(),
+    ),
+    inSession("aside", "Ask about a passage in a side conversation, or take its answer back from one", (session) =>
+      session.replies.aside(),
+    ),
     ...(["preview", "export"] as const).map((name) =>
       inSession(
         name,

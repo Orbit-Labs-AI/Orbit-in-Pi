@@ -6,12 +6,15 @@ import { TEMP_PREFIX } from "../identity.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The purposes are spelled out in the visual worker too, which cannot import this. */
-const NAME = new RegExp(`^${TEMP_PREFIX}-(?:preview|visual|page)-[A-Za-z0-9]+$`);
+const NAME = new RegExp(`^${TEMP_PREFIX}-(?:preview|visual|page|viewer)-[A-Za-z0-9]+$`);
 const OWNER_MARKER = ".owner-pid";
+// macOS Unix socket addresses have room for 103 bytes, including the temporary name and /v.
+const socketBase = (temp: string): string => (Buffer.byteLength(temp) < 78 ? temp : "/tmp");
 
 /** A private folder that another Pi's start and uninstall leave alone while this process lives. */
-export async function ownedFolder(purpose: "preview" | "page"): Promise<string> {
-  const folder = await mkdtemp(join(tmpdir(), `${TEMP_PREFIX}-${purpose}-`));
+export async function ownedFolder(purpose: "preview" | "page" | "viewer"): Promise<string> {
+  const parent = purpose === "viewer" ? socketBase(tmpdir()) : tmpdir();
+  const folder = await mkdtemp(join(parent, `${TEMP_PREFIX}-${purpose}-`));
   await writeFile(join(folder, OWNER_MARKER), `${process.pid}\n`, { mode: 0o600 });
   return folder;
 }
@@ -52,10 +55,15 @@ export function abandonedFolders(temp = tmpdir(), olderThanMs = 0, now = Date.no
   } catch {
     return [];
   }
-  return names
+  const local = names
     .filter((name) => NAME.test(name))
     .map((name) => join(temp, name))
     .filter((folder) => isAbandoned(folder, olderThanMs, now));
+  const base = socketBase(temp);
+  if (base === temp || temp !== tmpdir()) return local;
+  return local.concat(
+    abandonedFolders(base, olderThanMs, now).filter((path) => path.startsWith(join(base, TEMP_PREFIX + "-viewer-"))),
+  );
 }
 
 /** Removes what crashed sessions left behind; a running one deletes its own folders. */

@@ -3,7 +3,17 @@ import { displayName } from "../files/names.ts";
 import { fileType, namedType, readHead } from "../files/types.ts";
 import { chipsIn, chipText, referenceLine, renumber, uniqueChips, type Chip } from "../messages/chips.ts";
 import { detectImageMime } from "../pictures/assets.ts";
-import { isImage, type Attachment, type ImageAttachment, type ImageDimensions } from "./attachment.ts";
+import { passageText, type Quote } from "../replies/quote.ts";
+import {
+  isFile,
+  isImage,
+  isReply,
+  type Attachment,
+  type FileAttachment,
+  type ImageAttachment,
+  type ImageDimensions,
+  type ReplyAttachment,
+} from "./attachment.ts";
 import { pastedPaths, takesChips } from "./paste.ts";
 
 const MAX_ITEMS = 32;
@@ -28,6 +38,13 @@ export interface Kept {
   readonly item: Attachment;
   /** The text it was submitted with, until that reaches the chat: Pi may hold prompts in a queue. */
   sent?: string;
+  prompt?: string;
+}
+
+/** Whether a message brought an attachment to the model. */
+function isInside(item: Attachment, text: string, images: readonly string[]): boolean {
+  if (isImage(item)) return images.includes(item.base64);
+  return text.includes(isReply(item) ? passageText(item.id, item.quote) : referenceLine(item));
 }
 
 /**
@@ -52,9 +69,9 @@ export class AttachmentStore {
   }
 
   stats(): { images: number; files: number; bytes: number } {
-    const items = this.#items;
-    const images = items.filter(isImage).length;
-    return { images, files: items.length - images, bytes: this.#bytes };
+    const files = this.#items.filter(isFile);
+    const images = files.filter(isImage).length;
+    return { images, files: files.length - images, bytes: this.#bytes };
   }
 
   readonly knows = ({ kind, id }: Chip): boolean => this.#kept.get(id)?.item.kind === kind;
@@ -85,7 +102,11 @@ export class AttachmentStore {
     return item && isImage(item) ? this.#add({ ...item, mentioned: mentioned || undefined }, draft) : undefined;
   }
 
-  describe(path: string, id: number): Attachment | undefined {
+  addReply(quote: Quote, draft: string): ReplyAttachment {
+    return this.#add({ id: 0, kind: "reply", quote }, draft);
+  }
+
+  describe(path: string, id: number): ImageAttachment | FileAttachment | undefined {
     const item = this.#read(path);
     return item && { ...item, id, ...(isImage(item) ? { mentioned: true } : {}) };
   }
@@ -122,13 +143,23 @@ export class AttachmentStore {
   }
 
   /** These go out with a text, and stay until it is in the chat. */
-  submit(items: readonly Attachment[], text: string): void {
-    for (const kept of this.#kept.values()) if (items.includes(kept.item)) kept.sent = text;
+  submit(items: readonly Attachment[], text: string, prompt?: string): void {
+    for (const kept of this.#kept.values())
+      if (items.includes(kept.item)) {
+        kept.sent = text;
+        if (prompt !== undefined && isReply(kept.item)) kept.prompt = prompt;
+      }
   }
 
-  /** Pi put a queued prompt back into the editor: its attachments belong to a draft again. */
-  takeBack(items: readonly Attachment[]): void {
-    for (const kept of this.#kept.values()) if (items.includes(kept.item)) delete kept.sent;
+  /** Pi put queued prompts back into the editor: their attachments belong to a draft again. Returns what was sent. */
+  takeBack(items: readonly Attachment[]): string[] {
+    const back = [...this.#kept.values()].filter(({ item }) => items.includes(item));
+    const texts = new Set(back.flatMap(({ sent }) => sent ?? []));
+    for (const kept of back) {
+      delete kept.sent;
+      delete kept.prompt;
+    }
+    return [...texts];
   }
 
   /**
@@ -141,13 +172,19 @@ export class AttachmentStore {
   }
 
   /** A message reached the chat, and what came with it goes. */
-  delivered(text: string, images: readonly string[]): void {
-    const active = new Set(this.active(text));
-    for (const [id, { item, sent }] of this.#kept) {
-      if (sent === undefined || !active.has(item)) continue;
-      const inside = isImage(item) ? images.includes(item.base64) : text.includes(referenceLine(item));
-      if (inside || sent.trim() === text.trim()) this.#kept.delete(id);
+  delivered(text: string, images: readonly string[]) {
+    const quotes = new Map<number, Quote>();
+    let prompt;
+    for (const item of this.active(text)) {
+      const kept = this.#kept.get(item.id);
+      if (!kept?.sent || !(isInside(item, text, images) || kept.sent.trim() === text.trim())) continue;
+      if (isReply(item) && kept.prompt !== undefined && (text === kept.sent || text.startsWith(kept.sent + "\n"))) {
+        prompt = kept.prompt;
+        quotes.set(item.id, item.quote);
+      }
+      this.#kept.delete(item.id);
     }
+    return prompt === undefined ? undefined : { prompt, quotes };
   }
 
   remove(items: readonly Attachment[]): void {
@@ -175,7 +212,7 @@ export class AttachmentStore {
   }
 
   /** The number is given when it is added. */
-  #read(path: string): Attachment | undefined {
+  #read(path: string): ImageAttachment | FileAttachment | undefined {
     const type = fileType(path);
     if (!type) return undefined;
     const base = { id: 0, path, name: displayName(path) };

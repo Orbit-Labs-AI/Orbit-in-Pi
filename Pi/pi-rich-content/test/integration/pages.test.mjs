@@ -261,6 +261,23 @@ test("a page saves a file only after a click, and never over one that is there",
   );
 });
 
+test("a file asked for right before the page was put away is saved when it is back", async (t) => {
+  const f = fixture(t);
+  const page = await f.open(
+    "export.html",
+    `<!doctype html><button style="position:fixed;left:0;top:0;width:200px;height:40px" onclick="setTimeout(save, 400)">Export</button>
+    <script>const save = () => { const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob(['rows'])); link.download = 'rows.txt'; link.click(); };</script>`,
+  );
+  f.browser.use(page.file, true);
+  await page.show(VIEW, () => 0);
+  await f.click(page, 100, 20);
+  await page.hide();
+  assert.deepEqual(f.log, []);
+  await page.show(VIEW, () => 0);
+  await until(() => f.log.length, "the export");
+  assert.deepEqual(f.log, [["saved", join(f.directory, "rows.txt")]]);
+});
+
 test("one click is good for one message, one address and one file, however long the page keeps trying", async (t) => {
   const f = fixture(t);
   const page = await f.open(
@@ -280,6 +297,8 @@ test("one click is good for one message, one address and one file, however long 
       async () => (await f.text(page)).split("finished").length === clicks * 2 + 1,
       "both repeat timers to finish",
     );
+    // The document finishing its timers does not mean Chrome has delivered the download or macOS has marked it.
+    await until(() => f.log.filter(([kind]) => kind === "saved").length >= clicks, "the allowed download has finished");
     assert.equal(page.question, undefined, "and only about one");
     for (const kind of ["send", "open", "saved"])
       assert.equal(f.log.filter(([name]) => name === kind).length, clicks, `${kind} after ${clicks}`);
@@ -400,7 +419,6 @@ test("nothing a page names or does can end Pi or hold the page up", async (t) =>
   });
   writeFileSync(join(f.directory, "100%.png"), PIXEL);
   truncateSync(f.write("large.csv", ""), 65 * 1024 * 1024);
-  const start = performance.now();
   const page = await f.open(
     "odd.html",
     `<!doctype html><style>body{margin:0}</style><button style="position:fixed;left:0;top:0;width:200px;height:40px" onclick="artifact.send('x')">Send</button><p id=out></p>
@@ -409,9 +427,11 @@ test("nothing a page names or does can end Pi or hold the page up", async (t) =>
   );
   await f.click(page, 100, 20);
   await until(() => throws, "the stale context to fail");
-  assert.ok(throws);
-  assert.ok(performance.now() - start < 4000, "no request is left without an answer");
-  assert.match(await f.text(page), /shown; 500;|500; shown;/);
+  await until(
+    async () => /shown; 500;|500; shown;/.test(await f.text(page)),
+    "both image and fetch received an answer",
+  );
+  assert.ok(!page.problems.some((problem) => problem.includes("Still loading")));
   for (const problem of [
     /^Error: odd \(100%:1:\d+\)$/,
     /^Not found: %zz\/50%\.png$/,

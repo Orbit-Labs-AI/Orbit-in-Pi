@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { MERMAID_LIMITS, drawDiagram, layoutDiagram, loadMermaid, safeMermaidSource } from "./mermaid-page.mjs";
+import { MERMAID_LIMITS, drawDiagram, layoutDiagram, safeMermaidSource } from "./mermaid-page.mjs";
 export { safeMermaidSource };
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "puppeteer-core";
 import { ByteCache } from "../files/byte-cache.mjs";
-import { DENIED_PERMISSIONS, discoverBrowser } from "../host/browser-path.mjs";
+import { discoverBrowser, privateChrome } from "../host/browser-path.mjs";
+import { DevTools } from "../host/devtools.mjs";
+import { DrawingPage } from "./drawing-page.mjs";
 import { cameraGeometry } from "./visual-geometry.mjs";
 import { authorizedRaster, frameFromPng, visualRequest, VISUAL_ERROR } from "./visual-raster.mjs";
 
@@ -25,7 +26,6 @@ const fail = (cause) => {
   throw new Error(VISUAL_ERROR, { cause });
 };
 const boundedMs = (value, maximum) => (Number.isFinite(value) ? Math.max(1, Math.min(maximum, value)) : maximum);
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function deadline(promise, ms) {
   let timer;
   try {
@@ -40,80 +40,16 @@ async function deadline(promise, ms) {
   }
 }
 
-/** The pipe transport has no listening socket and never exposes a DevTools URL. */
-class ChromePipe {
-  onmessage = undefined;
-  onclose = undefined;
-  closed = false;
-  constructor(child) {
-    this.input = child.stdio[3];
-    this.output = child.stdio[4];
-    this.parts = [];
-    this.bytes = 0;
-    this.output.on("data", (chunk) => {
-      let start = 0;
-      while (start < chunk.length) {
-        const end = chunk.indexOf(0, start);
-        const part = chunk.subarray(start, end < 0 ? chunk.length : end);
-        this.bytes += part.length;
-        if (this.bytes > BROWSER_LIMITS.pipeBytes) {
-          this.close();
-          return;
-        }
-        this.parts.push(part);
-        if (end < 0) break;
-        const message = Buffer.concat(this.parts, this.bytes).toString("utf8");
-        this.parts = [];
-        this.bytes = 0;
-        this.onmessage?.(message);
-        start = end + 1;
-      }
-    });
-    this.input.on("error", () => this.close());
-    this.output.on("error", () => this.close());
-    this.output.on("close", () => this.close());
-  }
-  send(message) {
-    if (this.closed || this.input.writableLength + Buffer.byteLength(message) + 1 > BROWSER_LIMITS.pipeBytes) fail();
-    this.input.write(message + "\0");
-  }
-  close() {
-    if (this.closed) return;
-    this.closed = true;
-    this.parts = [];
-    this.bytes = 0;
-    this.input.destroy();
-    this.output.destroy();
-    this.onclose?.();
-  }
-}
-
 /** No --no-sandbox or --disable-setuid-sandbox; every network path resolves nowhere. */
 function chromeArguments(profile) {
   return [
     "--headless=new",
-    "--remote-debugging-pipe",
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--disable-sync",
-    "--disable-default-apps",
-    "--disable-domain-reliability",
-    "--disable-breakpad",
-    "--disable-crash-reporter",
-    "--metrics-recording-only",
-    "--no-pings",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--disable-features=MediaRouter,OptimizationHints,Translate",
+    ...privateChrome(profile),
     "--host-resolver-rules=MAP * ~NOTFOUND",
     "--proxy-server=direct://",
     "--proxy-bypass-list=*",
     "--js-flags=--max-old-space-size=256",
-    "about:blank",
+    "--no-startup-window",
   ];
 }
 
@@ -134,7 +70,7 @@ export class VisualBrowser {
   }
   status() {
     return {
-      running: Boolean(this.browser),
+      running: this.browser?.running ?? false,
       busy: this.busy,
       disposed: this.disposed,
       layouts: this.layouts.size,
@@ -149,7 +85,7 @@ export class VisualBrowser {
   async launch() {
     if (this.closing) await this.closing;
     if (this.disposed) fail();
-    if (this.browser?.connected) return;
+    if (this.browser?.running) return;
     if (this.child) await this.closeBrowser();
     if (this.disposed) fail();
     this.cancelled = false;
@@ -169,9 +105,10 @@ export class VisualBrowser {
     // The parent must identify the child before any wait for Chrome can hang.
     await this.options.onBrowser?.({ pid: child.pid, profile });
     if (this.disposed || this.cancelled || child.exitCode !== null || child.signalCode !== null) fail();
-    await this.connectBrowser(child);
-    await this.openPage();
-    await loadMermaid(this.page, this.options.mermaid);
+    const browser = this.browser;
+    const page = await DrawingPage.open(browser, () => this.denied++);
+    if (browser !== this.browser || this.cancelled || this.disposed) fail();
+    this.page = page;
   }
   async privateProfile() {
     const profile = await mkdtemp(join(tmpdir(), "pi-rich-visual-"));
@@ -194,63 +131,14 @@ export class VisualBrowser {
     });
     this.child = child;
     this.starts++;
-    child.on("error", () => {});
-    this.exited = new Promise((resolve) => {
-      child.once("exit", resolve);
-      child.once("error", resolve);
-    });
-    this.exited.then(() => {
+    this.browser = new DevTools(child, { timeoutMs: this.renderMs, maxBytes: BROWSER_LIMITS.pipeBytes });
+    this.browser.exited.then(() => {
       // Unexpected exits also remove their private profile. Normal close owns
       // the same idempotent cleanup, and a replacement waits for that barrier.
       if (this.child === child && !this.closing) void this.closeBrowser();
     });
     if (!child.pid) fail();
     return child;
-  }
-  async connectBrowser(child) {
-    this.transport = new ChromePipe(child);
-    const browser = await connect({
-      transport: this.transport,
-      protocolTimeout: this.renderMs,
-      defaultViewport: { width: 1024, height: 768, deviceScaleFactor: 1 },
-    });
-    if (this.disposed || this.cancelled) {
-      await browser.close().catch(() => {});
-      fail();
-    }
-    this.browser = browser;
-    browser.on("disconnected", () => {
-      if (this.browser === browser && !this.closing) void this.closeBrowser();
-    });
-    this.context = await browser.createBrowserContext({ downloadBehavior: { policy: "deny" } });
-    await this.denyPermissions();
-  }
-  async denyPermissions() {
-    // A descriptor this Chrome does not know cannot be requested by a page either, so its rejection is ignored.
-    await Promise.allSettled(
-      DENIED_PERMISSIONS.map((permission) => this.context.setPermission("*", { permission, state: "denied" })),
-    );
-  }
-  async openPage() {
-    this.page = await this.context.newPage();
-    this.page.setDefaultTimeout(this.renderMs);
-    this.page.setDefaultNavigationTimeout(this.renderMs);
-    await this.page.setRequestInterception(true);
-    this.page.on("request", (request) => {
-      this.denied++;
-      void request.abort("blockedbyclient").catch(() => {});
-    });
-    this.page.on("dialog", (dialog) => {
-      void dialog.dismiss().catch(() => {});
-    });
-    this.page.on("popup", (popup) => {
-      void popup.close().catch(() => {});
-    });
-    const client = await this.page.createCDPSession();
-    await client.send("Network.enable");
-    await client.send("Network.setBlockedURLs", { urls: ["*"] });
-    await client.send("Page.setDownloadBehavior", { behavior: "deny" });
-    await client.detach();
   }
   async render(input) {
     const request = visualRequest(input);
@@ -269,8 +157,7 @@ export class VisualBrowser {
       );
     } catch (error) {
       this.cancelled = true;
-      // A parser/layout timeout must not leave script execution running behind
-      // another job. Close the browser, not merely the Puppeteer promise.
+      // A parser that timed out can still be running. Stop its browser before the next job.
       await this.closeBrowser();
       fail(["browser", "time"].includes(error?.cause) ? error.cause : undefined);
     } finally {
@@ -294,6 +181,7 @@ export class VisualBrowser {
     }
     this.typesets++;
     const page = this.page;
+    await page.ensureMermaid(this.options.mermaid);
     const layout = await layoutDiagram(page, request);
     if (page !== this.page) fail();
     if (this.cancelled || this.disposed) fail();
@@ -346,20 +234,22 @@ export class VisualBrowser {
         profile = this.profile;
       this.browser = undefined;
       this.page = undefined;
-      this.context = undefined;
-      if (browser)
-        await deadline(
-          browser.close().catch(() => {}),
-          this.closeMs,
-        ).catch(() => {});
-      if (child && child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-        await Promise.race([this.exited, wait(250)]);
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-        await deadline(this.exited, this.closeMs).catch(() => {});
+      if (browser) {
+        // Chrome can reply before it exits, or close the pipe without replying at all.
+        if (browser.running) void browser.call("Browser.close", {}, undefined, this.closeMs).catch(() => undefined);
+        const exited = (ms) =>
+          deadline(browser.exited, ms).then(
+            () => true,
+            () => false,
+          );
+        if (!(await exited(this.closeMs))) {
+          child.kill("SIGTERM");
+          if (!(await exited(250))) {
+            child.kill("SIGKILL");
+            await exited(this.closeMs);
+          }
+        }
       }
-      this.transport?.close();
-      this.transport = undefined;
       this.child = undefined;
       this.profile = undefined;
       if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => {});

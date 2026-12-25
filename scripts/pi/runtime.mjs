@@ -7,13 +7,13 @@ import { closure, ModuleGraph, isFile } from "./imports.mjs";
 const KIT = join("src", "kit");
 const inside = (root, file) => file.startsWith(root + sep);
 
-export function packageRoot(toolDir, name) {
+export function packageRoot(toolDir, name, { optional = false } = {}) {
   const resolve = createRequire(join(toolDir, "package.json")).resolve;
   const root = resolve
     .paths(name)
     ?.map((path) => join(path, name))
     .find((path) => existsSync(join(path, "package.json")));
-  if (!root) throw new Error(`${name} is not installed; run npm ci first.`);
+  if (!root && !optional) throw new Error(`${name} is not installed; run npm ci first.`);
   return root;
 }
 
@@ -34,12 +34,16 @@ export function listedFiles(toolDir, patterns) {
   return [...files];
 }
 
-function checkDependency(toolDir, manifest, specifier) {
-  if (isBuiltin(specifier)) return;
-  const name = specifier
+export function packageName(specifier) {
+  return specifier
     .split("/")
     .slice(0, specifier.startsWith("@") ? 2 : 1)
     .join("/");
+}
+
+function checkDependency(toolDir, manifest, specifier) {
+  if (isBuiltin(specifier)) return;
+  const name = packageName(specifier);
   if (HOST_PACKAGES.includes(name) && name !== "@types/node") return;
   if (
     ![manifest.dependencies, manifest.optionalDependencies, manifest.peerDependencies].some(

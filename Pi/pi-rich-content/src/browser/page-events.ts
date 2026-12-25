@@ -38,13 +38,15 @@ interface PageEventMap {
   "Page.frameAttached": { readonly frameId: string };
   "Page.frameDetached": { readonly frameId: string };
   "Page.frameStoppedLoading": { readonly frameId: string };
+  "Page.javascriptDialogClosed": object;
   "Page.javascriptDialogOpening": { readonly type: string; readonly message: string };
   "Page.fileChooserOpened": object;
-  "Runtime.bindingCalled": { readonly payload?: unknown };
+  "Runtime.bindingCalled": { readonly payload?: unknown; readonly name?: string };
   "Runtime.exceptionThrown": { readonly exceptionDetails: ExceptionDetails };
   "Runtime.consoleAPICalled": { readonly type: string; readonly args: readonly ConsoleValue[] };
   "Log.entryAdded": { readonly entry: LogEntry };
   "Inspector.targetCrashed": object;
+  "Inspector.detached": object;
   /** Of our own: the browser is gone, and every page with it. */
   "Browser.ended": object;
 }

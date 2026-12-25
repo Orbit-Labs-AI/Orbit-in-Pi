@@ -1,0 +1,1 @@
+var e=/* @__PURE__ */new WeakSet;function t(t){e.add(t)}function n(t){return e.has(t)}function r(e,t){let n=e=>{e.type==="table"&&(e.rowHeightRule=t)};for(let t of e.elements){n(t);for(let e of t.mathFallback?.elements??[])n(e)}}export{n,t as r,r as t};

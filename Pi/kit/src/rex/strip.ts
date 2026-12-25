@@ -7,6 +7,8 @@ import {
   isWide,
   presentBlocks,
   resizeBetween,
+  sideOf,
+  type Beside,
   type Placement,
   type SessionView,
 } from "./layout.ts";
@@ -31,10 +33,10 @@ function mutate<T>(job: () => Promise<T>): Promise<T> {
   return current?.active ? current.queue.run(job) : enqueue(job);
 }
 
-interface FirstPane {
-  readonly side: "right" | "left" | "below";
-  /** The pane's share of Pi's space, from 0 to 1. */
-  readonly share: number;
+/** How a pane was when it was taken out of the layout. */
+interface Detached {
+  readonly place: Beside | undefined;
+  readonly focused: boolean;
 }
 
 /** The share of Pi's space a first pane takes when nobody chose one. */
@@ -46,6 +48,7 @@ const DEFAULT_SHARE = 0.4;
  */
 export class SideStrip {
   readonly #rex: RexClient;
+  readonly #detached = new Set<string>();
 
   constructor(rex: RexClient) {
     this.#rex = rex;
@@ -85,23 +88,52 @@ export class SideStrip {
     return [...blocks];
   }
 
-  open(program: PaneProgram, first?: FirstPane): Promise<string> {
+  /** An empty strip needs no layout query: the split itself checks its anchor. */
+  open(program: PaneProgram | string, first?: Beside): Promise<string> {
     return mutate(async () => {
-      const view = await this.#rex.view();
-      const panes = this.#refresh(view);
-      const place = besidePanes(view, panes) ?? (await this.#besidePi(first));
-      const block = await this.#rex.open(place, program);
+      const view = registry().blocks.size ? await this.#rex.view() : undefined;
+      const panes = view ? this.#refresh(view) : [];
+      const place = (view && besidePanes(view, panes)) ?? (await this.#besidePi(first));
+      let block: string;
+      if (typeof program === "string") {
+        block = program;
+        if (!this.#detached.has(block)) throw new Error("Not a detached pane of this strip.");
+        // Unlike new_split, move_block accepts only a block as its anchor.
+        const { anchor, ...split } = place;
+        await this.#rex.call("session.move_block", {
+          block_id: block,
+          anchor_block_id: anchor.startsWith("split:") ? panes.at(-1) : anchor,
+          ...split,
+        });
+        this.#detached.delete(block);
+      } else block = await this.#rex.open(place, program);
       registry().blocks.add(block);
       if (panes.length) await this.#balance();
       return block;
     });
   }
 
+  /** Its program goes on. The user may have moved the pane, so where it stood is known only now. */
+  detach(block: string): Promise<Detached> {
+    return mutate(async () => {
+      if (!this.#rex.owns(block)) throw new Error("Not a pane of this strip.");
+      const view = await this.#rex.view();
+      await this.#rex.call("session.detach_block", { block_id: block });
+      registry().blocks.delete(block);
+      this.#detached.add(block);
+      await this.#balance();
+      const focused = view.windows.some((window) => window.focused_block_id === block);
+      return { place: sideOf(view, block, this.#rex.block), focused };
+    });
+  }
+
   close(block: string | undefined): Promise<boolean> {
     return mutate(async () => {
+      const detached = block && this.#detached.delete(block);
+      if (detached && block) registry().blocks.add(block);
       if (!this.#rex.owns(block)) return false;
       const closed = await this.#rex.close(block);
-      if (closed) registry().blocks.delete(block);
+      if (closed || detached) registry().blocks.delete(block);
       await this.#balance();
       return closed;
     });
@@ -121,10 +153,12 @@ export class SideStrip {
     });
   }
 
-  async #besidePi(first: FirstPane | undefined): Promise<Placement> {
-    const wide = first ? first.side !== "below" : isWide(await this.#rex.size().catch(() => ({})));
+  async #besidePi(first: Beside | undefined): Promise<Placement> {
+    const wide = first
+      ? first.side === "right" || first.side === "left"
+      : isWide(await this.#rex.size().catch(() => ({})));
     const share = first?.share ?? DEFAULT_SHARE;
-    const before = first?.side === "left";
+    const before = first?.side === "left" || first?.side === "above";
     return {
       anchor: this.#rex.block,
       direction: wide ? "horizontal" : "vertical",
@@ -135,6 +169,7 @@ export class SideStrip {
 
   /** Unequal panes are a blemish, not a failure. */
   async #balance(): Promise<void> {
+    if (!registry().blocks.size) return;
     try {
       const view = await this.#rex.view();
       for (const resize of equalize(view, this.#refresh(view))) await this.#rex.resize(resize);

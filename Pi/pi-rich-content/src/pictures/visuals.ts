@@ -5,8 +5,9 @@ import { codeFence } from "../files/code-fence.ts";
 import { ImageLayers, type ImageScope } from "../terminal/image-layers.ts";
 import { imageIdAt } from "../terminal/kitty.ts";
 import { insideDirectory, PictureProblem, readLocalFile } from "./assets.ts";
-import { DRAFT_READ_MS, DraftImages } from "./draft-images.ts";
+import { DRAFT_READ_MS } from "./draft-images.ts";
 import { PICTURE_BYTES, pictureUrl } from "./fit-picture.ts";
+import { readPictureFile, type ExactFile } from "./picture-file.ts";
 import { imageName, parseDraft } from "./references.ts";
 import { VisualCache } from "./visual-cache.ts";
 import { Drawings } from "./visual-drawings.ts";
@@ -311,30 +312,6 @@ export function createVisuals(tui: Tui, options: VisualsOptions): Visuals {
   return new Visuals(tui, options);
 }
 
-function waitForLoaderState(
-  loader: DraftImages,
-  href: string,
-  signal: AbortSignal,
-  setNotify: (cb: (() => void) | undefined) => void,
-): Promise<void> {
-  return new Promise<void>((resolve) => {
-    let timer: ReturnType<typeof setTimeout>;
-    const finish = () => {
-      clearTimeout(timer);
-      setNotify(undefined);
-      signal.removeEventListener("abort", finish);
-      resolve();
-    };
-    const check = () => {
-      if (loader.get(href)?.state !== "loading" || signal.aborted) finish();
-    };
-    setNotify(check);
-    timer = setTimeout(finish, DRAFT_READ_MS + 1000);
-    signal.addEventListener("abort", finish, { once: true });
-    check();
-  });
-}
-
 interface PictureRequest {
   cwd: string;
   signal: AbortSignal;
@@ -342,39 +319,26 @@ interface PictureRequest {
   allow(names: string[], signal: AbortSignal): Promise<boolean>;
 }
 
-/**
- * The picture a Markdown reference names, as a data URL; undefined when the look at it ended or was not allowed, and a
- * PictureProblem when it cannot be shown. Remote addresses are never fetched, and permission is for this one file and
- * this one look at it, never for its folder.
- */
-export async function loadPicture(tui: Tui, href: string, request: PictureRequest): Promise<string | undefined> {
+/** Only the exact file approved for this look. The viewer needs the original for a later 1:1 crop. */
+export async function readPicture(href: string, request: PictureRequest): Promise<Buffer | undefined> {
   const { cwd, signal } = request;
   const never = unreadable(href);
   if (never) throw new PictureProblem(never);
-  if (href.startsWith("data:")) return pictureUrl(Buffer.from(href.slice(href.indexOf(",") + 1), "base64"));
-  let notify: (() => void) | undefined;
-  const loader = new DraftImages({
-    cwd,
-    dimensions: (data, mime) => tui.getImageDimensions(data, mime) ?? undefined,
-    onChange: () => notify?.(),
-  });
-  const setNotify = (cb: (() => void) | undefined) => {
-    notify = cb;
+  if (signal.aborted) return;
+  if (href.startsWith("data:")) return Buffer.from(href.slice(href.indexOf(",") + 1), "base64");
+  const read = (expected?: ExactFile) => {
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(DRAFT_READ_MS)]);
+    return readPictureFile({ cwd, href, expected, signal: deadline, check: () => deadline.throwIfAborted() });
   };
-  try {
-    loader.update([href]);
-    await waitForLoaderState(loader, href, signal, setNotify);
-    if (signal.aborted) return undefined;
-    if (loader.get(href)?.state === "blocked") {
-      await loader.approve((names, approval) => request.allow(names, AbortSignal.any([signal, approval])));
-      await waitForLoaderState(loader, href, signal, setNotify);
-    }
-    const state = loader.get(href);
-    if (signal.aborted || state?.state === "blocked") return undefined;
-    if (state?.state !== "ready")
-      throw new PictureProblem((state?.state === "unavailable" && state.problem) || "it took too long to read");
-    return `data:${state.mime};base64,${state.data}`;
-  } finally {
-    loader.dispose();
+  let result = await read();
+  if ("file" in result) {
+    if (signal.aborted || !(await request.allow([result.file.target], signal)) || signal.aborted) return;
+    result = await read(result.file);
   }
+  return "bytes" in result && !signal.aborted ? result.bytes : undefined;
+}
+
+export async function loadPicture(href: string, request: PictureRequest): Promise<string | undefined> {
+  const bytes = await readPicture(href, request);
+  return bytes ? pictureUrl(bytes) : undefined;
 }

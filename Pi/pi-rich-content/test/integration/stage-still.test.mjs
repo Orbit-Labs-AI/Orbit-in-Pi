@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { createVisualPainter } from "../../src/pictures/visual-painter.ts";
 import { RenderedVisual } from "../../src/viewer/rendered-visual.ts";
 import { StillStage } from "../../src/viewer/stage-still.ts";
@@ -14,7 +15,6 @@ import {
   light,
   mouse,
   PLACEHOLDER,
-  settle,
   Terminal,
   uploads,
 } from "../support/viewer.mjs";
@@ -233,7 +233,7 @@ test("a refused upload becomes that preview, without asking again and again", as
 });
 
 /** A 200×100 picture on a stage of 40×10 cells of 8×16 pixels. */
-async function scaled(t, png = Promise.resolve(noisePng(200, 100).toString("base64"))) {
+async function scaled(t, png = noisePng(200, 100).toString("base64")) {
   capabilities(t);
   const terminal = new Terminal();
   let changes = 0;
@@ -244,11 +244,13 @@ async function scaled(t, png = Promise.resolve(noisePng(200, 100).toString("base
       changes++;
     },
   };
-  const stage = new StillStage(host, new TerminalPicture(host, terminal, png, (size) => `${size} · plan.png`));
+  const stage = new StillStage(
+    host,
+    new TerminalPicture(host, { terminal }, { data: png, mimeType: "image/png" }, (size) => `${size} · plan.png`),
+  );
   t.after(() => stage.dispose());
   assert.match(text(stage.render({ columns: 40, rows: 10 })), /Opening the picture/);
-  await settle();
-  assert.ok(changes > 0);
+  await until(() => changes > 0, "the complete upload is ready to place");
   const place = () => {
     const rows = stage.render({ columns: 40, rows: 10 }),
       row = rows.findIndex((line) => line.includes("\x1b_G"));
@@ -279,14 +281,14 @@ test("the terminal crops and scales a picture that is sent only once", async (t)
   const small = f.place();
   assert.deepEqual([small.w, small.h], [200, 100], "all of it");
   assert.ok(small.c < 40 && small.r < 10 && small.column > 0 && small.row > 0, "smaller, in the middle");
-  assert.equal(f.terminal.writes.length, 1);
+  assert.equal(f.terminal.writes.filter((row) => row.includes("a=t,")).length, 1);
   f.stage.dispose();
   assert.equal(deletions(f.terminal.writes).length, 1);
   assert.equal(uploads(f.terminal.writes).length, 0);
 });
 
 test("a picture keeps its proportions on any screen, however wide or tall", async (t) => {
-  const { stage } = await scaled(t, Promise.resolve(noisePng(200, 200).toString("base64")));
+  const { stage } = await scaled(t, noisePng(200, 200).toString("base64"));
   for (const area of [
     { columns: 160, rows: 60 },
     { columns: 320, rows: 84 },
@@ -301,17 +303,14 @@ test("a picture keeps its proportions on any screen, however wide or tall", asyn
 
 test("a picture that cannot be decoded says so", async (t) => {
   capabilities(t);
-  for (const decode of [
-    async () => undefined,
-    async () => {
-      throw new Error("decoder failed");
-    },
-    async () => "bm90IGEgcG5n",
-  ]) {
+  for (const data of ["", "bm90IGEgcG5n"]) {
     const terminal = new Terminal(),
       host = { tui, theme: () => dark, changed() {} };
-    const stage = new StillStage(host, new TerminalPicture(host, terminal, decode(), (size) => size));
-    await settle();
+    const stage = new StillStage(
+      host,
+      new TerminalPicture(host, { terminal }, { data, mimeType: "image/png" }, (size) => size),
+    );
+    await until(() => text(stage.render(AREA)).includes("cannot be decoded"), "the failed decode is reported");
     assert.match(text(stage.render(AREA)), /cannot be decoded/);
     assert.deepEqual(terminal.writes, []);
     stage.dispose();

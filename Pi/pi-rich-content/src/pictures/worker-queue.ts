@@ -1,28 +1,23 @@
 import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
-import { ByteCache, recordAttempt } from "../files/byte-cache.mjs";
+import { ByteCache } from "../files/byte-cache.mjs";
+import { RenderBacklog, type Budget, type Job, type Priority } from "./render-backlog.ts";
+import { renderBatch, resultsFor } from "./worker-messages.mjs";
 
-export interface Priority {
-  group?: string;
-  visible?: () => boolean;
-  idleOnly?: boolean;
-}
-interface Job<R> extends Priority {
+interface Batch<R> {
   id: number;
-  key: string;
-  bytes: number;
-  request: R;
+  jobs: Job<R>[];
+  foreground: boolean;
+  offset: number;
   started: number;
-  controller?: AbortController;
+  controller: AbortController;
 }
-
-interface Limits {
-  pendingJobs: number;
-  pendingBytes: number;
+interface Limits extends Budget {
   cacheEntries: number;
   cacheBytes: number;
-  attempts?: number;
   consecutiveTimeouts?: number;
+  idleMs?: number;
+  backfillMs?: number;
 }
 
 interface WorkerOptions {
@@ -31,7 +26,6 @@ interface WorkerOptions {
   onChange: () => void;
   now?: () => number;
   retireMs?: number;
-  replyType?: string;
 }
 
 export function deadline(value: number | undefined, max: number) {
@@ -50,38 +44,44 @@ const SHUTDOWN_MS = 4000;
 export abstract class WorkerQueue<R, V, Payload = R> {
   protected readonly limits: Limits;
   readonly #options: WorkerOptions;
-  readonly #queue: Job<R>[] = [];
-  readonly #pending = new Set<string>();
+  private readonly backlog: RenderBacklog<R>;
   protected readonly cache: ByteCache<V | null>;
   protected disposed = false;
   protected disabled = false;
   protected timeoutMs: number;
   protected worker?: Worker;
   protected retiring?: Promise<void>;
-  private active?: Job<R>;
-  private attempted = new Set<string>();
+  private active?: Batch<R>;
+  #idle?: NodeJS.Timeout;
+  #redraw?: NodeJS.Timeout;
+  #gathering = false;
+  /** Where the pictures belong that came since the last repaint. */
+  #unpainted: Job<R>["visible"][] = [];
+  #unpaintedBytes = 0;
   #timer?: ReturnType<typeof setTimeout>;
   #preparing?: Promise<void>;
   #cleanupError?: Error;
-  #foreground = 0;
-  private pendingBytes = 0;
   #nextId = 0;
   #completed = 0;
   #failures = 0;
   #workerStarts = 0;
   #lastJobMs?: number;
   #timeouts = 0;
-  #consecutiveTimeouts = 0;
+  #consecutiveInterruptions = 0;
 
   constructor(limits: Limits, options: WorkerOptions) {
     this.limits = limits;
     this.#options = options;
     this.timeoutMs = options.timeoutMs;
-    this.cache = new ByteCache(limits.cacheEntries, limits.cacheBytes);
+    this.backlog = new RenderBacklog(limits);
+    // A scheduled frame can arrive after eviction. Only a delivered picture (or a failure) may suppress another try.
+    this.cache = new ByteCache(limits.cacheEntries, limits.cacheBytes, (key, value) => {
+      if (value !== null) this.backlog.attempted.delete(key);
+    });
   }
 
   protected abstract prepare(request: R, signal: AbortSignal): Payload | Promise<Payload>;
-  protected abstract decode(request: R, reply: Record<string, unknown>): V | undefined;
+  protected abstract decode(request: R, result: unknown): V | undefined;
   protected abstract sizeOf(value: V): number;
   protected failed?(key: string, request: R, problem: unknown): void;
 
@@ -89,48 +89,54 @@ export abstract class WorkerQueue<R, V, Payload = R> {
     return this.#options.now?.() ?? performance.now();
   }
 
-  protected enqueue(request: R, key: string, bytes: number, priority: Priority = {}): void {
-    if (this.disabled || this.disposed || this.#pending.has(key) || this.attempted.has(key)) return;
-    if (priority.idleOnly && this.#pending.size) return;
-    const { pendingJobs, pendingBytes, attempts } = this.limits;
-    const at = priority.group ? this.#queue.findIndex((job) => job.group === priority.group) : -1;
-    const previous = this.#queue[at];
-    if (previous) {
-      this.#release(previous);
-      this.#queue.splice(at, 1);
-      this.attempted.delete(previous.key);
+  protected enqueue(request: R, key: string, bytes: number, priority: Priority = {}, work = 1): boolean {
+    if (this.disabled || this.disposed) return false;
+    const admission = this.backlog.add({ ...priority, key, bytes, request, work });
+    if (admission === "added" && !this.retiring) {
+      // Regular terminals report no visible rows. New work during a batch means a live stream, not static history.
+      if (this.active) this.active.foreground = true;
+      else this.#schedule();
     }
-    const full = () => this.#pending.size >= pendingJobs || this.pendingBytes + bytes > pendingBytes;
-    if (full() && priority.visible?.()) {
-      // Never displace the oldest waiter. A displaced row can ask again on the next completion.
-      const index = this.#queue.findLastIndex((job, i) => i > 0 && !job.visible?.());
-      const displaced = this.#queue[index];
-      if (displaced && this.pendingBytes - displaced.bytes + bytes <= pendingBytes) {
-        this.#release(displaced);
-        this.attempted.delete(displaced.key);
-        this.#queue.splice(index, 1);
-      }
-    }
-    if (full()) return;
-    if (attempts) recordAttempt(this.attempted, key, attempts, this.#pending);
-    this.#pending.add(key);
-    this.pendingBytes += bytes;
-    this.#queue.splice(previous ? at : this.#queue.length, 0, {
-      ...priority,
-      id: ++this.#nextId,
-      key,
-      bytes,
-      request,
-      started: 0,
-    });
-    this.#pump();
+    return admission !== undefined && !this.disabled;
+  }
+
+  #schedule() {
+    // Start the worker now, but wait for Pi to lay out the bottom rows before choosing the first batch.
+    if (this.limits.batchWork) {
+      if (this.#gathering) return;
+      this.#gathering = true;
+      this.#ensureWorker();
+      queueMicrotask(() => {
+        this.#gathering = false;
+        this.#pump();
+      });
+    } else this.#pump();
   }
 
   protected readmitAfterResize() {
-    this.attempted = new Set(this.#pending);
+    this.backlog.readmit();
+  }
+
+  // While backfilling history, let the worker get ahead of the TUI, but never past its cache, and not where the user has
+  // scrolled to in the meantime.
+  #changed(foreground: boolean) {
+    if (
+      !this.limits.backfillMs ||
+      foreground ||
+      !this.backlog.size ||
+      this.#unpainted.length >= this.limits.cacheEntries / 2 ||
+      this.#unpainted.some((visible) => visible?.()) ||
+      this.#unpaintedBytes >= this.limits.cacheBytes / 2
+    )
+      this.#notify();
+    else this.#redraw ??= setTimeout(() => this.#notify(), this.limits.backfillMs).unref();
   }
 
   #notify() {
+    clearTimeout(this.#redraw);
+    this.#redraw = undefined;
+    this.#unpainted = [];
+    this.#unpaintedBytes = 0;
     if (this.disposed) return;
     try {
       this.#options.onChange();
@@ -141,7 +147,8 @@ export abstract class WorkerQueue<R, V, Payload = R> {
 
   protected createWorker(url: URL): Worker {
     return new Worker(url, {
-      resourceLimits: { maxOldGenerationSizeMb: 128 },
+      // Short-lived drawing objects own native buffers V8 cannot otherwise see.
+      resourceLimits: { maxOldGenerationSizeMb: 128, maxYoungGenerationSizeMb: 12 },
       stdout: true,
       stderr: true,
     });
@@ -151,7 +158,18 @@ export abstract class WorkerQueue<R, V, Payload = R> {
     await worker.terminate();
   }
 
-  protected ensureWorker(): Worker | undefined {
+  protected prewarmWorker() {
+    this.#ensureWorker();
+    this.#rest();
+  }
+
+  #rest() {
+    if (!this.limits.idleMs || !this.worker || this.backlog.size) return;
+    clearTimeout(this.#idle);
+    this.#idle = setTimeout(() => this.#retire(), this.limits.idleMs).unref();
+  }
+
+  #ensureWorker(): Worker | undefined {
     if (this.disposed || this.disabled || this.retiring) return;
     if (this.worker) return this.worker;
     try {
@@ -162,16 +180,15 @@ export abstract class WorkerQueue<R, V, Payload = R> {
       worker.stdout?.resume();
       worker.stderr?.resume();
       worker.on("message", (message: unknown) => {
-        const job = this.active;
-        if (this.worker !== worker || !job || !message || typeof message !== "object") return;
-        const reply = message as Record<string, unknown>;
-        if (reply.id !== job.id || (this.#options.replyType && reply.type !== this.#options.replyType)) return;
-        this.#consecutiveTimeouts = 0;
-        this.#finish(job, this.decode(job.request, reply), reply.problem);
+        if (this.worker === worker) this.#receive(message);
       });
       const failed = () => {
-        if (this.worker === worker) this.#disable();
+        if (this.worker !== worker) return;
+        const batch = this.active;
+        if (batch && this.limits.consecutiveTimeouts) this.#interrupted(batch, "stopped");
+        else this.#disable();
       };
+      worker.on("messageerror", failed);
       worker.on("error", failed);
       worker.on("exit", failed);
       worker.unref();
@@ -209,6 +226,7 @@ export abstract class WorkerQueue<R, V, Payload = R> {
   }
 
   #retire() {
+    clearTimeout(this.#idle);
     if (this.retiring) return;
     const worker = this.worker,
       preparing = this.#preparing;
@@ -218,84 +236,122 @@ export abstract class WorkerQueue<R, V, Payload = R> {
   }
 
   #pump() {
-    if (this.active || this.#preparing || this.retiring || this.disposed || this.disabled || !this.#queue.length)
-      return;
-    // At least every fourth job belongs to the oldest waiter, even during continuous scrolling.
-    const best = this.#foreground < 3 ? this.#queue.findIndex((job) => job.visible?.()) : -1;
-    this.#foreground = best > 0 ? this.#foreground + 1 : 0;
-    const [job] = this.#queue.splice(Math.max(0, best), 1);
-    if (!job) return;
-    this.active = job;
-    job.started = this.now();
-    job.controller = new AbortController();
-    this.#timer = setTimeout(() => {
-      if (this.active !== job) return;
-      this.#timeouts++;
-      this.#consecutiveTimeouts++;
-      this.#retire();
-      if (this.#consecutiveTimeouts >= (this.limits.consecutiveTimeouts ?? Infinity)) this.#disable();
-      else this.#finish(job, undefined, "time");
-    }, this.timeoutMs);
-    this.#timer.unref();
+    if (this.active || this.#preparing || this.retiring || this.disposed || this.disabled) return;
+    const next = this.backlog.take(Math.max(1, Math.floor(this.limits.cacheEntries / 2)));
+    if (!next) return this.#rest();
+    clearTimeout(this.#idle);
+    const batch: Batch<R> = {
+      ...next,
+      id: ++this.#nextId,
+      started: this.now(),
+      offset: 0,
+      controller: new AbortController(),
+    };
+    this.active = batch;
+    this.#watch(batch);
     try {
-      const payload = this.prepare(job.request, job.controller.signal);
-      if (!(payload instanceof Promise)) return this.#send(job, payload);
-      this.#preparing = payload
+      const payloads = batch.jobs.map((job) => this.prepare(job.request, batch.controller.signal));
+      if (payloads.every((value): value is Payload => !(value instanceof Promise))) return this.#send(batch, payloads);
+      this.#preparing = Promise.all(payloads)
         .then(
-          (request) => this.#send(job, request),
-          (error) => this.#finish(job, undefined, error),
+          (requests) => this.#send(batch, requests),
+          (error) => this.#fail(batch, error),
         )
         .finally(() => {
           this.#preparing = undefined;
           this.#pump();
         });
     } catch (error) {
-      this.#finish(job, undefined, error);
+      this.#fail(batch, error);
     }
   }
 
-  #send(job: Job<R>, request: Payload) {
-    if (this.active !== job) return;
+  #watch(batch: Batch<R>) {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => {
+      if (this.active !== batch) return;
+      this.#timeouts++;
+      this.#interrupted(batch, "time");
+    }, this.timeoutMs).unref();
+  }
+
+  #interrupted(batch: Batch<R>, reason: string) {
+    this.#retire();
+    if (++this.#consecutiveInterruptions >= (this.limits.consecutiveTimeouts ?? Infinity)) return this.#disable();
+    if (batch.jobs.length - batch.offset === 1) return this.#fail(batch, reason);
+    this.#stop(batch);
+    this.backlog.isolate(batch.jobs.slice(batch.offset));
+  }
+
+  #send(batch: Batch<R>, requests: Payload[]) {
+    if (this.active !== batch) return;
     try {
-      this.ensureWorker()?.postMessage({ type: "render", id: job.id, request });
+      this.#ensureWorker()?.postMessage(renderBatch(batch.id, requests));
     } catch {
       this.#disable();
     }
   }
-  #release(job: Job<R>) {
-    this.#pending.delete(job.key);
-    this.pendingBytes -= job.bytes;
-    job.controller?.abort();
+
+  #receive(message: unknown) {
+    const batch = this.active;
+    if (!batch) return;
+    const replies = resultsFor(message, batch.id, batch.offset, batch.jobs.length - batch.offset);
+    if (!replies) return;
+    this.#consecutiveInterruptions = 0;
+    for (const { result, problem } of replies) {
+      const job = batch.jobs[batch.offset++]!;
+      this.#settle(job, this.decode(job.request, result), problem);
+    }
+    if (batch.offset < batch.jobs.length) this.#watch(batch);
+    else this.#finish(batch);
+    this.#changed(batch.foreground);
   }
 
-  #finish(job: Job<R>, value?: V, reason?: unknown) {
-    if (this.active !== job) return;
-    clearTimeout(this.#timer);
-    this.active = undefined;
-    this.#lastJobMs = Math.max(0, this.now() - job.started);
-    this.#release(job);
-    if (value !== undefined) {
-      this.cache.set(job.key, value, this.sizeOf(value));
+  #settle(job: Job<R>, value?: V, reason?: unknown) {
+    this.backlog.release(job);
+    this.#unpainted.push(job.visible);
+    const cost = value === undefined ? 0 : this.sizeOf(value);
+    if (value !== undefined && cost <= this.limits.cacheBytes) {
+      this.cache.set(job.key, value, cost);
+      this.#unpaintedBytes += cost;
       this.#completed++;
     } else {
       this.failed?.(job.key, job.request, reason);
       this.#failures++;
     }
+  }
+
+  #fail(batch: Batch<R>, reason: unknown) {
+    if (this.active !== batch) return;
+    for (const job of batch.jobs.slice(batch.offset)) this.#settle(job, undefined, reason);
+    this.#finish(batch);
+    this.#changed(batch.foreground);
+  }
+
+  #stop(batch: Batch<R>) {
+    clearTimeout(this.#timer);
+    this.active = undefined;
+    batch.controller.abort();
+  }
+
+  #finish(batch: Batch<R>) {
+    this.#lastJobMs = Math.max(0, this.now() - batch.started);
+    this.#stop(batch);
     this.#pump();
-    this.#notify();
   }
 
   #cancel(failed: boolean) {
-    clearTimeout(this.#timer);
     this.#retire();
-    const jobs = this.#queue.splice(0);
-    if (this.active) jobs.push(this.active);
-    this.active = undefined;
-    for (const job of jobs) {
-      this.#release(job);
-      if (failed) this.failed?.(job.key, job.request, "stopped");
+    const jobs = this.backlog.drain();
+    const batch = this.active;
+    if (batch) {
+      this.#stop(batch);
+      jobs.push(...batch.jobs.slice(batch.offset));
     }
-    if (failed) this.#failures += jobs.length;
+    for (const job of jobs) {
+      if (failed) this.#settle(job, undefined, "stopped");
+      else this.backlog.release(job);
+    }
   }
 
   #disable() {
@@ -311,7 +367,7 @@ export abstract class WorkerQueue<R, V, Payload = R> {
 
   protected counts() {
     return {
-      pending: this.#pending.size,
+      pending: this.backlog.size,
       cached: this.cache.size,
       completed: this.#completed,
       failures: this.#failures,
@@ -321,11 +377,9 @@ export abstract class WorkerQueue<R, V, Payload = R> {
   protected diagnostics() {
     return {
       ...this.counts(),
-      queued: this.#queue.length,
+      ...this.backlog.diagnostics(),
       active: Boolean(this.active),
-      pendingBytes: this.pendingBytes,
       cachedBytes: this.bytes,
-      attempted: this.attempted.size,
       lastJobMs: this.#lastJobMs === undefined ? undefined : Math.round(this.#lastJobMs * 10) / 10,
       timeouts: this.#timeouts,
       workerStarts: this.#workerStarts,
@@ -338,11 +392,11 @@ export abstract class WorkerQueue<R, V, Payload = R> {
 
   clear() {
     this.#cancel(false);
-    this.attempted.clear();
+    this.backlog.readmit();
     this.cache.clear();
     if (!this.#cleanupError && !this.disposed) {
       this.disabled = false;
-      this.#consecutiveTimeouts = 0;
+      this.#consecutiveInterruptions = 0;
     }
     this.#notify();
   }

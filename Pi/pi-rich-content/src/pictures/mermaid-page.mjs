@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { cameraGeometry } from "./visual-geometry.mjs";
 import { frameFromPng, VISUAL_ERROR } from "./visual-raster.mjs";
@@ -141,11 +140,7 @@ async function measureDiagram({ originalBox, type, limits }) {
   return result;
 }
 
-export async function loadMermaid(page, path) {
-  const nonce = randomBytes(24).toString("base64");
-  await page.setContent(
-    `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"><style>html,body{margin:0;overflow:hidden;background:transparent}*{animation:none!important;transition:none!important}#stage{width:1024px;height:768px;overflow:hidden}#stage>div>svg{max-width:1024px!important;max-height:768px!important}</style></head><body><div id="stage"></div></body></html>`,
-  );
+export async function loadMermaid(page, path, nonce) {
   if ((await stat(path)).size > MERMAID_LIMITS.bundleBytes) fail();
   const bundle = await readFile(path, "utf8");
   // Only the pinned bundle enters a script. Pass source as data, never as executable text.
@@ -207,7 +202,7 @@ export async function drawDiagram(page, request, layout) {
     },
     { svg: layout.svg, x: layout.x, y: layout.y, view },
   );
-  const png = await page.screenshot({ type: "png", omitBackground: true, captureBeyondViewport: false });
+  const { data } = await page.call("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   await page.evaluate(() => document.getElementById("stage").replaceChildren());
-  return frameFromPng(png, request, view);
+  return frameFromPng(Buffer.from(data, "base64"), request, view);
 }

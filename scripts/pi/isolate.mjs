@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { guardClipboard } from "./clipboard.mjs";
 import { guardNetwork } from "./network.mjs";
 
 const HOST_KEEP = new Set(["PI_CODING_AGENT_DIR", "PI_OFFLINE", "PI_SDK_PATH", "PI_TSC_PATH"]);
@@ -44,4 +45,5 @@ function guardChildren() {
 isolateAgentDir();
 process.env.PI_OFFLINE = "1";
 guardNetwork();
+guardClipboard();
 guardChildren();

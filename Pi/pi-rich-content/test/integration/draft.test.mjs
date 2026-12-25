@@ -5,10 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters as strip } from "node:util";
-import { Resvg } from "@resvg/resvg-js";
-import { parseDraft, createDraftPreview } from "../../src/input/draft.ts";
+import { createDraftPreview } from "../../src/input/draft.ts";
 import { installAdapter } from "../../src/markdown/adapter.ts";
-import { typesetCells } from "../../src/pictures/math-worker.mjs";
+import { typesetCells } from "../../src/pictures/math-typeset.mjs";
+import { parseDraft } from "../../src/pictures/references.ts";
 import { tui, sdk, sdkFile, piVersion, plainTheme, styledTheme } from "../support/host.mjs";
 const themes = await import(sdkFile("modes/interactive/theme/theme.js").href);
 
@@ -107,6 +107,7 @@ function preview(t, { host, cwd = tmpdir(), kitty = false } = {}) {
     enabled = true,
     showImages = true,
     renders = 0,
+    cleared = 0,
     confirmations = 0;
   const requests = [];
   const adapter = installAdapter(tui, piVersion, {
@@ -134,7 +135,6 @@ function preview(t, { host, cwd = tmpdir(), kitty = false } = {}) {
     },
   };
   const draft = createDraftPreview(tui, {
-    protocol: () => tui.getCapabilities().images,
     ui,
     host,
     cwd,
@@ -142,7 +142,9 @@ function preview(t, { host, cwd = tmpdir(), kitty = false } = {}) {
     showImages: () => showImages,
     markdownTheme: () => styledTheme,
     useDraft: (component) => adapter.useDraft(component),
+    renderImage: (source, _width, rows) => [...Array(rows).fill("▀▀"), `picture of ${source}`],
     clearMath: () => adapter.clearDraft(),
+    clearVisuals: () => cleared++,
     approveKey: () => "Ctrl+Alt+I",
     requestRender: () => {
       renders++;
@@ -178,6 +180,9 @@ function preview(t, { host, cwd = tmpdir(), kitty = false } = {}) {
     },
     get confirmations() {
       return confirmations;
+    },
+    get cleared() {
+      return cleared;
     },
   };
 }
@@ -232,7 +237,7 @@ test("closed draft math uses isolated graphics; incomplete/code formulas do not 
   assert.ok(transcript.render(80).join("").includes(placeholder));
 });
 
-test("local PNG paths become bounded native image cards, external files need consent, removal cleans up", async (t) => {
+test("local PNG paths become bounded image cards, external files need consent, removal cleans up", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "rich-draft-ui-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cwd = join(root, "cwd");
@@ -241,17 +246,16 @@ test("local PNG paths become bounded native image cards, external files need con
     external = join(root, "outside.png");
   await writeFile(internal, Buffer.from(PNG, "base64"));
   await writeFile(external, Buffer.from(PNG, "base64"));
-  const fixture = preview(t, { cwd, kitty: true });
+  const fixture = preview(t, { cwd });
+  const picture = `picture of data:image/png;base64,${PNG}`;
   fixture.source = pathToFileURL(internal).href;
   let lines = fixture.draft.render(80);
-  for (let i = 0; i < 150 && !lines.some((line) => line.includes("\x1b_G")); i++) {
+  for (let i = 0; i < 150 && !text(lines).includes(picture); i++) {
     await pause(20);
     lines = fixture.draft.render(80);
   }
-  assert.ok(
-    lines.some((line) => line.includes("\x1b_G")),
-    text(lines),
-  );
+  assert.ok(text(lines).includes(picture), text(lines));
+  assert.equal(lines.filter((line) => line === "▀▀").length, 5);
   assert.ok(lines.length <= 14);
   assert.doesNotMatch(text(lines), /file:\/\/|rich-draft-ui-/);
   assert.equal(fixture.confirmations, 0);
@@ -262,24 +266,19 @@ test("local PNG paths become bounded native image cards, external files need con
     lines = fixture.draft.render(80);
   }
   assert.match(text(lines), /Ctrl\+Alt\+I/);
-  assert.ok(!lines.some((line) => line.includes("\x1b_G")));
+  assert.ok(!text(lines).includes("picture of"));
   await fixture.draft.approveImages();
   assert.equal(fixture.confirmations, 1);
-  for (let i = 0; i < 150 && !lines.some((line) => line.includes("\x1b_G")); i++) {
+  for (let i = 0; i < 150 && !text(lines).includes(picture); i++) {
     await pause(20);
     lines = fixture.draft.render(80);
   }
-  assert.ok(
-    lines.some((line) => line.includes("\x1b_G")),
-    text(lines),
-  );
+  assert.ok(text(lines).includes(picture), text(lines));
+  const before = fixture.cleared;
   fixture.showImages = false;
-  assert.ok(!fixture.draft.render(80).some((line) => line.includes("\x1b_G")));
+  assert.ok(!text(fixture.draft.render(80)).includes("picture of"));
+  assert.equal(fixture.cleared, before + 1, "whoever drew them can let them go");
   assert.equal(fixture.source, external);
-  assert.ok(
-    fixture.terminal.writes.some((value) => value.includes("a=d,d=I")),
-    "removed draft owns and deletes only its images",
-  );
   fixture.source = "";
   assert.deepEqual(fixture.draft.render(80), []);
 });
@@ -302,40 +301,6 @@ test("ordinary draft edits retain transcript layout/highlighting caches", (t) =>
     transcript.render(80);
   }
   assert.equal(highlights, baseline, "draft-only invalidation cannot scale with conversation length");
-});
-
-test("iTerm2 actual encoded aspect ratio stays within the draft image reservation", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "rich-draft-iterm-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const fixture = preview(t, { cwd });
-  tui.setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: false });
-  for (const width of [100, 1]) {
-    const png = new Resvg(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="1000"><rect width="100%" height="100%" fill="red"/></svg>`,
-    )
-      .render()
-      .asPng();
-    await writeFile(join(cwd, `${width}.png`), png);
-    fixture.source = `./${width}.png`;
-    let lines;
-    for (let i = 0; i < 150; i++) {
-      lines = fixture.draft.render(80);
-      if (text(lines).includes("Image ready") || lines.some((line) => line.includes("1337;File="))) break;
-      await pause(20);
-    }
-    const native = lines.find((line) => line.includes("1337;File="));
-    if (width === 1) assert.equal(native, undefined, "sub-cell safe width uses a non-pixel fallback");
-    else {
-      assert.ok(native);
-      const columns = Number(/;width=(\d+)/.exec(native)?.[1]);
-      assert.ok(columns >= 1);
-      assert.ok(
-        Math.ceil((columns * 8 * 1000) / width / 16) <= 6,
-        "actual height=auto pixels fit the six reserved rows",
-      );
-    }
-    assert.ok(lines.length <= 14);
-  }
 });
 
 for (const stacked of piVersion !== "1.3.0" ? ["none", "below", "above"] : ["none"]) {

@@ -27,6 +27,7 @@ Pi/pi-<name>/
 - **One core.** `Pi/kit` holds what every plugin needs: settings, the command hub, installing, updating and removing, Rex panes, plain text for the terminal. A plugin links it as `src/kit`; packing replaces the link with the modules in use. Something two plugins need moves there, with its tests. Nothing is copied from one plugin to another.
 - **Declare once.** A setting is one entry in `settings.ts`: its type, default, limits and words. The stored file, the panel, `set`, completion and help follow from it. The same holds for a subcommand in `commands.ts`. When a click, a shortcut and a command do the same thing, they call the same function.
 - **Runtime files.** Keep module paths literal, including dynamic imports. The packer follows imports, re-exports, `require` and worker URLs relative to `import.meta.url`. List independent worker or CLI roots under `orbit.entries` in the manifest. Use positive `files` patterns such as `assets/*.svg` and declare every runtime dependency Pi does not provide.
+- **Smaller packages.** `orbit.vendor` lists the browser files to ship from each development dependency. `orbit.bundle` lists the assets and licenses of a runtime dependency whose JavaScript entry points esbuild will bundle at pack time. Both accept positive file patterns. List a package in only one of the two maps. Use literal ESM imports and `import.meta.resolve`: the packer resolves the package's `exports` or `main`, keeps each entry beside its assets and copies listed assets unchanged. Only the staged npm copy points to these files under `vendor/`. Keep platform binaries as npm dependencies.
 - **Fixed paths.** When another repository consumes a file at a fixed path outside the code folders, list that exact path in `orbit.contracts` (for example `["shared/notification.js"]`), not its whole folder.
 - **Layers.** `architecture.json` lists the modules from the top layer down. A module imports itself and what lies below it; one beside it only where `uses` names it. There are no import cycles.
 - **Small parts.** A source file has at most 500 lines. An object owns one resource (a process, a window, a file) and ends it in `dispose()`.
@@ -48,7 +49,7 @@ Pi/pi-<name>/
 
 Run `npm ci` at the repository root for the parser and checks. The harness finds Pi (`PI_SDK_PATH`, then Pi's own installation, then `pi` on `PATH`) and gives every test file a throw-away agent folder. Terminal tests also need `tmux`, and those that draw pages need Chrome.
 
-Node tests and both PiSandbox launch paths preload a guard for Node TCP connections. Loopback and Unix sockets stay available to local fixtures. This is not a system firewall: it cannot fence non-Node subprocesses, native networking or a child that replaces its environment. Stub external programs and use only local services.
+Node tests and both PiSandbox launch paths preload a guard for Node TCP connections. Loopback and Unix sockets stay available to local fixtures. This is not a system firewall: it cannot fence non-Node subprocesses, native networking or a child that replaces its environment. Stub external programs and use only local services. The same preload keeps the system's clipboard out of reach: a text copied in a test stays in its process.
 
 | Command, in a tool's folder | Runs |
 | --- | --- |

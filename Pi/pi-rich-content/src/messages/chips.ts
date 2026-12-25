@@ -1,7 +1,10 @@
 import { existsSync } from "node:fs";
 import type { FileKind } from "../files/types.ts";
 
-export const KIND_LABELS: Readonly<Record<FileKind, string>> = {
+/** What a chip can stand for: a file, or a passage the user answers to. */
+type ChipKind = FileKind | "reply";
+
+const FILE_LABELS: Readonly<Record<FileKind, string>> = {
   image: "Image",
   pdf: "PDF",
   word: "Word",
@@ -13,21 +16,29 @@ export const KIND_LABELS: Readonly<Record<FileKind, string>> = {
   folder: "Folder",
   file: "File",
 };
-const KINDS = new Map(Object.entries(KIND_LABELS).map(([kind, label]) => [label, kind as FileKind]));
-const LABEL = Object.values(KIND_LABELS).join("|");
+export const KIND_LABELS: Readonly<Record<ChipKind, string>> = { ...FILE_LABELS, reply: "Reply" };
+const kindsOf = <Kind extends string>(labels: Readonly<Record<Kind, string>>): ReadonlyMap<string, Kind> =>
+  new Map(Object.entries<string>(labels).map(([kind, label]) => [label, kind as Kind]));
+const KINDS = kindsOf(KIND_LABELS);
+const FILE_KINDS = kindsOf(FILE_LABELS);
+const LABEL = [...KINDS.keys()].join("|");
 const CHIP = new RegExp(`\\[(${LABEL}) #(\\d+)\\]`, "g");
 /** A chip, or the start of a reference line that carries its number: `[PDF #2`. */
 const HEAD = new RegExp(`\\[(?:${LABEL}) #\\d+(?=\\]|: )`, "g");
 /** A line appended on submit: `[PDF #2: /path/to/report.pdf]`. */
-const REFERENCE = new RegExp(`^\\[(${LABEL}) #(\\d+): (.+)\\]$`);
+const REFERENCE = new RegExp(`^\\[(${[...FILE_KINDS.keys()].join("|")}) #(\\d+): (.+)\\]$`);
 const NOTE = /^\[Attached files stay as they are\b.*\]$/;
+/** Below the first prompt of a side conversation: its model would else go on with the work it finds above. */
+export const ASIDE_NOTE =
+  "[This is a side conversation. What stands above belongs to the main one, which goes on without it: answer only what is asked here, and change no files unless asked to.]";
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
 
 export interface Chip {
-  readonly kind: FileKind;
+  readonly kind: ChipKind;
   readonly id: number;
 }
 export interface Reference extends Chip {
+  readonly kind: FileKind;
   readonly path: string;
   /** Nothing is at the path any more. */
   readonly missing?: boolean;
@@ -77,7 +88,7 @@ function isLocalPath(path: string): boolean {
 /** The lines below a prompt, wherever they stand: Pi joins queued prompts into one text. */
 function isAppended(line: string): boolean {
   const [, label = "", , path = ""] = REFERENCE.exec(line) ?? [];
-  return NOTE.test(line) || (KINDS.has(label) && isLocalPath(path));
+  return line === ASIDE_NOTE || NOTE.test(line) || (FILE_KINDS.has(label) && isLocalPath(path));
 }
 
 /** A text without the lines appended for these attachments, which are made anew on submit. */
@@ -101,13 +112,15 @@ export function splitReferences(text: string): { body: string; references: Refer
   const lines = text.split("\n");
   let start = lines.length;
   while (start > 0 && isAppended(lines[start - 1] ?? "")) start--;
-  const references = lines.slice(start).flatMap((line): Reference[] => {
+  const appended = lines.slice(start);
+  const references = appended.flatMap((line): Reference[] => {
     const [, label = "", id, path = ""] = REFERENCE.exec(line) ?? [];
-    const kind = KINDS.get(label);
+    const kind = FILE_KINDS.get(label);
     if (!kind) return [];
     return [{ kind, id: Number(id), path, ...(existsSync(path) ? {} : { missing: true }) }];
   });
-  if (start === 0 || lines[start - 1] !== "" || !references.some(({ missing }) => !missing))
+  const ours = appended.length === 1 && appended[0] === ASIDE_NOTE;
+  if (start === 0 || lines[start - 1] !== "" || !(ours || references.some(({ missing }) => !missing)))
     return { body: text, references: [] };
   return { body: lines.slice(0, start - 1).join("\n"), references };
 }

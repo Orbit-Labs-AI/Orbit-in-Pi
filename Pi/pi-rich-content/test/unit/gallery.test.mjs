@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withPassages } from "../../src/replies/quote.ts";
+import { REPLIED, saved } from "../../src/replies/replied.ts";
 import { markdownMedia, pictureItem, sessionMedia } from "../../src/viewer/media.ts";
 
 const image = (data, mimeType = "image/png") => ({ type: "image", data, mimeType });
@@ -39,6 +41,14 @@ test("every picture of a session is found, named after its file where the text s
     ],
   );
   assert.equal(new Set(items.map((item) => item.key)).size, items.length);
+});
+
+test("a picture beside a reply keeps its number, whatever the passage names", () => {
+  const prompt = "[Reply #1] And [Image #2]?";
+  const quotes = new Map([[1, { text: "As [Image #7] shows.", source: { kind: "answer", title: "your answer" } }]]);
+  const note = { type: "custom", id: "n", parentId: null, customType: REPLIED, data: saved({ prompt, quotes }) };
+  const message = entry({ role: "user", content: [say(withPassages(prompt, quotes)), image("u")] });
+  assert.equal(sessionMedia([note, { ...message, parentId: "n" }])[0].title, "[Image #2]");
 });
 
 test("diagrams and picture references of answers stand between the pictures, in order", () => {

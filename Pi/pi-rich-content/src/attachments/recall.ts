@@ -1,20 +1,20 @@
-import { getImageDimensions } from "@earendil-works/pi-tui";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { SessionScope } from "../host/scope.ts";
-import { chipText, hasChip, splitReferences, uniqueChips, withoutReferences } from "../messages/chips.ts";
+import { chipText, hasChip, uniqueChips, withoutReferences } from "../messages/chips.ts";
 import { imagesOf, textOf, type Content } from "../messages/content.ts";
-import { isImage, type Attachment } from "./attachment.ts";
+import { imageSize } from "../pictures/fit-picture.ts";
+import { repliedIn } from "../replies/replied.ts";
+import { isFile, isReply, sameContent, type Attachment } from "./attachment.ts";
 import type { PromptEditor } from "./editor-contract.ts";
-import { promptOf, sentPrompts, type SentPrompt } from "./sent.ts";
+import { partsOf, promptOf, sentPrompts, type SentPrompt } from "./sent.ts";
 import type { AttachmentStore } from "./store.ts";
 
 const holds = (known: readonly Attachment[], items: readonly Attachment[]): boolean =>
-  items.every((item) =>
-    known.some(
-      (other) =>
-        other.id === item.id &&
-        (isImage(item) ? isImage(other) && other.base64 === item.base64 : other.path === item.path),
-    ),
-  );
+  items.every((item) => known.some((other) => other.id === item.id && sameContent(item, other)));
+
+/** What the user said in an entry of the session; undefined for any other entry. */
+const saidIn = (entry: SessionEntry | undefined): Content | undefined =>
+  entry?.type === "message" && entry.message.role === "user" ? entry.message.content : undefined;
 
 /** Brings the attachments of an earlier prompt back when its text returns to the editor. */
 export class PromptRecall {
@@ -33,14 +33,15 @@ export class PromptRecall {
   /** Pi puts the text of this message into the editor next, in a new session for a fork. */
   goingBack(entryId: string): void {
     const entry = this.#scope.ctx.sessionManager.getEntry(entryId);
-    const own = entry?.type === "message" && entry.message.role === "user" ? entry.message.content : undefined;
-    sentPrompts().expected = own === undefined ? undefined : this.#promptIn(own);
+    sentPrompts().expected = entry && this.#promptIn(entry);
   }
 
   /** Pi keeps the prompts of a session in its input history, so their attachments stay at hand too. */
   sessionEnds(): void {
-    for (const content of this.#sessionPrompts().reverse())
-      if (!sentPrompts().addOlder(this.#promptIn(content))) return;
+    for (const entry of this.#sessionPrompts().reverse()) {
+      const prompt = this.#promptIn(entry);
+      if (prompt && !sentPrompts().addOlder(prompt)) return;
+    }
   }
 
   /**
@@ -63,8 +64,9 @@ export class PromptRecall {
     sentPrompts().expected = undefined;
     if (expected?.text === text) return this.#takeBack(text, expected);
     const queued = this.#store.active(text);
-    this.#store.takeBack(queued);
-    return withoutReferences(text, queued);
+    const prompts = this.#store.takeBack(queued).flatMap((sent) => sentPrompts().find(sent.trim()) ?? []);
+    const shown = prompts.reduce((whole, { body, text: sent }) => whole.replace(sent, () => body), text);
+    return withoutReferences(shown, queued.filter(isFile));
   }
 
   /** Browsing the history brings the attachments of the prompt shown, and takes away those of one left unchanged. */
@@ -81,19 +83,18 @@ export class PromptRecall {
   }
 
   /** The session's user messages with attachments, those on the current branch last: the history keeps the others too. */
-  #sessionPrompts(): Content[] {
+  #sessionPrompts(): SessionEntry[] {
     const { sessionManager } = this.#scope.ctx;
-    return [...sessionManager.getEntries(), ...sessionManager.getBranch()].flatMap((entry) =>
-      entry.type === "message" && entry.message.role === "user" && hasChip(textOf(entry.message.content))
-        ? [entry.message.content]
-        : [],
-    );
+    const entries = [...sessionManager.getEntries(), ...sessionManager.getBranch()];
+    return entries.filter((entry) => hasChip(textOf(saidIn(entry) ?? "")));
   }
 
-  #promptIn(content: Content): SentPrompt {
-    return promptOf(textOf(content), imagesOf(content), {
+  #promptIn(entry: SessionEntry): SentPrompt | undefined {
+    const content = saidIn(entry);
+    if (content === undefined) return undefined;
+    return promptOf(textOf(content), imagesOf(content), repliedIn(this.#scope.ctx.sessionManager, entry), {
       known: (image) => sentPrompts().picture(image),
-      dimensions: ({ data, mimeType }) => getImageDimensions(data, mimeType) ?? undefined,
+      dimensions: ({ data, mimeType }) => imageSize(data, mimeType),
       file: (path, id) => this.#store.describe(path, id),
     });
   }
@@ -102,18 +103,21 @@ export class PromptRecall {
     const lately = sentPrompts().find(text);
     // A prompt that still waits has its attachments in the store, and is later than any in the session.
     if (lately && holds(this.#store.active(lately.text), lately.items)) return lately;
-    const same = this.#sessionPrompts().findLast((content) => {
-      const sent = textOf(content);
-      return sent === text || (sent.startsWith(`${text}\n\n[`) && splitReferences(sent).body === text);
+    const same = this.#sessionPrompts().findLast((entry) => {
+      const sent = textOf(saidIn(entry) ?? "");
+      if (sent === text) return true;
+      return sent.length > text.length && partsOf(sent, repliedIn(this.#scope.ctx.sessionManager, entry)).body === text;
     });
     const here = same && this.#promptIn(same);
     // The process knows more about the same pictures: their files and original sizes.
-    return here && !(lately && holds(lately.items, here.items)) ? here : lately;
+    if (!here) return lately;
+    return lately && here.items.length === lately.items.length && holds(lately.items, here.items) ? lately : here;
   }
 
   /** The text of an earlier prompt, once its attachments are in the draft again. What is gone is said now, before it is sent. */
   #takeBack(text: string, prompt: SentPrompt | undefined): string {
-    if (!this.#scope.enabled || !this.#scope.settings.get("attachments.enabled")) return text;
+    const wanted = this.#scope.settings.get("attachments.enabled") || prompt?.items.some(isReply);
+    if (!this.#scope.enabled || !wanted) return text;
     const { text: shown, items } = this.#store.restore(prompt?.items ?? [], prompt?.body ?? text);
     this.#recalled = { text: shown, items };
     const gone = uniqueChips(shown)

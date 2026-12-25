@@ -1,11 +1,19 @@
 import { statSync } from "node:fs";
 import { displayName } from "../files/names.ts";
 import { chipText, type Reference } from "../messages/chips.ts";
+import type { Quote } from "../replies/quote.ts";
 import { documentItem, type CardItem, type PageItem, type PictureItem } from "../viewer/media.ts";
-import { isImage, type Attachment } from "./attachment.ts";
+import { isImage, type Attachment, type FileAttachment, type ImageAttachment } from "./attachment.ts";
 import { describeFile, describePicture, type PictureFacts } from "./describe.ts";
 
 export type AttachmentItem = (PictureItem | PageItem | CardItem) & { readonly label: string };
+
+/** What a chip leads to: a file, or the passage it answers to. */
+export interface ChipTarget {
+  readonly label: string;
+  readonly path?: string | undefined;
+  readonly quote?: Quote;
+}
 
 /** A picture with the number of its chip and what is known about its file. */
 export interface NumberedPicture extends PictureFacts {
@@ -34,12 +42,12 @@ export function referenceItem({ path, ...chip }: Reference): AttachmentItem {
   return { ...documentItem(path, displayName(path), `${label}:${path}`), label };
 }
 
-export const itemOf = (item: Attachment): AttachmentItem =>
+export const itemOf = (item: ImageAttachment | FileAttachment): AttachmentItem =>
   isImage(item) ? pictureItemOf({ ...item, data: item.base64 }) : referenceItem(item);
 
-export const targetOf = ({ id, kind, path }: Reference): { label: string; path: string } => ({
-  label: chipText({ id, kind }),
-  path,
+export const targetOf = (item: Attachment | Reference): ChipTarget => ({
+  label: chipText(item),
+  ...("quote" in item ? { quote: item.quote } : { path: item.path }),
 });
 
 /** A file's caption in the transcript. The size is that of now: the file is not copied, so it may have changed. */

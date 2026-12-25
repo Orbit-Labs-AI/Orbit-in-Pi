@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { dirname } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Chrome } from "../../src/browser/chrome.ts";
 import { pageInput } from "../../src/browser/page-keys.ts";
-import { abandonedFolders } from "../../src/files/temporary.ts";
+import { abandonedFolders, sweepAbandoned } from "../../src/files/temporary.ts";
 import { tui } from "../support/host.mjs";
 import { fixture, cell, at } from "../support/pages.mjs";
 test("typing, dragging, the wheel and a yes-or-no question reach the page", async (t) => {
@@ -90,37 +91,33 @@ test("keys edit, move and press as in a browser, and one the page has no use for
 test("a picture is taken even while the page gets a new size and a new document", async (t) => {
   const f = fixture(t);
   const page = await f.open("busy.html", "<!doctype html><p>first");
-  const start = performance.now();
+  let previous = 800;
   for (let round = 0; round < 6; round++) {
     const picture = page.picture();
 
     f.write("busy.html", `<!doctype html><p>round ${round}`);
     const changes = [page.resize(700 + round, 500), page.refresh()];
     const data = Buffer.from(await picture, "base64");
-    assert.ok(data.readUInt32BE(16) >= 700, "a whole picture");
+    assert.equal(data.readUInt32BE(16), previous, "the picture belongs to the size requested before the change");
+    previous = 700 + round;
     await Promise.all(changes);
     assert.match(await f.text(page), new RegExp(`round ${round}`));
   }
-  assert.ok(performance.now() - start < 6000, "and none was waited for in vain");
+  assert.equal(Buffer.from(await page.picture(), "base64").readUInt32BE(16), previous);
 });
 
-test("a running animation is drawn at most once in 60 ms, though Chrome has several frames of it under way", async (t) => {
+test("a running animation keeps delivering distinct pictures after Chrome fills its in-flight slots", async (t) => {
   const f = fixture(t);
   const page = await f.open(
     "moving.html",
     "<!doctype html><style>div{width:90px;height:90px;background:#f80;animation:x 1s infinite alternate linear}@keyframes x{to{transform:translateX(500px)}}</style><div></div>",
   );
-  let frames = 0;
-  await page.show({ widthPx: 800, heightPx: 600 }, () => {
-    frames++;
+  const pictures = new Set();
+  await page.show({ widthPx: 800, heightPx: 600 }, (png) => {
+    pictures.add(png);
     return 0;
   });
-  await until(() => frames > 3, "the animation is drawn");
-  const before = frames,
-    start = performance.now();
-  await until(() => frames >= before + 12, "another twelve frames");
-  const perPause = ((frames - before) * 60) / (performance.now() - start);
-  assert.ok(perPause > 0.1 && perPause < 1.15, `${perPause} frames in 60 ms`);
+  await until(() => pictures.size >= 6, "Chrome receives the receipts and sends more animation frames");
 });
 
 test("a page that asks a question holds nothing up: it is loaded again and closed all the same", async (t) => {
@@ -138,14 +135,22 @@ test("a page that asks a question holds nothing up: it is loaded again and close
   await ask();
   await assert.rejects(page.describe(), /waits for an answer/);
   f.write("ask.html", html.replace("first", "second"));
-  let start = performance.now();
+  const calls = t.mock.method(Chrome.prototype, "call");
+  const refusedBefore = (method) => {
+    const steps = calls.mock.calls.map(({ arguments: [name] }) => name);
+    const refusal = steps.indexOf("Page.handleJavaScriptDialog");
+    assert.ok(refusal >= 0 && refusal < steps.indexOf(method), steps.join(", "));
+    assert.equal(calls.mock.calls[refusal].arguments[1].accept, false);
+  };
   await page.refresh();
-  assert.ok(performance.now() - start < 2000, "loaded again at once");
+  refusedBefore("Page.navigate");
+  assert.equal(page.waiting, false);
   assert.match(await f.text(page), /second/);
   await ask();
-  start = performance.now();
+  calls.mock.resetCalls();
   await f.browser.dispose();
-  assert.ok(performance.now() - start < 1500, "closed at once");
+  refusedBefore("Target.closeTarget");
+  assert.ok(page.closed);
   const [state] = readdirSync(join(f.directory, "state"));
   assert.equal(readFileSync(join(f.directory, "state", state), "utf8"), '{"asked":"1"}', "with what it stored");
 });
@@ -193,11 +198,11 @@ test("a page stuck in a loop is reported, and works again once its file is fixed
     page.problems.join("\n"),
   );
   assert.equal(page.closed, true);
-  const start = performance.now();
+  const calls = t.mock.method(Chrome.prototype, "call");
   const again = await f.browser.page(file);
   assert.equal(again, page, "the same file is not waited for once more");
   await assert.rejects(again.resize(700, 600), /does not respond/);
-  assert.ok(performance.now() - start < 500);
+  assert.equal(calls.mock.callCount(), 0, "the stalled renderer is never consulted again");
   assert.notEqual(await f.browser.page(file, true), page, "unless the user asks for it");
   f.write("loop.html", "<!doctype html><p>fixed");
   const fixed = await f.browser.page(file);
@@ -220,6 +225,8 @@ test("after Chrome crashes the next look at a page starts a new one", async (t) 
 });
 
 test("Chrome ends with the Pi that started it, and the next start removes its profile", async (t) => {
+  // Another Pi can sweep a shared temp folder as soon as the owner dies.
+  const folder = tempDir(t);
   const source = new URL("../../src/browser/chrome.ts", import.meta.url).href;
   const child = spawn(
     process.execPath,
@@ -234,7 +241,7 @@ test("Chrome ends with the Pi that started it, and the next start removes its pr
  const pid=processInfo.find(item=>item.type==="browser").id;
  process.send({pid,downloads:browser.downloads});`,
     ],
-    { stdio: ["ignore", "ignore", "inherit", "ipc"] },
+    { stdio: ["ignore", "ignore", "inherit", "ipc"], env: { ...process.env, TMPDIR: folder } },
   );
   t.after(() => child.kill("SIGKILL"));
   const { pid, downloads } = await new Promise((resolve, reject) => {
@@ -261,8 +268,9 @@ test("Chrome ends with the Pi that started it, and the next start removes its pr
     "Chrome is gone",
     { timeoutMs: 10000 },
   );
-  assert.ok(abandonedFolders(dirname(profile)).includes(profile));
-  rmSync(profile, { recursive: true, force: true });
+  assert.deepEqual(abandonedFolders(folder), [profile]);
+  sweepAbandoned(folder);
+  assert.equal(existsSync(profile), false);
 });
 
 test("it writes nothing of the user's browser", async () => {

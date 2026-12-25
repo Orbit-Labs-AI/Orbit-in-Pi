@@ -64,6 +64,7 @@ export class PageServer {
   readonly #origin: string;
   readonly #options: PageServerOptions;
   #document: PageDocument = { html: "" };
+  #conversion: Promise<PageDocument> | undefined;
   #informed = false;
 
   constructor(file: string, options: PageServerOptions) {
@@ -108,7 +109,8 @@ export class PageServer {
     const { leave, problem } = this.#options;
     const address = String(request.url ?? "");
     const url = URL.parse(address);
-    if (url?.origin === this.#origin) return this.#local(url.pathname, request.headers ?? {});
+    if (url?.origin === this.#origin)
+      return this.#local(url.pathname, request.headers ?? {}, resourceType === "Document");
     if (resourceType === "Document" && frameId === mainFrame) {
       // The page stays: an address elsewhere opens in the user's browser when they want that, and goes nowhere otherwise.
       leave(address + String(request.urlFragment ?? ""));
@@ -119,10 +121,24 @@ export class PageServer {
     return { method: "Fetch.failRequest", errorReason: "BlockedByClient" };
   }
 
-  async #local(pathname: string, headers: Readonly<Record<string, unknown>>): Promise<Answer> {
-    if (decoded(pathname) === `/${basename(this.#file)}`) return this.#page(this.#shown());
-    if (pathname === CONVERTED_ADDRESS && fileType(this.#file)?.reader === "word")
-      return this.#page(convertedDocument(this.#file));
+  async #local(pathname: string, headers: Readonly<Record<string, unknown>>, navigation: boolean): Promise<Answer> {
+    if (decoded(pathname) === `/${basename(this.#file)}`) {
+      this.#conversion = undefined;
+      return this.#page(this.#shown());
+    }
+    if (pathname === CONVERTED_ADDRESS && fileType(this.#file)?.reader === "word") {
+      // The reader probes before switching to the static page. Only the navigation needs its bytes and policy.
+      const made = (this.#conversion ??= convertedDocument(this.#file).catch((error) => {
+        if (this.#conversion === made) this.#conversion = undefined;
+        throw error;
+      }));
+      if (navigation) {
+        this.#conversion = undefined;
+        return this.#page(made);
+      }
+      await made;
+      return this.#send(204, "text/plain", Buffer.alloc(0));
+    }
     const file = await this.#asset(pathname);
     if (!file) return this.#send(404, "text/plain", Buffer.alloc(0));
     const range = Object.entries(headers).find(([name]) => name.toLowerCase() === "range")?.[1];

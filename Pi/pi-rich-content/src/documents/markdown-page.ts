@@ -1,17 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { decodeHTML } from "entities";
 import GithubSlugger from "github-slugger";
 import katex from "katex";
-import { Marked, Renderer, type RendererObject, type Token } from "marked";
+import { Renderer, type RendererObject, type Token } from "marked";
 import { mermaidBundle, packageFolder } from "../files/packages.ts";
 import { IDENTITY } from "../identity.ts";
+import { latexCommands } from "../pictures/latex-commands.mjs";
 import { codeHtml } from "./code.ts";
 import { escapeHtml, htmlDocument } from "./html.ts";
 import { mathExtensions } from "./markdown-math.ts";
-import { previewParser } from "./markdown-parser.ts";
+import { markdownReader, previewParser } from "./markdown-parser.ts";
 import { pageFile } from "./page-files.ts";
 import { CODE_COLORS, PALETTE } from "./style.ts";
 
@@ -30,9 +32,9 @@ let katexStyle: string | undefined;
 function katexCss(): string {
   if (katexStyle) return katexStyle;
   const path = join(packageFolder("katex"), "dist", "katex.min.css");
-  katexStyle = readFileSync(path, "utf8").replace(/url\((fonts\/[\w-]+\.(woff2?|ttf))\)/g, (_match, file, type) => {
+  katexStyle = readFileSync(path, "utf8").replace(/src:url\((fonts\/[\w-]+\.woff2)\)[^}]+/g, (_match, file) => {
     const font = readFileSync(join(dirname(path), file)).toString("base64");
-    return `url(data:font/${type};base64,${font})`;
+    return `src:url(data:font/woff2;base64,${font}) format("woff2")`;
   });
   return katexStyle;
 }
@@ -59,10 +61,8 @@ function headingText(tokens: readonly Token[]): string {
 }
 
 export function imageReferences(source: string): string[] {
-  const parser = new Marked({ gfm: true });
-  parser.use({ extensions: mathExtensions(() => "") });
   const urls = new Set<string>();
-  parser.walkTokens(parser.lexer(source), (token) => {
+  markdownReader.walkTokens(markdownReader.lexer(source), (token) => {
     if (token.type === "image") urls.add(token.href);
   });
   return [...urls];
@@ -95,6 +95,16 @@ class MarkdownPage {
     this.#slugger.slug("footnote-label");
   }
 
+  render(source: string): string {
+    if (Buffer.byteLength(source) > MAX_BYTES) throw new Error("A page is made of at most 2 MB of Markdown.");
+    const parser = previewParser(mathExtensions(this.math), this.renderer);
+    return parser.parse(source, { async: false });
+  }
+
+  get style() {
+    return [this.formulas ? katexCss() : "", PALETTE, CODE_COLORS, pageFile("markdown.css")].join("\n");
+  }
+
   readonly math = (tex: string, display: boolean): string => {
     let rendered = `<code class="math-source">${escapeHtml(tex)}</code>`;
     if (++this.formulas <= MAX_FORMULAS && tex.length <= MAX_FORMULA) {
@@ -103,7 +113,9 @@ class MarkdownPage {
           displayMode: display,
           output: "htmlAndMathml",
           throwOnError: true,
-          trust: false,
+          macros: latexCommands(),
+          // Some of these commands mark lines with a class. Links, pictures and other classes stay forbidden.
+          trust: (asked) => asked.command === "\\htmlClass" && /^(?:flush-(?:left|right)|cancel-to)$/.test(asked.class),
           strict: "ignore",
           maxExpand: 1000,
           maxSize: 50,
@@ -190,11 +202,75 @@ interface MarkdownPageOptions {
   readonly header?: boolean;
 }
 
-/** A page of its own: styles, fonts and pictures are inside, and no script but the bundled Mermaid runs. */
-export function markdownPage(source: string, options: MarkdownPageOptions = {}): string {
+async function markdownOptions(file: string, source: string) {
+  const { loadImages } = await import("../pictures/assets.ts");
+  const folder = dirname(file);
   if (Buffer.byteLength(source) > MAX_BYTES) throw new Error("A page is made of at most 2 MB of Markdown.");
+  return { title: basename(file), folder, images: await loadImages(imageReferences(source), { cwd: folder }) };
+}
+
+export async function browserMarkdown(file: string, source: string) {
+  return markdownPage(source, await markdownOptions(file, source));
+}
+
+/** Only Markdown generated here enters the reader as HTML. Saved notebook outputs stay inert JSON. */
+export async function manuscript(file: string, notebook: boolean) {
+  const source = await readFile(file, "utf8");
+  if (!notebook) {
+    const { images, folder } = await markdownOptions(file, source);
+    const page = new MarkdownPage(images, folder);
+    return { body: page.render(source), style: page.style, diagrams: page.diagrams, data: undefined };
+  }
+  const doc: unknown = JSON.parse(source);
+  if (
+    !doc ||
+    typeof doc !== "object" ||
+    !("cells" in doc) ||
+    !Array.isArray(doc.cells) ||
+    !doc.cells.length ||
+    doc.cells.length > 2000
+  )
+    throw new Error("Expected a Jupyter notebook with 1 to 2,000 cells.");
+  const page = new MarkdownPage(new Map(), undefined);
+  let remaining = MAX_BYTES;
+  const body = doc.cells
+    .map((cell: unknown, index: number) => {
+      if (
+        !cell ||
+        typeof cell !== "object" ||
+        !("cell_type" in cell) ||
+        cell.cell_type !== "markdown" ||
+        !("source" in cell)
+      )
+        return "";
+      const text =
+        typeof cell.source === "string"
+          ? cell.source
+          : Array.isArray(cell.source)
+            ? cell.source.filter((s) => typeof s === "string").join("")
+            : "";
+      let html;
+      try {
+        if ((remaining -= Buffer.byteLength(text)) < 0) throw new Error("Notebook Markdown exceeds 2 MB.");
+        html = page.render(text);
+      } catch (error) {
+        html =
+          '<p class="failure">Markdown shown as text: ' +
+          escapeHtml(String(error)) +
+          "</p><pre>" +
+          escapeHtml(text) +
+          "</pre>";
+      }
+      return `<div data-cell="${index}">${html}</div>`;
+    })
+    .join("");
+  return { body, style: page.style, diagrams: page.diagrams, data: doc.cells };
+}
+
+/** Standalone exports carry every asset. */
+export function markdownPage(source: string, options: MarkdownPageOptions = {}): string {
   const page = new MarkdownPage(options.images ?? new Map(), options.folder);
-  const body = previewParser(mathExtensions(page.math), page.renderer).parse(source, { async: false });
+  const body = page.render(source);
   const nonce = randomBytes(24).toString("base64");
   const scripts = page.diagrams
     ? [readFileSync(mermaidBundle(), "utf8"), pageFile("diagrams.js")]
@@ -219,7 +295,7 @@ export function markdownPage(source: string, options: MarkdownPageOptions = {}):
   return htmlDocument({
     title: options.title ?? `${IDENTITY.product} · preview`,
     head: `<meta http-equiv="Content-Security-Policy" content="${policy}">\n<meta name="referrer" content="no-referrer">\n`,
-    style: [page.formulas ? katexCss() : "", PALETTE, CODE_COLORS, pageFile("markdown.css")].join("\n"),
+    style: page.style,
     body: `${header}<div class="layout">${contents(page.outline)}<main class="paper">${body}</main></div>${scripts}<template id="licenses">${escapeHtml(notices)}</template>`,
   });
 }

@@ -31,7 +31,7 @@ class FakeWorker extends EventEmitter {
     return Promise.resolve(0);
   }
   result(frame, id = this.messages.findLast((m) => m.type === "render").id) {
-    this.emit("message", { type: "result", id, frame });
+    this.emit("message", { type: "result", id, offset: 0, results: [{ result: frame }] });
   }
   closed() {
     this.emit("message", { type: "shutdown" });

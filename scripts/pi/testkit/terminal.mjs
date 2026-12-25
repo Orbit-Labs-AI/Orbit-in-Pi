@@ -93,7 +93,7 @@ export class Terminal {
   }
 
   type(text) {
-    this.tmux("send-keys", "-t", PANE, "-l", text);
+    this.tmux("send-keys", "-t", PANE, "-l", "--", text);
   }
 
   key(...names) {

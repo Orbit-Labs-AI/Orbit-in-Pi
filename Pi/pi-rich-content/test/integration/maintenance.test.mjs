@@ -20,6 +20,7 @@ test("cleanup removes abandoned previews and browser profiles but leaves live an
     ["pi-rich-preview-self", process.pid, 20],
     ["pi-rich-visual-live", process.ppid, 20],
     ["pi-rich-page-dead", 999999999, 0],
+    ["pi-rich-viewer-orphan", 999999999, 0],
     ["pi-rich-preview-old", undefined, 8],
     ["pi-rich-visual-recent", undefined, 1],
     ["unrelated-dir", undefined, 90],
@@ -32,12 +33,18 @@ test("cleanup removes abandoned previews and browser profiles but leaves live an
   const abandoned = abandonedFolders(temp)
     .map((file) => file.slice(temp.length + 1))
     .sort();
-  assert.deepEqual(abandoned, ["pi-rich-page-dead", "pi-rich-preview-old", "pi-rich-visual-recent"]);
+  assert.deepEqual(abandoned, [
+    "pi-rich-page-dead",
+    "pi-rich-preview-old",
+    "pi-rich-viewer-orphan",
+    "pi-rich-visual-recent",
+  ]);
   sweepAbandoned(temp);
   for (const [name, exists] of [
     ["pi-rich-preview-self", true],
     ["pi-rich-visual-live", true],
     ["pi-rich-page-dead", false],
+    ["pi-rich-viewer-orphan", false],
     ["pi-rich-preview-old", false],
     ["pi-rich-visual-recent", true],
     ["unrelated-dir", true],

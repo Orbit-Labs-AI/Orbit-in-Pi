@@ -6,6 +6,8 @@ import { terminalReport, usableProtocol, type TerminalReport } from "../terminal
 import { onScreen, type DrawnScreen } from "./selected-rows.ts";
 
 type ScreenMode = "fullscreen" | "regular";
+/** Ctrl or Alt with a letter has reached programs since the first terminals, Ctrl+Shift has not. */
+const CLASSIC = /^(?:ctrl|alt|ctrl\+alt)\+[a-z]$/;
 
 /** What there is to draw on: Pi's screen, what the terminal can do, and what Pi's own settings allow. */
 export class Surface {
@@ -33,6 +35,11 @@ export class Surface {
 
   get showImages(): boolean {
     return this.#native.getShowImages();
+  }
+
+  /** Whether the terminal can send this shortcut: Apple's sends Ctrl+V for Ctrl+Shift+V. */
+  sends(key: string): boolean {
+    return CLASSIC.test(key) || process.env.TERM_PROGRAM !== "Apple_Terminal";
   }
 
   get protocol() {

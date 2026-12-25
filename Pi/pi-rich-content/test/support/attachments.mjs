@@ -12,7 +12,11 @@ export function promptEditor() {
   );
 }
 
-export function attach(cwd, editor, { context, ui, settings, open = () => {}, compressionWaitMs, api } = {}) {
+export function attach(
+  cwd,
+  editor,
+  { context, ui, settings, open = () => {}, show = () => {}, note, free, compressionWaitMs, api } = {},
+) {
   const scope = sessionScope(cwd, {
     api,
     context: { model: { input: ["text", "image"] }, ...context },
@@ -21,6 +25,9 @@ export function attach(cwd, editor, { context, ui, settings, open = () => {}, co
   });
   const attachments = new Attachments(scope, {
     open,
+    show,
+    note,
+    free,
     copies: new WorkingCopies(scope.ctx, cwd),
     compressionWaitMs,
   });

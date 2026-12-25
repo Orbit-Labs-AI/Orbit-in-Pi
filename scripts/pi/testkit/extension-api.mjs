@@ -80,6 +80,7 @@ export function recordingContext(cwd, { answers = {}, branch = [], ...overrides 
     input: guarded(async (title, value) => answers.input?.(title, value)),
     custom: guarded(async () => undefined),
     setWidget: guarded(() => undefined),
+    onTerminalInput: guarded(() => () => undefined),
   };
   const ctx = {
     cwd,

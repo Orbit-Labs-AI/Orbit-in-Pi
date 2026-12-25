@@ -39,6 +39,7 @@ test("each kind has its own chip label", () => {
       "[Video #3]",
       "[Folder #3]",
       "[File #3]",
+      "[Reply #3]",
     ],
   );
 });

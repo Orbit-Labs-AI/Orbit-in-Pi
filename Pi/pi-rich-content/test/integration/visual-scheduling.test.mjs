@@ -11,18 +11,18 @@ class Worker extends EventEmitter {
   unref() {}
   postMessage(packet) {
     if (packet.type === "shutdown") this.emit("message", { type: "shutdown" });
-    else this.renders.push(packet);
+    else this.renders.push({ id: packet.id, request: packet.requests[0] });
   }
   async terminate() {}
   answer(problem = "time") {
-    this.emit("message", { type: "result", id: this.renders.at(-1).id, problem });
+    this.emit("message", { type: "result", id: this.renders.at(-1).id, offset: 0, results: [{ problem }] });
   }
 }
 
 class Queue extends WorkerQueue {
   constructor(worker, prep, timing = {}) {
     super(
-      { pendingJobs: 8, pendingBytes: 2000, cacheBytes: 100, cacheEntries: 8 },
+      { pendingWork: 8, pendingBytes: 2000, cacheBytes: 100, cacheEntries: 8 },
       { onChange() {}, url: new URL(import.meta.url), timeoutMs: 5000, ...timing },
     );
     this.fake = worker;

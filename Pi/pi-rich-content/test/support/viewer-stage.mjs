@@ -82,6 +82,7 @@ export function viewerFixture(t, { columns = 160, rows = 40, mode = "fullscreen"
   const scope = sessionScope(tempDir(t), { ui, screen, settings: { "keys.viewer": "ctrl+shift+v" } });
   const viewer = new Viewer({
     scope,
+    chat: { toggle: () => viewer.setVisible(!viewer.isOpen, true) },
     copy: (text) => copied.push(text),
     closed: () => {
       closed++;
@@ -169,6 +170,14 @@ export function viewerFixture(t, { columns = 160, rows = 40, mode = "fullscreen"
       send(0, x, y, "m");
     },
     show: (start = items[1], options = { placement: "side", focus: false }, all = items) =>
-      viewer.show({ items: () => all, start }, options),
+      viewer.show(
+        {
+          count: () => all.length,
+          index: (key) => all.findIndex((item) => item.key === key),
+          select: (index, selected) => selected(all.at(index)),
+          start,
+        },
+        options,
+      ),
   };
 }

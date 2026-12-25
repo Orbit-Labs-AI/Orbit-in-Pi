@@ -16,9 +16,22 @@ body { max-width: 760px; margin: 0 auto; padding: 24px; }
  * What macOS reads of a text document no reader here can open, such as RTF or a Word file from the nineties: the text
  * with its plain formatting, without the layout.
  */
+export async function convertedText(file: string): Promise<string> {
+  const options = { timeout: 7500, killSignal: "SIGKILL" as const, maxBuffer: MAX_BYTES };
+  const { stdout } = await promisify(execFile)(TEXTUTIL, ["-noload", "-convert", "html", "-stdout", file], options);
+  return stdout;
+}
+
+const plainWords = (html: string): string =>
+  html
+    .replace(/^[^]*<body[^>]*>/i, "")
+    .replace(/<[^>]*>|&nbsp;/g, "")
+    .trim();
+
 export async function convertedPage(file: string): Promise<string> {
-  const options = { timeout: 10_000, maxBuffer: MAX_BYTES };
-  const { stdout } = await promisify(execFile)(TEXTUTIL, ["-convert", "html", "-stdout", file], options);
+  const stdout = await convertedText(file);
+  // The converter makes an empty page of a file it cannot make out, and says nothing.
+  if (!plainWords(stdout)) throw new Error("There is no text in it.");
   const note = `<p class="note">The text of ${escapeHtml(basename(file))}. Its layout cannot be shown here.</p>`;
   return intoHead(stdout, STYLE).replace(/<body[^>]*>/i, (body) => `${body}\n${note}`);
 }

@@ -5,10 +5,11 @@ import {
   imagesIn,
   MAX_PLACEHOLDER_DIMENSION,
   placeholderRows,
-  pngPixels,
+  pixelCount,
+  type DeflatedPixels,
   validId,
 } from "./kitty-wire.ts";
-export { FIRST_COLUMN, PLACEHOLDER, PLACEHOLDER_CELLS, markCell, imageIdAt } from "./kitty-wire.ts";
+export { markCell, imageIdAt } from "./kitty-wire.ts";
 
 export type SequenceSink = (text: string) => void;
 
@@ -22,7 +23,7 @@ interface KittyTransportOptions {
 }
 
 interface Placement {
-  data: string;
+  data: string | DeflatedPixels;
   columns: number;
   rows: number;
   pixels: number;
@@ -30,9 +31,12 @@ interface Placement {
   asked: boolean;
 }
 
-/** What one transport keeps in the terminal. 32 million pixels are 128 MB there, of the 320 MB Kitty and Ghostty give a screen. */
+// The terminal stores RGBA. Share 256 MB between layers instead of reserving 128 MB for each.
+// Leave room for the viewer and always admit at least one maximum-size picture per layer.
+const SCREEN_PIXELS = 64_000_000;
+const LAYER_PIXELS = 48_000_000;
+const FRAME_PIXELS = 4_000_000;
 const MAX_SENT = 1024;
-const MAX_SENT_PIXELS = 32_000_000;
 const MAX_HELD = 4096;
 const MAX_HELD_BYTES = 64_000_000;
 const MAX_KEYS = 65_536;
@@ -51,8 +55,10 @@ export class KittyTransport {
   private bytes = 0;
   private sent = 0;
   private sentPixels = 0;
+  private otherPixels?: () => number;
   private disposed = false;
   private scheduled = false;
+  private renewing = false;
   private epoch = 0;
 
   constructor(options: KittyTransportOptions) {
@@ -114,14 +120,16 @@ export class KittyTransport {
     const previousSink = this.write;
     const binding = observeFrames(terminal, {
       drawing: (ids) => this.draw(ids),
+      pixels: () => this.sentPixels,
       cleared: () => {
         for (const placement of this.placements.values()) this.unsend(placement);
       },
     });
     this.write = binding.write;
+    this.otherPixels = binding.otherPixels;
     this.unbind = () => {
       this.epoch++;
-      this.scheduled = false;
+      this.scheduled = this.renewing = false;
       this.pending.clear();
       for (const [id, item] of this.placements)
         if (item.sent) {
@@ -131,6 +139,7 @@ export class KittyTransport {
       this.eraseExpired();
       binding.dispose();
       this.write = previousSink;
+      this.otherPixels = undefined;
       this.unbind = undefined;
     };
   }
@@ -151,7 +160,7 @@ export class KittyTransport {
   }
 
   // Upload on the write or the next microtask, never during render: Pi can erase the screen before the frame.
-  transmit(id: number, base64Data: string, columns: number, rows: number): boolean {
+  transmit(id: number, data: string | DeflatedPixels, columns: number, rows: number): boolean {
     if (
       this.disposed ||
       !this.options.enabled() ||
@@ -166,12 +175,12 @@ export class KittyTransport {
       this.ask(id, known);
       return true;
     }
-    const pixels = pngPixels(base64Data);
+    const pixels = pixelCount(data);
     if (pixels === undefined) return false;
-    const placement = { data: base64Data, columns, rows, pixels, sent: false, asked: true };
+    const placement = { data, columns, rows, pixels, sent: false, asked: true };
     this.placements.set(id, placement);
     this.expired.delete(id);
-    this.bytes += base64Data.length;
+    this.bytes += data.length;
     this.ask(id, placement);
     const over = (share: number) => this.placements.size > MAX_HELD * share || this.bytes > MAX_HELD_BYTES * share;
     if (over(1)) this.giveUp(over, this.visible() ?? new Set());
@@ -192,10 +201,11 @@ export class KittyTransport {
     queueMicrotask(() => {
       if (this.disposed || epoch !== this.epoch) return;
       this.scheduled = false;
+      const visible = this.pending.size || this.renewing ? this.visible() : undefined;
+      if (this.renewing) this.finishResize(visible);
       const ids = [...this.pending];
       this.pending.clear();
       this.eraseExpired();
-      const visible = ids.length ? this.visible() : undefined;
       this.draw(new Set(visible ? ids.filter((id) => visible.has(id)) : ids));
     });
   }
@@ -211,6 +221,7 @@ export class KittyTransport {
     for (const id of ids) {
       const placement = this.placements.get(id);
       if (!placement) continue;
+      placement.asked = true;
       this.placements.delete(id);
       this.placements.set(id, placement);
       if (placement.sent) continue;
@@ -219,13 +230,16 @@ export class KittyTransport {
       this.sentPixels += placement.pixels;
       fresh.set(id, placement);
     }
-    if (this.sent > MAX_SENT || this.sentPixels > MAX_SENT_PIXELS) this.makeRoom(ids, fresh);
+    if (!fresh.size) return;
+    const room = Math.min(LAYER_PIXELS, SCREEN_PIXELS - (this.otherPixels?.() ?? 0));
+    if (this.sent > MAX_SENT || this.sentPixels > room) this.makeRoom(ids, fresh, room);
     for (const [id, placement] of fresh) if (placement.sent) this.send(id, placement);
   }
 
   // A fullscreen scroll may reveal an old picture, so reclaim only off-screen terminal copies.
-  private makeRoom(drawn: ReadonlySet<number>, fresh: ReadonlyMap<number, Placement>): void {
-    const over = (share: number) => this.sent > MAX_SENT * share || this.sentPixels > MAX_SENT_PIXELS * share;
+  private makeRoom(drawn: ReadonlySet<number>, fresh: ReadonlyMap<number, Placement>, room: number): void {
+    const over = (share: number) =>
+      this.sent > MAX_SENT * share || this.sentPixels > Math.max(FRAME_PIXELS, room * share);
     const visible = this.visible(),
       gone: number[] = [];
     if (!visible) {
@@ -276,8 +290,12 @@ export class KittyTransport {
   }
 
   private send(id: number, placement: Placement): void {
-    const { data: base64Data, columns, rows } = placement;
-    const command = graphicsCommand(`a=T,f=100,q=2,U=1,C=1,i=${id},c=${columns},r=${rows}`, base64Data);
+    const { data, columns, rows } = placement;
+    const format = typeof data === "string" ? "f=100" : `f=32,o=z,s=${data.width},v=${data.height}`;
+    const command = graphicsCommand(
+      `a=T,${format},q=2,U=1,C=1,i=${id},c=${columns},r=${rows}`,
+      typeof data === "string" ? data : data.base64(),
+    );
     try {
       this.write(command);
     } catch {
@@ -319,27 +337,26 @@ export class KittyTransport {
   }
 
   renew(): void {
-    const visible = this.visible(),
-      gone: number[] = [];
+    for (const placement of this.placements.values()) placement.asked = false;
+    this.renewing = true;
+    this.schedule();
+  }
+
+  // Only after the new frame do we know which old widths were not reused.
+  private finishResize(visible: ReadonlySet<number> | undefined): void {
+    this.renewing = false;
     for (const [id, placement] of this.placements) {
-      if (placement.asked && visible?.has(id)) {
-        // If Pi actually clears the screen the frame observer marks it unsent.
-        placement.asked = false;
-        continue;
-      }
-      if (placement.sent) gone.push(id);
-      if (placement.asked) this.unsend(placement);
-      else this.remove(id, placement);
-      placement.asked = false;
+      if (placement.asked || visible?.has(id)) continue;
+      if (placement.sent) this.expired.add(id);
+      this.remove(id, placement);
     }
     // Every width gives a formula another key: numbers nobody uses go too, or a window that is dragged would use them up.
     for (const id of this.keys.keys()) if (!this.placements.has(id) && !this.past.has(id)) this.keys.delete(id);
-    this.erase(gone);
   }
 
   reset(): void {
     this.epoch++;
-    this.scheduled = false;
+    this.scheduled = this.renewing = false;
     this.pending.clear();
     for (const [id, placement] of this.placements) if (placement.sent) this.expired.add(id);
     this.eraseExpired();

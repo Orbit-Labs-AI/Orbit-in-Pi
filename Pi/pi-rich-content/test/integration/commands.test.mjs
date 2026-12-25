@@ -16,12 +16,14 @@ const groups = {
   input: "mode assist dock",
   attachments: "enabled files mentions sendImages compress preview transcript maxMB",
   artifacts: "enabled open libraries picture",
-  keys: "viewer approve attachments",
+  viewer: "place",
+  keys: "viewer approve source attachments reply aside",
+  replies: "bar",
   update: "check",
 };
 const names = Object.entries(groups).flatMap(([group, keys]) => keys.split(" ").map((key) => group + "." + key));
 const verbs =
-  "status settings set reset on off copy attachments view source preview export setup demo repaint update uninstall help".split(
+  "status settings set reset on off copy reply aside attachments view source preview export setup demo repaint update uninstall help".split(
     " ",
   );
 test("the real /rich command still offers all switches, actions, completions and configured shortcuts", async (t) => {
@@ -38,9 +40,14 @@ test("the real /rich command still offers all switches, actions, completions and
   assert.deepEqual(await values("set enabled "), ["set enabled on", "set enabled off"]);
   assert.deepEqual(await values("setup "), ["setup install"]);
   assert.equal(await values("status"), undefined);
+  const { schema } = createSettings(dir);
   const settings = createSettings(dir).load();
-  for (const key of ["keys.approve", "keys.viewer", "keys.attachments"])
+  for (const key of names.filter((name) => name.startsWith("keys.")))
     assert.ok(runner.getShortcuts({}).has(settings.get(key)), key);
+  for (const platform of ["mac", "other"]) {
+    const shortcuts = Object.values(schema).flatMap(({ text }) => text.platformKeys?.[platform] ?? []);
+    assert.deepEqual(shortcuts, [...new Set(shortcuts)], "two of them would share one shortcut");
+  }
   await rich("help");
   for (const name of verbs) assert.ok(notifications.at(-1).message.includes(name), name);
   await rich("set attachments.maxMB 100");

@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext, MarkdownTransformContext } from "@
 import * as tui from "@earendil-works/pi-tui";
 import { AnswerCommands } from "../answers/answer-commands.ts";
 import type { ArtifactPage, ArtifactReport } from "../artifacts/report.ts";
-import { artifactTool } from "../artifacts/tool.ts";
+import { artifactStream, artifactTool } from "../artifacts/tool.ts";
 import { Attachments } from "../attachments/attachments.ts";
 import { WorkingCopies } from "../attachments/working-copies.ts";
 import { sweepAbandoned } from "../files/temporary.ts";
@@ -12,8 +12,11 @@ import { Disposal } from "../host/disposal.ts";
 import { hearLinkClicks } from "../host/link-clicks.ts";
 import { SessionScope } from "../host/scope.ts";
 import { command, ID_PREFIX, IDENTITY } from "../identity.ts";
-import { formatKey } from "../kit/keys.ts";
 import { errorMessage } from "../kit/text.ts";
+import { placeFor, SplitUnavailable, type Place } from "../pane/place.ts";
+import { resume } from "../pane/reload.ts";
+import type { Quote, WaitingQuote } from "../replies/quote.ts";
+import { Replies } from "../replies/replies.ts";
 import type { Settings } from "../settings.ts";
 import { SetupCommand } from "../setup/command.ts";
 import { hearPictureClicks } from "../viewer/picture-clicks.ts";
@@ -28,6 +31,7 @@ const EMPTY: tui.Component = { render: () => [], invalidate: () => undefined };
 export class RichSession {
   readonly scope: SessionScope;
   readonly attachments: Attachments;
+  readonly replies: Replies;
   readonly workingCopies: WorkingCopies;
   readonly answers: AnswerCommands;
   readonly setup: SetupCommand;
@@ -38,6 +42,10 @@ export class RichSession {
   /** Loaded with the first thing that is opened. */
   #viewer: Promise<SessionViewer> | undefined;
   #opened: SessionViewer | undefined;
+  viewerPlace: Place | undefined;
+  #reload = false;
+  /** The passages at the prompt, for a viewer that opens later. */
+  #waiting: readonly WaitingQuote[] = [];
 
   private constructor(scope: SessionScope) {
     this.scope = scope;
@@ -53,12 +61,27 @@ export class RichSession {
     this.attachments = new Attachments(scope, {
       copies: this.workingCopies,
       open: (items, start) => this.view((viewer) => viewer.openItems(items, { start, by: "click" })),
+      show: (quote) => this.replies.show(quote),
+      free: () => this.replies.collect(),
+      note: () => this.replies.asides.note,
+      waiting: (quotes) => {
+        this.#waiting = quotes;
+        this.#opened?.mark(quotes);
+      },
     });
     this.#undo.add(() => this.attachments.dispose());
+    this.replies = new Replies(scope, {
+      reply: (quote) => this.attachments.reply(quote),
+      focus: () => this.#opened?.leave(),
+      open: (path, passage) => this.view((viewer) => viewer.openFile(path, passage)),
+      repaint: () => this.repaint(),
+    });
+    this.#undo.add(() => this.replies.dispose());
     this.answers = new AnswerCommands(scope);
     this.#undo.add(() => this.answers.dispose());
     this.setup = new SetupCommand(scope);
     this.#undo.add(() => this.setup.dispose());
+    this.#undo.add(() => this.#opened?.dispose(this.#reload));
   }
 
   /** Nothing of a session that fails to start stays behind. */
@@ -67,10 +90,14 @@ export class RichSession {
     ctx: ExtensionContext,
     settings: Settings,
     agentDir: string,
+    reloaded: boolean,
   ): Promise<RichSession> {
     const session = new RichSession(new SessionScope(pi, ctx, settings, agentDir));
     try {
       session.#hook();
+      session.replies.begin(reloaded);
+      const saved = resume(session.scope);
+      if (saved) await session.#loadViewer(saved);
       sweepAbandoned();
       return session;
     } catch (error) {
@@ -102,9 +129,26 @@ export class RichSession {
     return this.renderer?.transform(markdown, context) ?? markdown;
   }
 
-  settingsChanged(): void {
+  settingsChanged(keys: readonly string[]): void {
     if (!this.scope.enabled) this.renderer?.releaseVisuals();
-    this.renderer?.refresh();
+    // The input field reads its settings each time it is drawn; the transcript has nothing to do with them.
+    if (keys.every((key) => key.startsWith("input."))) this.scope.requestRender();
+    else this.renderer?.refresh();
+    this.#viewerSettings();
+  }
+
+  #viewerSettings(): void {
+    if (!this.#opened) return;
+    if (!this.scope.enabled || this.viewerPlace?.place !== placeFor(this.scope).place) this.#discardViewer();
+    else this.#opened.settingsChanged();
+  }
+
+  #discardViewer(): void {
+    const old = this.#opened;
+    this.#opened = this.#viewer = this.viewerPlace = undefined;
+    void old
+      ?.dispose()
+      .catch((error) => this.scope.notify(errorMessage(error, "Could not close the viewer."), "warning"));
   }
 
   /** Reads Pi's own settings again, and draws anew if they changed what may be drawn. */
@@ -113,11 +157,25 @@ export class RichSession {
     const changed = await surface.refresh(ctx);
     if (!changed || !this.scope.live) return;
     if (!surface.showImages) this.renderer?.releaseVisuals();
+    this.#viewerSettings();
     this.renderer?.refresh();
+  }
+
+  readonly streaming = artifactStream((generated) => {
+    if (this.scope.enabled && this.scope.settings.get("artifacts.open") !== "off")
+      this.view((viewer) => viewer.warm(generated));
+  });
+
+  cancelWarm(): void {
+    void this.#viewer?.then(
+      (viewer) => viewer.cancelWarm(),
+      () => undefined,
+    );
   }
 
   messageStart(message: { role: string; content?: unknown }): void {
     this.attachments.messageStart(message);
+    this.replies.hear(message);
     void this.#viewer?.then(
       (viewer) => viewer.messageStart(message),
       () => undefined,
@@ -126,9 +184,30 @@ export class RichSession {
 
   /** Runs something in the viewer, which loads with its first use. */
   view(use: (viewer: SessionViewer) => void | Promise<void>): void {
-    void this.#loadViewer()
-      .then((viewer) => (this.scope.live ? use(viewer) : undefined))
-      .catch((error) => this.scope.notify(errorMessage(error, "The viewer could not open."), "warning"));
+    void this.#withViewer(use).catch((error) =>
+      this.scope.notify(errorMessage(error, "The viewer could not open."), "warning"),
+    );
+  }
+
+  async #withViewer<T>(use: (viewer: SessionViewer) => T | Promise<T>): Promise<T> {
+    if (this.#opened?.state === "closed" && this.viewerPlace?.place !== placeFor(this.scope).place)
+      this.#discardViewer();
+    const viewer = await this.#loadViewer();
+    this.scope.signal.throwIfAborted();
+    try {
+      return await use(viewer);
+    } catch (error) {
+      if (!(error instanceof SplitUnavailable) || !this.scope.live) throw error;
+      // A warm-up and the tool itself can be waiting for the same refused split.
+      if (this.#opened === viewer) {
+        this.#discardViewer();
+        const place = placeFor(this.scope, error.message);
+        this.scope.notify("Viewer: " + place.reason + ". Using " + place.place + ".", "warning");
+        return use(await this.#loadViewer(undefined, place));
+      }
+      if (!this.#viewer) throw error;
+      return use(await this.#viewer);
+    }
   }
 
   viewAttachments(): void {
@@ -138,15 +217,26 @@ export class RichSession {
   }
 
   async present(artifact: ArtifactPage, wants: { picture: boolean }): Promise<ArtifactReport> {
-    return (await this.#loadViewer()).present(artifact, wants);
+    return this.#withViewer((viewer) => viewer.present(artifact, wants));
   }
 
-  /** How the user opens an artifact, as the transcript and the model say it. */
+  /** How the user opens an artifact that waits, as the model is told. */
   opening(picture: boolean): string {
-    const { settings, surface } = this.scope;
-    const key = settings.get("keys.viewer");
-    const way = key ? formatKey(key) : command("view");
-    return picture && surface.showImages && surface.fullscreen ? `${way} or a click on its picture` : way;
+    const way = this.scope.shortcut("keys.viewer") || command("view");
+    return picture && this.#drawsPictures ? `${way} or a click on its picture` : way;
+  }
+
+  /** How the user gets back to an artifact, as the transcript says it: the viewer may be open beside it. */
+  returning(picture: boolean): string {
+    const key = this.scope.shortcut("keys.viewer");
+    const viewer = key ? `${key} toggles the viewer` : `${command("view")} opens the viewer`;
+    return picture && this.#drawsPictures ? `Click its picture to open it · ${viewer}` : viewer;
+  }
+
+  /** Whether the transcript has pictures one can click. */
+  get #drawsPictures(): boolean {
+    const { fullscreen, protocol, showImages } = this.scope.surface;
+    return showImages && fullscreen && Boolean(protocol);
   }
 
   repaint(): void {
@@ -154,17 +244,43 @@ export class RichSession {
     this.renderer?.reset();
   }
 
-  dispose(): Promise<void> {
+  dispose(reload = false): Promise<void> {
+    this.#reload = reload;
     this.scope.end();
     return this.#undo.run();
   }
 
-  #loadViewer(): Promise<SessionViewer> {
-    this.#viewer ??= import("../viewer/session-viewer.ts").then(({ SessionViewer }) => {
-      this.scope.signal.throwIfAborted();
-      const viewer = new SessionViewer(this.scope, { measure: () => this.renderer?.measureCells() });
-      this.#undo.add(() => viewer.dispose());
+  /** A passage the user picked in the viewer, where they get to hear what became of it. */
+  #quoted(quote: Quote, aside: boolean): string {
+    if (aside) {
+      void this.replies.asides.open(quote);
+      return "Opening a side conversation…";
+    }
+    try {
+      return this.replies.deliver(quote) ? "At your prompt" : "Waiting—finish or clear the command at your prompt";
+    } catch (error) {
+      return errorMessage(error);
+    }
+  }
+
+  #loadViewer(saved?: ReturnType<typeof resume>, selected?: Place): Promise<SessionViewer> {
+    this.#viewer ??= import("../pane/session.ts").then(async ({ viewerFor }) => {
+      this.viewerPlace = selected ?? placeFor(this.scope);
+      const viewer = await viewerFor(
+        this.scope,
+        {
+          place: this.viewerPlace,
+          measure: () => this.renderer?.measureCells(),
+          quote: (quote, aside) => this.#quoted(quote, aside),
+        },
+        saved,
+      );
+      if (!this.scope.live) {
+        await viewer.dispose();
+        this.scope.signal.throwIfAborted();
+      }
       this.#opened = viewer;
+      viewer.mark(this.#waiting);
       return viewer;
     });
     return this.#viewer;
@@ -179,21 +295,23 @@ export class RichSession {
         this.#opened?.reconcile();
         return widget.render(width);
       },
-      invalidate: () => widget.invalidate(),
+      invalidate: () => {
+        this.#opened?.settingsChanged();
+        widget.invalidate();
+      },
     };
   }
 
   /** A picture of the transcript: only where the viewer can show it, else the click selects text as before. */
   #openPicture(data: string, mimeType: string): boolean {
-    if (!this.scope.enabled || !this.scope.surface.showImages) return false;
+    if (!this.scope.enabled) return false;
     this.view((viewer) => viewer.openPicture(data, mimeType));
     return true;
   }
 
   /** A document an answer links opens in the viewer as well; source files stay with the user's editor. */
   #openDocument(url: string): boolean {
-    const { enabled, surface } = this.scope;
-    if (!enabled || !surface.showsPages || !url.startsWith("file:")) return false;
+    if (!this.scope.enabled || !url.startsWith("file:")) return false;
     const path = fileURLToPath(url);
     const type = namedType(path);
     if (!type?.reader || type.reader === "text") return false;
@@ -213,6 +331,7 @@ export function artifactToolFor(
     pictures: () => settings.get("artifacts.picture"),
     online: () => settings.get("artifacts.libraries"),
     opening: (picture) => session()?.opening(picture) ?? command("view"),
+    returning: (picture) => session()?.returning(picture) ?? "",
     present: (artifact, wants) => {
       const running = session();
       if (!running) throw new Error("The session has ended.");

@@ -2,6 +2,7 @@ import { command, IDENTITY } from "../identity.ts";
 import type { VersionRecord } from "../kit/lifecycle/record.ts";
 import { dataDirectory } from "../kit/package.ts";
 import { formatBytes, plural } from "../kit/text.ts";
+import { placeFor } from "../pane/place.ts";
 import type { TerminalReport } from "../terminal/terminal.ts";
 import type { Renderer } from "./renderer.ts";
 import type { RichSession } from "./session.ts";
@@ -30,6 +31,7 @@ interface StatusSnapshot {
   readonly showImages: boolean;
   /** What the terminal can do, whatever the user's preferences are. */
   readonly terminal: TerminalReport;
+  readonly viewer: string;
   readonly renderer: (Renderer["status"] & { readonly inputReady: boolean }) | undefined;
   readonly attachments: { images: number; files: number; bytes: number; problem?: string | undefined };
   readonly settings: {
@@ -56,7 +58,9 @@ export function statusOf(
 ): StatusReport {
   const { settings, surface, enabled, agentDir } = session.scope;
   const { renderer, problem } = session;
+  const viewer = session.viewerPlace ?? placeFor(session.scope);
   return reportOf({
+    viewer: `${viewer.place} · ${viewer.reason}`,
     pi,
     mode,
     enabled,
@@ -98,10 +102,13 @@ function mathNow({
   const row = (value: string, why: string, tone: Row["tone"] = "text") => ({ label: "Math now", value, why, tone });
   if (!renderer) return row("Native Pi", problem ?? "The renderer is not available.", "warning");
   if (!enabled) return row("Native Pi", `${IDENTITY.product} is off. ${command("on")} enables it.`);
-  if (settings.math === "text") return row("Text only", "Text math was explicitly selected.");
-  if (!showImages) return row("Text only", "Pi images are off (terminal.showImages).");
+  if (settings.math === "text")
+    return row("Text only", `Text math was explicitly selected. Run ${command("set render.math auto")} for images.`);
+  if (!showImages)
+    return row("Text only", "Pi images are off (terminal.showImages). Turn on Show images in /settings.");
   if (terminal.path === "text") return row("Text only", terminal.reason);
-  if (renderer.math.disposed) return row("Text only", "The math worker is unavailable.", "warning");
+  if (renderer.math.disposed)
+    return row("Text only", "The math worker is unavailable. Run /reload to restart it.", "warning");
   if (renderer.math.disabled) {
     return row(
       "Text fallback; cached images may remain",
@@ -141,7 +148,7 @@ function inputView({ enabled, renderer, settings }: StatusSnapshot): string {
   if (!renderer || !enabled) return "Native source · renderer off/unavailable";
   if (settings.input === "source") return `Source · explicitly selected${dock}`;
   return renderer.inputReady
-    ? `Rich · help ${onOff(settings.assist).toLowerCase()}${dock}`
+    ? `Rich · assist ${onOff(settings.assist).toLowerCase()}${dock}`
     : `Native source · custom/incompatible editor${dock}`;
 }
 
@@ -162,7 +169,8 @@ function workerState(math: Renderer["status"]["math"] | undefined): string {
   if (!math || math.disposed) return "Unavailable";
   if (math.disabled) return "Stopped after failures · /reload retries";
   if (math.retiring) return "Retiring";
-  return math.workerStarts === 0 ? "Not started (lazy)" : "Available";
+  if (!math.workerStarts) return "Not started (lazy)";
+  return math.worker ? "Available" : "Idle";
 }
 
 function packageRows({ folder, install, settings }: StatusSnapshot): Row[] {
@@ -193,7 +201,7 @@ function detailsOf(state: StatusSnapshot): Section[] {
       ],
     },
     {
-      title: "MathJax · local worker",
+      title: "Formulas · local worker",
       rows: [
         { label: "Worker", value: workerState(math), tone: math?.disabled ? "warning" : "text" },
         { label: "Completed", value: count(math?.completed) },
@@ -260,6 +268,7 @@ export function reportOf(state: StatusSnapshot): StatusReport {
           { label: "Terminal", value: `${terminal.program} · ${state.mode} TUI` },
           { label: "Protocol", value: terminal.protocol ? PROTOCOLS[terminal.protocol] : "None detected" },
           { label: "Capability", value: CAPABILITIES[terminal.path] },
+          { label: "Viewer", value: state.viewer },
         ],
       },
       {
@@ -277,11 +286,7 @@ export function reportOf(state: StatusSnapshot): StatusReport {
       },
       {
         title: "Commands · after closing",
-        rows: [
-          { label: "Settings", value: `${command("settings")} · every switch` },
-          { label: "Try it", value: `${command("demo math")} · formula samples` },
-          { label: "Everything", value: command("help") },
-        ],
+        rows: [{ label: "Try it", value: `${command("settings")} · ${command("demo math")} · ${command("help")}` }],
       },
     ],
     details: detailsOf(state),

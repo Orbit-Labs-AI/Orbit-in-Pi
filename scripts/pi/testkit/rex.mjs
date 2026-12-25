@@ -99,30 +99,55 @@ export class FakeRex {
   }
 
   #block(verb, block) {
-    if (!blocksOf(this.state.layout).includes(block)) throw new Error(`no such block: ${block}`);
-    if (verb === "close") this.drop(block);
+    const detached = (this.state.detached ??= []);
+    if (!blocksOf(this.state.layout).includes(block) && !detached.includes(block))
+      throw new Error(`block target "${block}" not found`);
+    if (verb === "close") {
+      this.drop(block);
+      this.state.detached = detached.filter((id) => id !== block);
+    }
     if (verb === "focus") this.state.focused = block;
     return {};
   }
 
   #api(method, params) {
-    if (method === "session.view") return { windows: [{ layers: [{ layout: this.state.layout }] }] };
+    if (method === "session.view")
+      return { windows: [{ layers: [{ layout: this.state.layout }], focused_block_id: this.state.focused }] };
     if (method === "session.new_split") return this.#split(params);
+    if (method === "session.detach_block") {
+      const block = params.block_id;
+      if (!this.panes.includes(block)) throw new Error("no such pane");
+      this.drop(block);
+      (this.state.detached ??= []).push(block);
+      if (this.state.focused === block) this.state.focused = this.self;
+      return {};
+    }
+    if (method === "session.move_block") {
+      const { block_id: block, anchor_block_id: anchor } = params;
+      if (!this.state.detached?.includes(block)) throw new Error("no such detached pane");
+      this.#place(block, anchor, params);
+      this.state.detached = this.state.detached.filter((id) => id !== block);
+      return {};
+    }
     if (method === "session.resize_pane") return this.#resize(params);
     throw new Error(`unexpected method ${method}`);
   }
 
-  #split({ anchor_id: anchor, direction, side, ratio, focus, layout }) {
+  #split(params) {
     const block = `block:${this.state.next++}`;
-    const { label, options } = layout.block;
+    const { label, options } = params.layout.block;
     this.state.programs[block] = { label, ...options };
+    this.#place(block, params.anchor_id, params);
+    if (params.focus) this.state.focused = block;
+    return { block_ids: [block] };
+  }
+
+  #place(block, anchor, { direction, side, ratio }) {
     this.state.layout = replace(this.state.layout, anchor, (node) => {
       const [before, after] = side === "before" ? [{ block_id: block }, node] : [node, { block_id: block }];
       return { split: { split_id: `split:${this.state.next++}`, direction, ratio, before, after } };
     });
     if (!blocksOf(this.state.layout).includes(block)) throw new Error(`no such anchor: ${anchor}`);
-    if (focus) this.state.focused = block;
-    return { block_ids: [block] };
   }
 
   #resize({ before_block_id: first, after_block_id: second, direction, ratio }) {

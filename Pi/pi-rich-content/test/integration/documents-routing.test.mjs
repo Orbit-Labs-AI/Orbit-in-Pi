@@ -68,9 +68,12 @@ test("a later range read failure reaches the PDF reader, not a blank loading scr
       responseHeaders: [{ name: "content-type", value: "text/plain" }],
     };
   });
-  const start = performance.now();
-  const page = await f.open("scan.pdf");
-  assert.ok(performance.now() - start < 5000, "a failed range must not wait out the reader timeout");
+  const page = await f.browser.page(join(f.directory, "scan.pdf"));
+  await page.resize(800, 600);
+  await page.refresh();
+  // Inspect the reader’s own completion, not the tool’s best-effort timeout fallback.
+  const message = await f.evaluate("globalThis.documentReady.then(() => document.body.innerText)");
+  assert.match(message, /The scan changed\. Reload it\./);
   assert.ok(chunks > 1);
   assert.match(await f.text(page), /cannot be shown|[Rr]eload|[Ff]ailed|[Cc]ould not/);
   assert.ok(page.problems.length);

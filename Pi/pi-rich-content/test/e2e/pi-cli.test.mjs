@@ -47,6 +47,10 @@ for (const mode of ["fullscreen", "regular"]) {
       assert.match(view, /─+ python ─+/, "the code block is framed with its language");
       assert.ok(view.includes("def double(x):") && view.includes("    return x * 2"), "code keeps its indentation");
       assert.match(view, /Name\s+Score/);
+      await ui.see(
+        () => f.session(mode).some((entry) => entry.message?.role === "assistant"),
+        "the answer was committed before copying it",
+      );
       ui.send("/rich copy last");
       await ui.see((view) => /Copied .*2 lines\./.test(view), "the last code block was copied");
       ui.send("/rich copy all");

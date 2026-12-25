@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
-import { typesetCells, geometryCacheStatus } from "../../src/pictures/math-worker.mjs";
+import { typesetCells, geometryCacheStatus } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, plainTheme } from "../support/host.mjs";
 
 const request = (source) => ({ source, foreground: "#dddddd", emPx: 16 });
@@ -26,24 +26,29 @@ async function waitFor(predicate, timeoutMs = 10_000) {
   }
 }
 
-function cacheFor(t, onChange = () => {}, timeoutMs = 5000) {
-  const cache = new MathCache(onChange, timeoutMs);
+function cacheFor(t, onChange = () => {}, timeoutMs = 5000, limits) {
+  const cache = new MathCache(onChange, timeoutMs, limits);
   t.after(() => cache.dispose());
   return cache;
 }
 
 // Keep the real Worker lifecycle, but control replies for queue/accounting tests.
 // TS-private state is inspected only here; no production injection API is needed.
-function controlled(t, onChange) {
-  const cache = cacheFor(t, onChange);
+function controlled(t, onChange, limits) {
+  const cache = cacheFor(t, onChange, undefined, limits);
   cache.prewarm();
   const worker = cache.worker;
   const messages = [];
   t.mock.method(worker, "postMessage", (message) => messages.push(message));
   const reply = (result = sample) => {
     const message = messages.shift();
-    assert.ok(message, "there must be exactly one active job to reply to");
-    worker.emit("message", { id: message.id, result });
+    assert.ok(message, "a batch is outstanding");
+    worker.emit("message", {
+      type: "result",
+      id: message.id,
+      offset: 0,
+      results: message.requests.map(() => ({ result })),
+    });
   };
   return { cache, worker, messages, reply };
 }
@@ -62,7 +67,7 @@ test("construction is lazy, prewarming is explicit/idempotent, and status measur
   assert.equal(cache.status().pending, 0);
   const input = request(String.raw`\int_0^1 x^2\,dx`);
   const start = performance.now();
-  assert.equal(cache.get(input), undefined, "the first lookup never synchronously typesets");
+  assert.equal(cache.get(input), "waiting", "the first lookup never synchronously typesets");
   assert.equal(changes, 0);
   await waitFor(() => cache.status().pending === 0);
   const status = cache.status();
@@ -84,11 +89,13 @@ test("closed streaming inline/display formulas asynchronously upgrade without bl
   const writes = [];
   let changes = 0;
   const cache = cacheFor(t, () => changes++);
+  const warmMath = t.mock.fn(() => cache.prewarm());
   const adapter = installAdapter(tui, piVersion, {
     enabled: () => true,
     images: () => true,
     placeholders: () => true,
     foreground: () => "#dddddd",
+    warmMath,
     math: (input) => cache.get(input),
     sequence: (value) => writes.push(value),
     warn: () => assert.fail("Unexpected host incompatibility"),
@@ -103,8 +110,19 @@ test("closed streaming inline/display formulas asynchronously upgrade without bl
       transform: (value) =>
         adapter.transform(value, { messageType: "assistant", isStreaming: true, availableWidth: 80 }),
     });
-  markdown("Before $x_i").render(80);
+  markdown("Prose, $50 and `$x_i`").render(80);
+  const graphics = tui.getCapabilities();
+  tui.setCapabilities({ ...graphics, images: null });
   markdown("$$\\frac{1}{2}").render(80);
+  tui.setCapabilities(graphics);
+  assert.equal(cache.status().workerStarts, 0);
+  markdown("Before $x_i").render(80);
+  assert.equal(cache.status().workerStarts, 1, "Pi recognized an unfinished formula, but its source is not submitted");
+  for (const open of ["$$\\frac{1}{2}", "```math\nx_i"]) {
+    const before = warmMath.mock.callCount();
+    markdown(open).render(80);
+    assert.ok(warmMath.mock.callCount() > before, "each unfinished display form independently requests warmup");
+  }
   assert.equal(cache.status().attempted, 0, "unclosed formulas must not enter the worker");
   const source = "Before $x_i$ after.\n\n$$\\frac{1}{2}$$";
   const component = markdown(source);
@@ -116,7 +134,7 @@ test("closed streaming inline/display formulas asynchronously upgrade without bl
   const timer = setInterval(() => ticks++, 1);
   t.after(() => clearInterval(timer));
   await waitFor(() => cache.status().pending === 0);
-  assert.ok(ticks > 0, "the UI event loop remains available while MathJax loads/renders");
+  assert.ok(ticks > 0, "the UI event loop remains available while the typesetter loads and draws");
   assert.equal(cache.status().completed, 2);
   adapter.invalidate();
   component.invalidate();
@@ -160,7 +178,7 @@ test("width/theme/cell-size changes reuse one warm geometry; timing is measured,
 });
 
 test("an evicted geometry is typeset again; what cannot be typeset is not tried again", async () => {
-  const worker = await import("../../src/pictures/math-worker.mjs?geometry-lru");
+  const worker = await import("../../src/pictures/math-typeset.mjs?geometry-lru");
   const { limits } = worker.geometryCacheStatus(),
     wide = (i) => cells("x".repeat(600) + `+${i}`);
   let count = 0;
@@ -186,29 +204,38 @@ test("an evicted geometry is typeset again; what cannot be typeset is not tried 
   worker.typesetSvg(request("z"));
 });
 
-test("a full queue protects admitted formulas and makes space for the next visible row", (t) => {
+test("math admission charges active work and request bytes, deferring overflow without a tombstone", async (t) => {
   const small = controlled(t);
-  const { limits } = small.cache.status(),
-    extra = 3;
-  for (let i = 0; i < limits.pendingJobs + extra; i++) small.cache.get(request(`x+${i}`));
-  assert.equal(small.cache.status().pending, limits.pendingJobs, "the active job counts too");
-  assert.equal(small.cache.status().attempted, limits.pendingJobs);
+  const { limits } = small.cache.status();
+  small.cache.get(request("x+0"));
+  const capacity = limits.pendingWork / small.cache.status().pendingWork;
+  for (let i = 1; i < capacity + 3; i++) small.cache.get(request(`x+${i}`));
+  const full = small.cache.status();
+  assert.equal(small.cache.get(request("x+0")), "waiting", "already admitted");
+  assert.equal(small.cache.get(request("x+" + capacity)), "waiting", "waiting for room");
+  assert.equal(full.pendingWork, limits.pendingWork);
+  assert.equal(full.pending, capacity);
+  assert.equal(full.attempted, capacity);
+  assert.equal(full.deferred, 3);
+  await Promise.resolve();
   assert.equal(small.messages.length, 1);
-  assert.equal(small.messages[0].request.source, "x+0");
+  assert.equal(small.messages[0].requests[0].source, "x+0", "the last one asked for");
+  const first = small.messages[0].requests.length;
   small.reply();
-  assert.equal(small.messages[0].request.source, "x+1");
-  small.cache.get(request("x+" + (limits.pendingJobs + extra)));
-  assert.equal(small.cache.status().attempted, limits.pendingJobs + 1, "a forgotten request can be made again");
+  assert.equal(small.messages[0].requests[0].source, "x+" + (capacity - first));
+  small.cache.get(request("x+" + capacity));
+  assert.equal(small.cache.status().attempted, capacity + 1);
 
   const large = controlled(t);
-  for (let i = 0; i < limits.pendingJobs; i++) large.cache.get(request("x%" + "a".repeat(8000) + i));
+  for (let i = 0; i < capacity; i++) large.cache.get(request("x%" + "a".repeat(8000) + i));
   const status = large.cache.status();
-  assert.ok(status.pending > 1 && status.pending < limits.pendingJobs);
+  assert.ok(status.pending > 1 && status.pending < capacity);
   assert.ok(status.pendingBytes <= limits.pendingBytes && status.pendingBytes > limits.pendingBytes - 17_000);
-  assert.equal(status.attempted, status.pending, "a forgotten request leaves no tombstone");
+  assert.ok(status.pendingWork < limits.pendingWork);
+  assert.equal(status.attempted, status.pending);
 });
 
-test("queued requests are immutable bounded snapshots; irrelevant/circular fields are not hashed or retained", (t) => {
+test("queued requests are immutable bounded snapshots; irrelevant/circular fields are not hashed or retained", async (t) => {
   const { cache, messages, reply } = controlled(t);
   const input = {
     ...request("x_i"),
@@ -218,19 +245,22 @@ test("queued requests are immutable bounded snapshots; irrelevant/circular field
   cache.get(input);
   input.source = "mutated";
   input.cells.maxColumns = 1;
-  assert.equal(messages[0].request.source, "x_i");
-  assert.equal(messages[0].request.cells.maxColumns, 24);
-  assert.equal(messages[0].request.unrelated, undefined);
+  await Promise.resolve();
+  assert.equal(messages[0].requests[0].source, "x_i");
+  assert.equal(messages[0].requests[0].cells.maxColumns, 24);
+  assert.equal(messages[0].requests[0].unrelated, undefined);
   reply();
   assert.equal(cache.status().pendingBytes, 0);
 });
 
-test("evicted results are not typeset again by repaints, and new formulas always are, with bounded hashed bookkeeping", (t) => {
+test("evicted results are not typeset again by repaints, and new formulas always are, with bounded hashed bookkeeping", async (t) => {
   const { cache, reply } = controlled(t);
   const { limits } = cache.status();
   for (let i = 0; i < limits.attempts; i++) {
     cache.get(request(`x+${i}`));
+    await Promise.resolve();
     reply();
+    assert.deepEqual(cache.get(request(`x+${i}`)), sample);
   }
   const status = cache.status();
   assert.equal(status.completed, limits.attempts);
@@ -238,15 +268,50 @@ test("evicted results are not typeset again by repaints, and new formulas always
   assert.equal(status.attempted, limits.attempts);
   assert.equal(cache.get(request("x+100")), undefined);
   assert.equal(cache.status().pending, 0, "eviction is not a retry");
-  assert.equal(cache.get(request(`x+${limits.attempts}`)), undefined);
+  assert.equal(cache.get(request(`x+${limits.attempts}`)), "waiting");
   assert.equal(cache.status().pending, 1, "a long session goes on typesetting");
   assert.equal(cache.status().attempted, limits.attempts);
+  await Promise.resolve();
   reply();
   assert.equal(cache.status().workerStarts, 1);
   const last = request(`x+${limits.attempts - 1}`);
   cache.get(last).widthPx = -1;
   assert.equal(cache.get(last).widthPx, 1, "returned images cannot corrupt cached geometry");
-  assert.ok([...cache.attempted].every((key) => /^[a-f\d]{64}$/u.test(key)));
+  assert.ok([...cache.backlog.attempted].every((key) => /^[a-f\d]{64}$/u.test(key)));
+});
+
+test("an evicted failed formula keeps its text while another answer is being typeset", async (t) => {
+  const { cache, reply } = controlled(t, undefined, { cacheEntries: 1 });
+  const prior = tui.getCellDimensions();
+  tui.setCellDimensions({ widthPx: 9, heightPx: 18 });
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => true,
+    images: () => true,
+    placeholders: () => true,
+    foreground: () => "#dddddd",
+    math: (request, visible) => cache.get(request, visible),
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => {
+    adapter.dispose();
+    tui.setCellDimensions(prior);
+  });
+  const formula = new tui.Markdown("$$\\sqrt{x}$$", 0, 0, plainTheme);
+  const draw = () => formula.render(60);
+  draw();
+  await Promise.resolve();
+  reply(null);
+  assert.equal(adapter.refreshWaiting(), 1);
+  const settled = draw();
+  assert.match(settled.join("\n"), /√/);
+  assert.equal(adapter.refreshWaiting(), 0, "there is no worker result left for this answer");
+  cache.get(request("a"));
+  await Promise.resolve();
+  reply();
+  assert.equal(cache.get(request("b")), "waiting");
+  formula.invalidate();
+  assert.deepEqual(draw(), settled);
+  assert.equal(adapter.refreshWaiting(), 0, "the other answer must not schedule this one");
 });
 
 test("status reports the effective budget used by a smaller cache", async () => {
@@ -259,11 +324,13 @@ test("status reports the effective budget used by a smaller cache", async () => 
   }
 });
 
-test("PNG cache byte budget evicts independently of entry count", (t) => {
+test("PNG cache byte budget evicts independently of entry count", async (t) => {
   const { cache, reply } = controlled(t);
   for (let i = 0; i < 20; i++) {
     cache.get(request(`x+${i}`));
+    await Promise.resolve();
     reply({ ...sample, data: "A".repeat(1_000_000) });
+    assert.equal(cache.get(request(`x+${i}`)).data.length, 1_000_000);
   }
   assert.equal(cache.status().cached, 16);
   assert.equal(cache.status().cachedBytes, 16_000_000);
@@ -291,6 +358,7 @@ for (const disposeDuringRetirement of [false, true]) {
       await waitFor(() => !cache.status().retiring);
     });
     cache.get(request("x+1"));
+    await Promise.resolve();
     const oldId = cache.active.id;
     cache.get(request("x+2"));
     await waitFor(() => cache.status().timeouts === 1);
@@ -302,7 +370,7 @@ for (const disposeDuringRetirement of [false, true]) {
     }
     // Even late success/error/exit notifications cannot finish the next job or
     // clear the retirement barrier while terminate() is still unresolved.
-    worker.emit("message", { id: oldId, result: sample });
+    worker.emit("message", { type: "result", id: oldId, offset: 0, results: [{ result: sample }] });
     worker.emit("error", new Error("Synthetic late worker error"));
     worker.emit("exit", 1);
     await pause(20);
@@ -311,7 +379,7 @@ for (const disposeDuringRetirement of [false, true]) {
     assert.equal(cache.status().failures, 1);
     assert.notEqual(worker.threadId, -1, "the old thread really is still alive");
     if (disposeDuringRetirement) cache.dispose();
-    else cache.timeoutMs = 5000; // Allow the replacement's real MathJax startup.
+    else cache.timeoutMs = 5000; // Allow the replacement's real startup.
     await terminate();
     assert.equal(cache.status().workerStarts, 1, "even exit does not bypass the unresolved termination promise");
     release(0);
@@ -357,12 +425,13 @@ test("broken workers drain the backlog once and stay disabled despite repaints o
   assert.equal(cache.status().pending, 0);
 });
 
-test("synchronous postMessage failures are contained and do not strand pending jobs", (t) => {
+test("synchronous postMessage failures are contained and do not strand pending jobs", async (t) => {
   const { cache, worker } = controlled(t);
   t.mock.method(worker, "postMessage", () => {
     throw new Error("Synthetic failed send");
   });
   assert.doesNotThrow(() => cache.get(request("x")));
+  await Promise.resolve();
   assert.equal(cache.status().disabled, true);
   assert.equal(cache.status().failures, 1);
   assert.equal(cache.status().pending, 0);
@@ -397,10 +466,11 @@ test("disposing active/backlogged work is idempotent, clears budgets, and ignore
   let changed = 0;
   const { cache, worker, messages } = controlled(t, () => changed++);
   for (let i = 0; i < 4; i++) cache.get(request(`x+${i}`));
+  await Promise.resolve();
   const id = messages[0].id;
   cache.dispose();
   cache.dispose();
-  worker.emit("message", { id, result: sample });
+  worker.emit("message", { type: "result", id, offset: 0, results: [{ result: sample }] });
   worker.emit("error", new Error("Synthetic stale worker error"));
   cache.prewarm();
   assert.equal(cache.get(request("x+5")), undefined);
@@ -506,12 +576,13 @@ test("formulas evicted from the cache are typeset again after the terminal chang
   for (const source of sources) {
     cache.get(request(source));
     await waitFor(() => cache.status().pending === 0);
+    assert.ok(cache.get(request(source))?.data);
   }
   assert.equal(cache.status().cached, 2);
   assert.equal(cache.get(request("a^2")), undefined);
   assert.equal(cache.status().pending, 0, "an evicted formula is not requeued by repaints");
   cache.readmit();
-  assert.equal(cache.get(request("a^2")), undefined);
+  assert.equal(cache.get(request("a^2")), "waiting");
   assert.equal(cache.status().pending, 1, "a new terminal environment gives evicted formulas another attempt");
   await waitFor(() => cache.status().pending === 0);
   assert.ok(cache.get(request("a^2")));

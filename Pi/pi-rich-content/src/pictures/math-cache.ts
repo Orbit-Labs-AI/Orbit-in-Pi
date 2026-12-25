@@ -1,9 +1,12 @@
+import { DeflatedPixels } from "../terminal/kitty-wire.ts";
 import { deadline, fingerprint, WorkerQueue } from "./worker-queue.ts";
 
 export interface MathRequest {
   source: string;
   foreground: string;
   emPx: number;
+  /** The number of the first line, in an environment that numbers them. */
+  number?: number;
   cells?: {
     mode: "inline" | "display";
     cellWidthPx: number;
@@ -13,18 +16,24 @@ export interface MathRequest {
   };
 }
 export interface MathImage {
-  data: string;
+  data: string | DeflatedPixels;
   widthPx: number;
   heightPx: number;
   columns?: number;
   rows?: number;
   baselinePx?: number;
 }
+/** The picture of a formula, "waiting" while one is on its way, or nothing when there will be none. */
+export type MathLookup = MathImage | "waiting" | undefined;
 const LIMITS = Object.freeze({
   sourceChars: 8192,
-  pendingJobs: 32,
-  pendingBytes: 256_000,
-  cacheEntries: 96,
+  pendingWork: 4096,
+  pendingBytes: 1_048_576,
+  batchWork: 128,
+  backfillWork: 32,
+  backfillMs: 250,
+  cacheEntries: 1024,
+  idleMs: 30_000,
   cacheBytes: 16_000_000,
   attempts: 4096,
   timeoutMs: 5000,
@@ -41,7 +50,8 @@ function validRequest(request: MathRequest): boolean {
     Boolean(request.source.trim()) &&
     typeof request.foreground === "string" &&
     /^#[\da-f]{6}$/i.test(request.foreground) &&
-    within(request.emPx, 8, 64)
+    within(request.emPx, 8, 64) &&
+    (request.number === undefined || (Number.isInteger(request.number) && within(request.number, 1, 9999)))
   );
 }
 
@@ -71,6 +81,7 @@ function snapshot(request: MathRequest): MathRequest | undefined {
     foreground: request.foreground.toLowerCase(),
     emPx: request.emPx,
   };
+  if (request.number !== undefined) result.number = request.number;
   if (request.cells === undefined) return result;
   const cells = cellsSnapshot(request.cells);
   if (!cells) return undefined;
@@ -78,16 +89,22 @@ function snapshot(request: MathRequest): MathRequest | undefined {
   return result;
 }
 
-function validImage(value: unknown): value is MathImage {
+type WorkerImage = Omit<MathImage, "data"> & { data: string | Uint8Array };
+function validImage(value: unknown, request: MathRequest): value is WorkerImage {
   if (!value || typeof value !== "object") return false;
-  const { data, widthPx, heightPx, columns, rows, baselinePx } = value as Partial<MathImage>;
+  const { data, widthPx, heightPx, columns, rows, baselinePx } = value as Partial<WorkerImage>;
   return (
-    typeof data === "string" &&
-    data.length > 0 &&
-    data.length <= 2_666_668 &&
+    (request.cells
+      ? data instanceof Uint8Array &&
+        data.byteLength > 0 &&
+        data.byteLength <= 2_000_000 &&
+        data.byteLength === data.buffer.byteLength &&
+        columns !== undefined &&
+        rows !== undefined
+      : typeof data === "string" && data.length > 0 && data.length <= 2_666_668) &&
     typeof widthPx === "number" &&
     Number.isInteger(widthPx) &&
-    within(widthPx, 1, 8192) &&
+    within(widthPx, 1, request.cells ? 4096 : 8192) &&
     typeof heightPx === "number" &&
     Number.isInteger(heightPx) &&
     within(heightPx, 1, 4096) &&
@@ -102,11 +119,13 @@ export class MathCache extends WorkerQueue<MathRequest, MathImage> {
   constructor(
     onChange: () => void,
     timeoutMs: number = LIMITS.timeoutMs,
-    limits: { cacheEntries?: number; cacheBytes?: number } = {},
+    limits: { cacheEntries?: number; cacheBytes?: number; idleMs?: number } = {},
   ) {
+    const idleMs = deadline(limits.idleMs, LIMITS.idleMs);
     super(
       {
         ...LIMITS,
+        idleMs,
         cacheEntries: deadline(limits.cacheEntries, LIMITS.cacheEntries),
         cacheBytes: deadline(limits.cacheBytes, LIMITS.cacheBytes),
       },
@@ -122,19 +141,20 @@ export class MathCache extends WorkerQueue<MathRequest, MathImage> {
     return request;
   }
 
-  get(request: MathRequest, visible?: () => boolean): MathImage | undefined {
+  get(request: MathRequest, visible?: () => boolean, look = false): MathLookup {
     if (this.disposed) return;
     const copy = snapshot(request);
     if (!copy) return;
     const { key, bytes } = fingerprint(copy);
-    const hit = this.cache.entry(key);
+    const hit = look ? this.cache.peek(key) : this.cache.entry(key);
     if (hit) return hit.value ? { ...hit.value } : undefined;
-    this.enqueue(copy, key, bytes, { visible });
-    return;
+    // A display commonly fills several rows; long expressions also cost more parser work.
+    const work = (copy.cells?.mode === "inline" ? 1 : 4) + Math.floor(copy.source.length / 256);
+    return this.enqueue(copy, key, bytes, { visible }, work) ? "waiting" : undefined;
   }
 
   prewarm() {
-    this.ensureWorker();
+    this.prewarmWorker();
   }
   readmit() {
     this.readmitAfterResize();
@@ -144,8 +164,10 @@ export class MathCache extends WorkerQueue<MathRequest, MathImage> {
     return { ...this.diagnostics(), limits: { ...LIMITS, ...this.limits, timeoutMs: this.timeoutMs } };
   }
 
-  protected decode(_request: MathRequest, { result }: Record<string, unknown>) {
-    return validImage(result) ? result : undefined;
+  protected decode(request: MathRequest, result: unknown): MathImage | undefined {
+    if (!validImage(result, request)) return;
+    const { data, widthPx, heightPx } = result;
+    return { ...result, data: typeof data === "string" ? data : new DeflatedPixels(data, widthPx, heightPx) };
   }
 
   protected sizeOf(value: MathImage) {

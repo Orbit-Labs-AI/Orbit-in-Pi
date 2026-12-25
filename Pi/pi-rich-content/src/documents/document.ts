@@ -1,13 +1,10 @@
 import { readFile, stat } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
-import { fileType, type Reader } from "../files/types.ts";
-import { formatBytes } from "../kit/text.ts";
-import { loadImages } from "../pictures/assets.ts";
-import { convertedPage } from "./converted-page.ts";
-import { drawingPage, folderPage, mediaPage, messagePage, STATIC_POLICY, textPage } from "./file-pages.ts";
+import { fileType, PLAIN_TEXT } from "../files/types.ts";
+import { errorMessage, formatBytes } from "../kit/text.ts";
+import { drawingPage, mediaPage, messagePage, STATIC_POLICY } from "./file-pages.ts";
 import { intoHead } from "./html.ts";
-import { imageReferences, markdownPage } from "./markdown-page.ts";
 import type { PageDocument } from "./page-document.ts";
 import { readerPage } from "./reader-page.ts";
 
@@ -19,46 +16,36 @@ async function webPage(file: string): Promise<string> {
   return readFile(file, "utf8");
 }
 
-async function markdownFile(file: string): Promise<string> {
-  const source = await webPage(file);
-  const folder = dirname(file);
-  const images = await loadImages(imageReferences(source), { cwd: folder });
-  return markdownPage(source, { title: basename(file), images, folder });
-}
-
 const fixed = async (html: string | Promise<string>): Promise<PageDocument> => ({
   html: await html,
   policy: STATIC_POLICY,
 });
 
-const PAGES: Readonly<Record<Reader, (file: string) => PageDocument | Promise<PageDocument>>> = {
-  web: async (file) => ({ html: await webPage(file), assets: "beside" }),
-  drawing: async (file) => ({ html: drawingPage(file, await webPage(file)), assets: "beside" }),
-  // Markdown carries its own policy in the page, which also holds in the user's browser.
-  markdown: async (file) => ({ html: await markdownFile(file) }),
-  pdf: (file) => readerPage(file, "pdf"),
-  word: (file) => readerPage(file, "word"),
-  slides: (file) => readerPage(file, "slides"),
-  sheet: (file) => readerPage(file, "sheet"),
+const PAGES = {
+  web: async (file: string) => ({ html: await webPage(file), assets: "beside" as const }),
+  drawing: async (file: string) => ({ html: drawingPage(file, await webPage(file)), assets: "beside" as const }),
   picture: mediaPage,
   media: mediaPage,
-  folder: (file) => fixed(folderPage(file)),
-  converted: (file) => convertedDocument(file),
-  text: (file) => fixed(textPage(file)),
 };
 
 /** For a text document whose own reader gave up; it fails where nothing else can read it either. */
-export const convertedDocument = (file: string): Promise<PageDocument> => fixed(convertedPage(file));
+export const convertedDocument = async (file: string): Promise<PageDocument> =>
+  fixed((await import("./converted-page.ts")).convertedPage(file));
 
 export const problemDocument = (file: string, reason: string): Promise<PageDocument> =>
   fixed(messagePage(file, reason));
 
 export async function pageDocument(file: string): Promise<PageDocument> {
   const type = fileType(file);
-  if (!type) throw new Error("The file is no longer there.");
-  const { reader } = type;
-  if (!reader) throw new Error("This kind of file has no preview.");
-  return PAGES[reader](file);
+  if (!type) throw new Error("The file could not be found. It may have been moved or deleted.");
+  try {
+    if ("view" in type) return await readerPage(file, type);
+    if (!type.reader) throw new Error("This kind of file has no preview. Click Open to use its default app.");
+    return await PAGES[type.reader](file);
+  } catch (error) {
+    if (!type.source) throw error;
+    return readerPage(file, PLAIN_TEXT, errorMessage(error));
+  }
 }
 
 /** In a browser there is no chat to send to: the text goes to the clipboard, to be pasted into Pi. */
@@ -70,7 +57,8 @@ const BROWSER_SCRIPT = `<script>globalThis.artifact ??= { send(value) {
 /** The page for the user's own browser where the file alone would not work; undefined when it does, or needs its own app. */
 export async function browserDocument(file: string): Promise<string | undefined> {
   const reader = fileType(file)?.reader;
-  if (reader === "markdown" || reader === "drawing") return (await PAGES[reader](file)).html;
+  if (reader === "markdown") return (await import("./markdown-page.ts")).browserMarkdown(file, await webPage(file));
+  if (reader === "drawing") return (await PAGES[reader](file)).html;
   if (reader !== "web") return undefined;
   const html = await webPage(file);
   if (!/\bartifact\s*\??\.\s*send\b/.test(html)) return undefined;

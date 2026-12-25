@@ -2,13 +2,12 @@ import * as pdfjs from "../pdfjs-dist/build/pdf.min.mjs";
 
 // The viewer's parts read the library from here instead of importing it.
 globalThis.pdfjsLib = pdfjs;
-const { EventBus, PDFFindController, PDFLinkService, PDFViewer } = await import("../pdfjs-dist/web/pdf_viewer.mjs");
 
 const FILES = new URL("../pdfjs-dist/", import.meta.url).href;
 pdfjs.GlobalWorkerOptions.workerSrc = `${FILES}build/pdf.worker.min.mjs`;
 
 /** Read in pieces of this size, and only those a visible page needs: a scan of a gigabyte opens like a letter. */
-const CHUNK_BYTES = 1 << 20;
+const CHUNK_BYTES = 1 << 18;
 
 /** What a model without eyes gets to read. */
 const TEXT_PAGES = 5;
@@ -53,7 +52,7 @@ class PdfView {
 
   zoom(steps) {
     if (steps) this.#viewer.updateScale({ steps });
-    else this.#viewer.currentScaleValue = this.#viewer.currentScaleValue === "page-width" ? "auto" : "page-width";
+    else this.#viewer.currentScaleValue = "auto";
   }
 
   goTo(page) {
@@ -99,11 +98,24 @@ async function pdfSource(source, failed) {
   return { range };
 }
 
-export async function openView(stage, { source, changed, password, failed }) {
-  const input = await pdfSource(source, (error) => {
-    failed(error);
-    void task.destroy();
+async function viewerParts() {
+  const style = Object.assign(document.createElement("link"), {
+    rel: "stylesheet",
+    href: `${FILES}web/pdf_viewer.css`,
   });
+  const ready = new Promise((resolve) => (style.onload = style.onerror = resolve));
+  document.head.prepend(style);
+  const [parts] = await Promise.all([import("../pdfjs-dist/web/pdf_viewer.mjs"), ready]);
+  return parts;
+}
+
+async function readPdf({ source, password, failed, data }) {
+  const input = data
+    ? { data }
+    : await pdfSource(source, (error) => {
+        failed(error);
+        void task.destroy();
+      });
   const task = pdfjs.getDocument({
     ...input,
     rangeChunkSize: CHUNK_BYTES,
@@ -118,13 +130,15 @@ export async function openView(stage, { source, changed, password, failed }) {
   task.onPassword = async (answer, reason) => {
     answer(await password(reason === pdfjs.PasswordResponses.INCORRECT_PASSWORD));
   };
-  const pdf = await task.promise;
-  const style = Object.assign(document.createElement("link"), {
-    rel: "stylesheet",
-    href: `${FILES}web/pdf_viewer.css`,
-  });
-  document.head.prepend(style);
-  await new Promise((resolve) => (style.onload = style.onerror = resolve));
+  return task.promise;
+}
+
+export async function openView(stage, options) {
+  const { changed } = options;
+  const [pdf, { EventBus, PDFFindController, PDFLinkService, PDFViewer }] = await Promise.all([
+    readPdf(options),
+    viewerParts(),
+  ]);
   const container = Object.assign(document.createElement("div"), { className: "scroller" });
   const pages = container.appendChild(Object.assign(document.createElement("div"), { className: "pdfViewer" }));
   stage.replaceChildren(container);

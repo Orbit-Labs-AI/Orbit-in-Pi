@@ -106,6 +106,7 @@ test("input and dock image tokens never bypass the exact-file draft loader", () 
     markdownTheme: sdk.getMarkdownTheme,
     useDraft: (component) => adapter.useDraft(component),
     useInput: (component) => adapter.useInput(component),
+    renderImage: () => assert.fail("nobody approved it"),
     clearMath: () => adapter.clearDraft(),
     requestRender() {},
   });
@@ -113,7 +114,7 @@ test("input and dock image tokens never bypass the exact-file draft loader", () 
     for (const href of [data, "./cost$.png", "../outside$.png", "https://example.invalid/cost$.png"]) {
       text = `![cost$](${href})`;
       assert.doesNotMatch(draft.render(80).map(strip).join("\n"), /UNAUTHORIZED VISUAL/);
-      assert.doesNotMatch(draft.renderInput(text, 80).lines.map(strip).join("\n"), /UNAUTHORIZED VISUAL/);
+      assert.doesNotMatch(draft.image(href, 80).lines.map(strip).join("\n"), /UNAUTHORIZED VISUAL/);
     }
     assert.deepEqual(seen, []);
     new tui.Markdown(`![cost$](${data})`, 0, 0, sdk.getMarkdownTheme()).render(80);
@@ -359,10 +360,10 @@ test("a large picture is scaled down, and one that is not shown says why", async
   ].entries())
     assert.match(rows[index], expected);
   const signal = new AbortController().signal,
-    url = await loadPicture(tui, "screen.png", { cwd, signal, allow: async () => false });
+    url = await loadPicture("screen.png", { cwd, signal, allow: async () => false });
   const { widthPx, heightPx } = tui.getImageDimensions(url.slice(url.indexOf(",") + 1), /image\/\w+/.exec(url)[0]);
   assert.ok(widthPx > 2400 && widthPx * heightPx <= 4_000_000 && Math.abs(widthPx / heightPx - 3024 / 1964) < 0.01);
-  await assert.rejects(loadPicture(tui, "poster.png", { cwd, signal, allow: async () => false }), /900 megapixels/);
+  await assert.rejects(loadPicture("poster.png", { cwd, signal, allow: async () => false }), /900 megapixels/);
 });
 
 test("draft references cannot use transcript image access even when called directly", async () => {
@@ -503,11 +504,11 @@ test("viewer reads only the selected exact outside image after invocation-local 
     },
   };
   try {
-    assert.equal(await loadPicture(tui, path, request), undefined);
+    assert.equal(await loadPicture(path, request), undefined);
     accepted = true;
-    assert.match(await loadPicture(tui, path, request), /^data:image\/png;base64,/);
+    assert.match(await loadPicture(path, request), /^data:image\/png;base64,/);
     assert.equal(calls, 2);
-    await assert.rejects(loadPicture(tui, "https://example.invalid/a.png", request), /on the web/);
+    await assert.rejects(loadPicture("https://example.invalid/a.png", request), /on the web/);
     assert.equal(calls, 2);
   } finally {
     await rm(root, { recursive: true, force: true });

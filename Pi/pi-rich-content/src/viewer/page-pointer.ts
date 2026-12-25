@@ -22,10 +22,20 @@ const quietly = (task: Promise<unknown>): void => void task.catch(() => undefine
 export class PagePointer {
   readonly #host: Pick<StageHost, "copy">;
   #press: Press | undefined;
+  /** Settles once the page has the end of the last press, and with it what was selected. */
+  #releasing: Promise<unknown> | undefined;
   #last = { time: 0, x: -1, y: -1, count: 0 };
 
   constructor(host: Pick<StageHost, "copy">) {
     this.#host = host;
+  }
+
+  get pending(): boolean {
+    return !!this.#press || !!this.#releasing;
+  }
+
+  get released(): Promise<unknown> {
+    return this.#releasing ?? Promise.resolve();
   }
 
   press(page: PageControls, event: TuiMouseEvent, pointer: Pointer, cell: Cell): void {
@@ -46,14 +56,19 @@ export class PagePointer {
     const press = this.#press;
     this.#press = undefined;
     if (!press) return;
+    const released = press.at.then((at) => page.release(press.dragged ? pointer : at, press.count, press.dragged));
+    const pending = released
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#releasing === pending) this.#releasing = undefined;
+      });
+    this.#releasing = pending;
     quietly(
-      press.at
-        .then((at) => page.release(press.dragged ? pointer : at, press.count, press.dragged))
-        .then(async () => {
-          if (!press.dragged && press.count < 2) return;
-          const text = await page.selection();
-          if (text.trim()) this.#host.copy(text);
-        }),
+      released.then(async () => {
+        if (!press.dragged && press.count < 2) return;
+        const text = await page.selection();
+        if (text.trim()) this.#host.copy(text);
+      }),
     );
   }
 

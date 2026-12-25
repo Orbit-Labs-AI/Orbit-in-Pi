@@ -1,5 +1,6 @@
 import { calculated, notCalculated } from "./calculation.mjs";
-import { cellsText, wordsText } from "./office-selection.mjs";
+import { around, cellsText, cornersOf, rangeName } from "./office-selection.mjs";
+import { ZipReader } from "./zip-reader.mjs";
 
 const OOXML = "../@silurus/ooxml/dist";
 const LEGACY = "../@silurus/ooxml-legacy-office/dist";
@@ -37,10 +38,10 @@ const KINDS = {
   },
   sheet: { module: "xlsx", engine: "XlsxWorkbook", viewer: "XlsxViewer", from: "fromWorkbook" },
 };
-const DELIMITED = new Set(["csv", "tsv"]);
 /** A small workbook waits this long for its results; a larger one is shown at once and gets them a moment later. */
 const PATIENCE_MS = 1000;
 const SMALL_BYTES = 500_000;
+const SHORT_WORD_XML = 32 * 1024;
 /** A sheet that cannot be drawn says so in its place, and nobody has to wait for more. */
 const DRAWN_MS = 3000;
 const ZOOM_STEP = 1.2;
@@ -61,15 +62,63 @@ class OfficeView {
   /** Settles once nothing more will change by itself. */
   settled;
   #viewer;
+  #book;
+  #stage;
   #kind;
   #changed;
   #query = "";
+  #initial;
 
-  constructor(viewer, { changed, kind, text }) {
+  constructor(viewer, book, { changed, kind, activate }, stage) {
     this.#viewer = viewer;
     this.#kind = kind;
+    this.#initial = viewer.getScale();
     this.#changed = changed;
-    this.text = text;
+    this.#stage = stage;
+    this.text = book.text;
+    this.#book = book;
+    this.unit = kind === KINDS.slides ? "Slide" : "Page";
+    if (kind === KINDS.sheet) {
+      this.cell = (ref) => {
+        this.#viewer.setSelection(ref);
+        this.#viewer.scrollToCell(ref, { align: "center" }).catch((error) => this.#problem(error));
+      };
+      this.parts = () => [
+        {
+          title: "Sort and filter this sheet",
+          go: () => this.#table(stage, activate).catch((error) => this.#problem(error)),
+        },
+        ...this.#viewer.sheetNames.map((title, i) => ({
+          title,
+          go: () => this.#viewer.goToSheet(i).catch((error) => this.#problem(error)),
+        })),
+      ];
+    }
+  }
+
+  #problem(error) {
+    this.explain({ note: { text: error.message, title: error.message }, problems: [error.message] });
+  }
+
+  async #table(stage, activate) {
+    await this.settled;
+    const [{ Table }, data] = await Promise.all([
+      import("./table-view.mjs"),
+      this.#book.table(this.#viewer.sheetIndex),
+    ]);
+    const layer = document.createElement("div");
+    layer.className = "layer sheet-data";
+    const table = new Table(layer, { changed: this.#changed }, [data]);
+    const back = document.createElement("button");
+    back.textContent = "Back to sheet";
+    back.onclick = () => {
+      table.dispose();
+      layer.remove();
+      activate(this);
+    };
+    layer.querySelector(".tools").prepend(back);
+    stage.append(layer);
+    activate(table);
   }
 
   explain({ note, problems }) {
@@ -91,6 +140,7 @@ class OfficeView {
     await nextFrame();
     this.#viewer = viewer;
     this.text = book.text;
+    this.#book = book;
     layer.className = "layer";
     old.destroy();
     for (const node of before) node.remove();
@@ -108,15 +158,50 @@ class OfficeView {
     return this.#viewer.getScale();
   }
 
-  /** In the lines and cells of the document; the text on its page has neither. */
   selection() {
+    const range = this.#range();
+    return range && cellsText(range.cells);
+  }
+
+  #range() {
     const chosen = this.#viewer.getSelectionContext?.({ maxCells: MAX_CELLS });
-    return chosen?.kind === "range" ? cellsText(chosen.cells) : wordsText();
+    return chosen?.kind === "range" ? chosen : undefined;
+  }
+
+  /** The cells an answer is about: a sheet is a picture without any text to select. */
+  chosen() {
+    const { cells = [], sheetIndex: sheet, sheetName } = this.#range() ?? {};
+    const text = cellsText(cells);
+    if (!text.trim()) return undefined;
+    const corners = cornersOf(cells);
+    return { text, place: `${sheetName}!${rangeName(corners)}`, anchor: JSON.stringify({ sheet, ...corners }) };
+  }
+
+  /** The way back from an answer to its cells. */
+  async choose({ sheet, ...corners }) {
+    if (sheet === undefined) return;
+    if (sheet !== this.#viewer.sheetIndex) await this.#viewer.goToSheet(sheet);
+    this.#viewer.setSelection(rangeName(corners));
+    await this.#viewer.scrollToCell(rangeName({ ...corners, bottom: corners.top, right: corners.left }), {
+      align: "center",
+    });
+  }
+
+  rects({ sheet, top, left, bottom, right }) {
+    if (sheet !== this.#viewer.sheetIndex) return [];
+    // The viewer counts from its own corner, and says where a cell is also when it is out of view.
+    const { x, y } = this.#stage.getBoundingClientRect();
+    const boxOf = (row, col) => {
+      const cell = this.#viewer.getCellViewportRect({ row, col });
+      return cell && new DOMRect(x + cell.x, y + cell.y, cell.width, cell.height);
+    };
+    const [first, last] = [boxOf(top, left), boxOf(bottom, right)];
+    return first && last ? [around(first, last)] : [];
   }
 
   zoom(steps) {
     if (steps) this.#viewer.setScale(this.scale * ZOOM_STEP ** steps);
-    else this.#viewer.fitWidth();
+    else this.#viewer.setScale(this.#initial);
     this.#changed();
   }
 
@@ -141,26 +226,6 @@ class OfficeView {
   }
 }
 
-/** Text files from China are often in GB 18030; bytes that are no UTF-8 are read as that. */
-function decode(bytes) {
-  try {
-    return { encoding: "utf-8", text: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
-  } catch {
-    return { encoding: "gb18030", text: new TextDecoder("gb18030").decode(bytes) };
-  }
-}
-
-async function openTable(stage, bytes, { format, options }) {
-  const { XlsxSheetViewer } = await import(`${OOXML}/xlsx.mjs`);
-  const canvas = document.createElement("canvas");
-  // The sheet replaces its canvas with a mounted viewport when constructed.
-  stage.replaceChildren(canvas);
-  const viewer = new XlsxSheetViewer(canvas, options);
-  const { encoding, text } = decode(bytes);
-  await viewer.load(bytes, { format, encoding });
-  return { viewer, text: async () => text };
-}
-
 /** The document, once the password for it is right. */
 async function openDocument(Engine, bytes, options, password) {
   for (let secret; ;) {
@@ -174,10 +239,23 @@ async function openDocument(Engine, bytes, options, password) {
   }
 }
 
+/** Short documents finish as soon as a provisional layout and avoid painting it twice. Compressed
+ * size alone is misleading: a long list of similar paragraphs packs into a few kilobytes. */
+function progressive(bytes, format, kind) {
+  if (format !== "docx" || bytes.byteLength > SHORT_WORD_XML) return !!kind.count;
+  try {
+    const part = new ZipReader(new Uint8Array(bytes)).entries.find(({ name }) => name === "word/document.xml");
+    return !part || part.expanded > SHORT_WORD_XML;
+  } catch {
+    // Only the engine can decide whether an unusual or encrypted package is readable.
+    return true;
+  }
+}
+
 /** Reads a document, to be put on the stage. */
-async function readOffice(bytes, { format, kind, options, password }) {
-  const [module, { math }] = await Promise.all([import(`${OOXML}/${kind.module}.mjs`), import(`${OOXML}/math.mjs`)]);
-  const reading = { math };
+async function readOffice(bytes, { format, kind, options, password, module, math }) {
+  // The main renderer still parses in a worker. The separate worker-mode canvas builds are not shipped.
+  const reading = { math, mode: "main", progressiveLayout: progressive(bytes, format, kind) };
   if (format in SOURCES) {
     const [source, name] = SOURCES[format];
     reading[name] = (await import(source))[name];
@@ -188,8 +266,8 @@ async function readOffice(bytes, { format, kind, options, password }) {
     mount(container) {
       const first = Promise.withResolvers();
       const viewer = module[kind.viewer][kind.from](container, opened, { ...options, onSheetChange: first.resolve });
-      const drawn = kind.count ? opened.waitUntilLayoutComplete?.() : Promise.race([first.promise, after(DRAWN_MS)]);
-      return { viewer, drawn };
+      if (kind.count) return { viewer, settled: opened.waitUntilLayoutComplete() };
+      return { viewer, drawn: Promise.race([first.promise, after(DRAWN_MS)]) };
     },
     // Several companion readers can draw and search the document but cannot export it as Markdown.
     async text() {
@@ -199,21 +277,44 @@ async function readOffice(bytes, { format, kind, options, password }) {
         return "Only a picture is available for this document; its text could not be extracted.";
       }
     },
+    async table(index) {
+      const sheet = await opened.getWorksheet(index);
+      const rows = [];
+      let width = 0;
+      for (const source of sheet.rows) {
+        if (source.hidden || !source.cells.length) continue;
+        const row = [];
+        for (const cell of source.cells) {
+          if (cell.col > 256 || rows.length >= 100_000) throw new Error("This sheet is too large for a table view.");
+          if (sheet.colHidden?.[cell.col]) continue;
+          row[cell.col - 1] = opened.cellText(sheet, cell);
+        }
+        width = Math.max(width, row.length);
+        rows.push(row);
+      }
+      if (!width || width * rows.length > 1_000_000) throw new Error("Expected a sheet with 1 to 1,000,000 cells.");
+      const head = rows.shift();
+      const columns = Array.from({ length: width }, (_, i) => head[i] ?? "");
+      return { columns, rows, name: sheet.name };
+    },
     close: () => opened.destroy(),
   };
 }
 
-async function showOffice(stage, office, { changed, kind }) {
+async function showOffice(stage, office, how) {
+  const { kind } = how;
   stage.replaceChildren();
-  const { drawn, viewer } = office.mount(stage);
+  const { drawn, viewer, settled } = office.mount(stage);
   await drawn;
   if (kind.count && viewer.getScale() > MAX_FIT) viewer.setScale(1.25);
-  return new OfficeView(viewer, { changed, kind, text: office.text });
+  const view = new OfficeView(viewer, office, how, stage);
+  view.settled = settled;
+  return view;
 }
 
 /** The workbook with its results; whatever goes wrong with them must not keep the file itself from being shown. */
-async function readCalculated(bytes, how) {
-  const results = await calculated(bytes);
+async function readCalculated(calculation, how) {
+  const results = await calculation;
   if (!results?.bytes) return results;
   try {
     return { ...results, book: await readOffice(results.bytes, how) };
@@ -223,32 +324,40 @@ async function readCalculated(bytes, how) {
 }
 
 /** A workbook without its results gets them here: before it is shown, or a moment later when there are many. */
-async function openWorkbook(stage, bytes, how) {
-  const calculation = readCalculated(bytes, how);
-  // Both at once, since most workbooks are shown as they are.
-  const [early, stored] = await Promise.all([
-    Promise.race([calculation, after(bytes.byteLength < SMALL_BYTES ? PATIENCE_MS : 0)]),
-    readOffice(bytes, how),
-  ]);
-  const view = await showOffice(stage, early?.book ?? stored, how);
-  const add = (results) => {
-    if (results?.book) stored.close();
-    if (results) view.explain(results);
-  };
-  if (early) add(early);
-  else
+async function openWorkbook(stage, bytes, how, results) {
+  const calculation = readCalculated(results, how);
+  const early =
+    bytes.byteLength < SMALL_BYTES
+      ? await Promise.race([calculation.then((value) => ({ value })), after(PATIENCE_MS)])
+      : undefined;
+  const book = early?.value?.book ?? (await readOffice(bytes, how));
+  const view = await showOffice(stage, book, how);
+  if (early?.value) view.explain(early.value);
+  if (!early)
     view.settled = calculation.then(async (late) => {
-      if (late?.book) await view.replace(late.book, stage);
-      add(late);
+      if (late?.book) {
+        await view.replace(late.book, stage);
+        book.close();
+      }
+      if (late) view.explain(late);
     });
   return view;
 }
 
-export async function openView(stage, { reader, format, source, changed, password }) {
-  const kind = KINDS[reader];
+async function sourceBytes(source, calculate) {
   const response = await fetch(source);
   if (!response.ok) throw new Error(await response.text());
   const bytes = await response.arrayBuffer();
+  return { bytes, calculation: calculate ? calculated(bytes) : undefined };
+}
+
+export async function openView(stage, { reader, format, source, changed, password, activate }) {
+  const kind = KINDS[reader];
+  const [{ bytes, calculation }, module, { math }] = await Promise.all([
+    sourceBytes(source, reader === "sheet" && !(format in SOURCES)),
+    import(`${OOXML}/${kind.module}.mjs`),
+    import(`${OOXML}/math.mjs`),
+  ]);
   const options = {
     background: "transparent",
     enableTextSelection: true,
@@ -259,11 +368,7 @@ export async function openView(stage, { reader, format, source, changed, passwor
     onVisibleSlideChange: changed,
     onScaleChange: changed,
   };
-  const how = { changed, format, kind, options, password };
-  if (DELIMITED.has(format)) {
-    const { text, viewer } = await openTable(stage, bytes, how);
-    return new OfficeView(viewer, { changed, kind, text });
-  }
-  if (reader === "sheet" && !(format in SOURCES)) return openWorkbook(stage, bytes, how);
+  const how = { changed, format, kind, options, password, module, math, activate };
+  if (calculation) return openWorkbook(stage, bytes, how, calculation);
   return showOffice(stage, await readOffice(bytes, how), how);
 }

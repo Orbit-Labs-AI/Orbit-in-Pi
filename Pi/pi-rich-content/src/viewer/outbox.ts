@@ -1,4 +1,3 @@
-import { basename } from "node:path";
 import type { SessionScope } from "../host/scope.ts";
 import { plainLine } from "../kit/text.ts";
 import { textOf, type Content } from "../messages/content.ts";
@@ -18,8 +17,8 @@ export class Outbox {
     this.#notice = notice;
   }
 
-  send(page: { file: string; title: string | undefined }, text: string): void {
-    const message = `From the artifact “${plainLine(page.title ?? basename(page.file))}”:\n\n${text}`;
+  send(text: string, title: string): void {
+    const message = `From the artifact “${plainLine(title)}”:\n\n${text}`;
     this.#last = this.#last.then(() => this.#hand(message)).catch(() => this.#notice("The message could not be sent."));
   }
 

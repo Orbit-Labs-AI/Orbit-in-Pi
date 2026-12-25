@@ -33,10 +33,7 @@ function jpeg() {
 }
 
 // Synthetic raster fixtures only; no SDK, native decoder, network, or user files.
-const png = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9WQAAAAASUVORK5CYII=",
-  "base64",
-);
+const png = noisePng(1, 1);
 const onePixel = () => ({ widthPx: 1, heightPx: 1 });
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const deferred = () => {

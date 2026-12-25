@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { npmPack, packEntry, stage, withPublicLinks, withPublicPictures } from "../pack.mjs";
 import { checkTool } from "../policy.mjs";
 import { packedTool } from "../testkit/packed.mjs";
@@ -27,7 +28,7 @@ function plugin(t) {
       files: ["index.ts", "src", "README.md", "assets"],
       scripts: { test: "x" },
       devDependencies: { viewer: "1.0.0" },
-      orbit: { vendor: { viewer: ["dist/viewer.min.js", "LICENSE"] } },
+      orbit: { vendor: { viewer: ["dist/*.min.js", "LICENSE"] } },
     },
     "index.ts": 'export { deep } from "./src/main.ts";\n',
     "src/main.ts": 'export { deep } from "./kit/used.ts";\n',
@@ -126,6 +127,143 @@ test("the bundle contains the standalone packages, including their manifests, an
   }
   assert.deepEqual(files.sort(), expected.sort());
   assert.match(readFileSync(join(target, "README.md"), "utf8"), /orbit-in-pi@0\.1\.0\/assets\/a\.svg/);
+});
+
+function engine(tool, main, field = "dependencies") {
+  const pkg = readJson(join(tool, "package.json"));
+  pkg[field] = { shapes: "1.0.0" };
+  pkg.orbit.bundle = { shapes: ["LICENSE", "fonts", "skin.css", "package.json"] };
+  writeFiles(tool, {
+    "package.json": pkg,
+    "src/main.ts": main,
+    "node_modules/shapes/package.json": {
+      name: "shapes",
+      version: "1.0.0",
+      exports: {
+        ".": { import: "./entry.js", require: "./common.cjs" },
+        "./dist/index": "./dist/index.js",
+        "./style": "./skin.css",
+        "./package.json": "./package.json",
+      },
+    },
+    "node_modules/shapes/common.cjs": 'module.exports = "wrong entry";',
+    "node_modules/shapes/entry.js": 'export const what = "root";',
+    "node_modules/shapes/dist/index.js": 'export const what = "subpath";',
+    "node_modules/shapes/fonts/a.ttf": "glyphs",
+    "node_modules/shapes/skin.css": "main { color: red }",
+    "node_modules/shapes/LICENSE": "MIT",
+  });
+  return pkg;
+}
+
+test("bundling preserves separate root and subpath exports even when one is named dist/index", async (t) => {
+  const tool = plugin(t);
+  engine(tool, 'export {what} from "shapes"; export const sub = (await import("shapes/dist/index")).what;');
+  const target = stage(tool, tempDir(t));
+  const { what, sub } = await import(pathToFileURL(join(target, "src/main.ts")));
+  assert.deepEqual([what, sub], ["root", "subpath"]);
+});
+
+test("a bundled entry still resolves beside its fonts, even without a dist directory", async (t) => {
+  const tool = plugin(t);
+  engine(tool, 'export const font = new URL("fonts/a.ttf", import.meta.resolve("shapes"));');
+  const target = stage(tool, tempDir(t));
+  const { font } = await import(pathToFileURL(join(target, "src/main.ts")));
+  assert.equal(readFileSync(font, "utf8"), "glyphs");
+});
+
+test("resolved assets use the package export map and retain their original bytes", async (t) => {
+  const tool = plugin(t);
+  engine(
+    tool,
+    'export const css = import.meta.resolve("shapes/style"); export const pkg = import.meta.resolve("shapes/package.json");',
+  );
+  const target = stage(tool, tempDir(t));
+  const { css, pkg } = await import(pathToFileURL(join(target, "src/main.ts")));
+  assert.equal(readFileSync(new URL(css), "utf8"), "main { color: red }");
+  assert.equal(readJson(new URL(pkg)).name, "shapes");
+});
+
+test("resolving an asset missing from orbit.bundle fails before publishing a broken URL", (t) => {
+  const tool = plugin(t);
+  const pkg = engine(tool, 'export const css = import.meta.resolve("shapes/style");');
+  pkg.orbit.bundle.shapes = ["LICENSE"];
+  writeFiles(tool, { "package.json": pkg });
+  assert.throws(() => stage(tool, tempDir(t)), /shapes\/style.*orbit\.bundle/);
+});
+
+test("new.target.resolve does not introduce a package dependency", (t) => {
+  const tool = plugin(t);
+  writeFiles(tool, { "src/main.ts": 'function create(){return new.target.resolve("not-an-import")}' });
+  assert.doesNotThrow(() => stage(tool, tempDir(t)));
+});
+
+test("two different modules cannot silently write to the same output", (t) => {
+  const tool = plugin(t);
+  engine(tool, 'import "shapes"; import "shapes/other";');
+  const folder = join(tool, "node_modules/shapes");
+  const pkg = readJson(join(folder, "package.json"));
+  pkg.exports["./other"] = "./entry.mjs";
+  writeFiles(folder, { "package.json": pkg, "entry.mjs": 'export const what = "other";' });
+  assert.throws(() => stage(tool, tempDir(t)), /shapes.*entry\.mjs/);
+});
+
+test("an engine cannot silently replace the assets of a vendor of the same name", (t) => {
+  const tool = plugin(t);
+  const pkg = engine(tool, 'import "shapes";');
+  pkg.orbit.vendor.shapes = ["fonts"];
+  writeFiles(tool, { "package.json": pkg });
+  assert.throws(() => stage(tool, tempDir(t)), /shapes.*vendor.*bundle/);
+});
+
+for (const field of ["optionalDependencies", "peerDependencies"]) {
+  test("a bundled engine no longer needs a separate install from " + field, (t) => {
+    const tool = plugin(t);
+    const pkg = engine(tool, 'import "shapes";', field);
+    if (field === "peerDependencies") pkg.peerDependenciesMeta = { shapes: { optional: true } };
+    writeFiles(tool, { "package.json": pkg });
+    const result = readJson(join(stage(tool, tempDir(t)), "package.json"));
+    assert.equal(result[field]?.shapes, undefined);
+    assert.equal(result.peerDependenciesMeta?.shapes, undefined);
+  });
+}
+
+test("a nested third-party input cannot be shipped without reviewing its license", (t) => {
+  const tool = plugin(t);
+  engine(tool, 'import "shapes";');
+  writeFiles(join(tool, "node_modules/shapes"), {
+    "entry.js": 'export { value } from "ink";',
+    "node_modules/ink/package.json": { name: "ink", main: "index.js" },
+    "node_modules/ink/index.js": "export const value = 1;",
+  });
+  assert.throws(() => stage(tool, tempDir(t)), /Unlisted bundled dependency: .*ink/);
+});
+
+test("npm must include generated chunks and copied files even when the manifest names a directory", (t) => {
+  const tool = plugin(t);
+  engine(tool, 'import "shapes"; import "shapes/dist/index";');
+  writeFiles(join(tool, "node_modules/shapes"), {
+    "entry.js": 'export { value } from "./shared.js";',
+    "dist/index.js": 'export { value } from "../shared.js";',
+    "shared.js": "export const value = {};",
+  });
+  const required = new Set();
+  stage(tool, tempDir(t), required);
+  const files = npmPack(tool)
+    .files.map(({ path }) => path)
+    .filter((path) => path.startsWith("vendor/"));
+  assert.ok(files.some((path) => path.includes("/chunk-")));
+  for (const file of files) assert.ok(required.has(file), file);
+});
+
+test("the aggregate installation keeps runtime dependencies but drops the engines already built into a plugin", (t) => {
+  const { root, manifest } = repository(t);
+  engine(join(root, "Pi/pi-sample"), 'import "shapes";');
+  manifest.dependencies.shapes = "1.0.0";
+  writeFiles(root, { "package.json": manifest });
+  const target = stage(root, tempDir(t));
+  assert.deepEqual(readJson(join(target, "package.json")).dependencies, { reader: "1.2.0" });
+  assert.equal(readJson(join(target, "Pi/pi-sample/package.json")).dependencies.shapes, undefined);
 });
 
 test("the bundle rule catches missing plugins, other versions, publishable sources and what pi.dev cannot list", (t) => {
@@ -240,6 +378,7 @@ for (const [request, reason] of [
   ['import "./kit/missing.ts"', /missing.ts/],
   ['import "viewer"', /viewer.*dependency/],
   ['require("missing-package")', /missing-package.*dependency/],
+  ['import.meta.resolve("missing-font")', /missing-font.*dependency/],
 ])
   test("an unsupplied runtime import prevents packing: " + request, (t) => {
     const tool = plugin(t);

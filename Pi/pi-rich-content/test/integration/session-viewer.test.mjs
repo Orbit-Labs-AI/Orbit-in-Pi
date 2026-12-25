@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
-import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
+import { setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until as waitFor } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Outbox } from "../../src/viewer/outbox.ts";
 import { SessionViewer } from "../../src/viewer/session-viewer.ts";
+import { TerminalDisplay } from "../../src/viewer/terminal-display.ts";
 import { tui } from "../support/host.mjs";
 import { sessionScope } from "../support/scope.mjs";
 import { capabilities, dark, regularMode, settle, Terminal } from "../support/viewer.mjs";
@@ -86,7 +87,7 @@ function fixture(
       },
     },
   });
-  const viewer = new SessionViewer(scope, { measure: () => terminal.write("\x1b[16t") });
+  const viewer = new SessionViewer(scope, (chat) => new TerminalDisplay(scope, chat, () => terminal.write("\x1b[16t")));
   t.after(async () => {
     await viewer.dispose();
     screen.stop();
@@ -113,7 +114,7 @@ test("a queued artifact message cannot cross a session change", async (t) => {
   const sent = [];
   const scope = sessionScope(tempDir(t), { api: { sendUserMessage: (text) => sent.push(text) } });
   const outbox = new Outbox(scope, () => {});
-  outbox.send({ file: "board.html", title: "Board" }, "selected");
+  outbox.send("selected", "Board");
   scope.end();
   await settle();
   assert.deepEqual(sent, []);
@@ -127,7 +128,7 @@ const SESSION = [
   ]),
 ];
 
-test("the shortcut opens the session's latest picture over the screen, moves through the others and closes again", async (t) => {
+test("the shortcut opens the latest picture, then hides and restores the selected picture", async (t) => {
   const f = fixture(t, { entries: SESSION });
   f.terminal.writes.length = 0;
   f.viewer.toggle();
@@ -148,6 +149,8 @@ test("the shortcut opens the session's latest picture over the screen, moves thr
   );
   f.terminal.input("\x1b[118;6u");
   assert.equal(f.view()[0].trimEnd(), "chat");
+  f.viewer.toggle();
+  assert.match(f.view()[0], /^ plan\.png .*1\/3/, "the selection comes back, not the new last picture");
 });
 
 test("once Pi has left fullscreen mode, the panel that was beside the chat counts as closed", async (t) => {
@@ -202,7 +205,7 @@ test("a click opens the picture in its place in the session, or alone when the s
 
 test("a file that is no picture is described and opens in its own application", async (t) => {
   const f = fixture(t);
-  const file = join(f.directory, "archive.zip");
+  const file = join(f.directory, "archive.rar");
   writeFileSync(file, "data");
   await f.viewer.openFile(file);
   assert.match(f.view().join("\n"), /This kind of file has no preview/);
@@ -279,4 +282,80 @@ test("consecutive clicks on unrelated images outside the session replace the vis
   await f.until(/40×30/);
   f.viewer.openPicture(noisePng(48, 36).toString("base64"), "image/png");
   await f.until(/48×36/);
+});
+
+test("while a page waits, the shortcut shows it wherever it is pressed, and closes nothing the user is busy in", async (t) => {
+  const scope = sessionScope(tempDir(t), { ui: { theme: dark, getEditorText: () => "" } });
+  const shown = [];
+  let chat;
+  const display = {
+    state: "shown",
+    show: (view) => shown.push(view.start.title),
+    present: async () => ({ place: "waiting", kept: false, problems: [] }),
+    setVisible: (visible) => shown.push(visible ? "shown" : "hidden"),
+    notice() {},
+  };
+  const viewer = new SessionViewer(scope, (link) => {
+    chat = link;
+    return display;
+  });
+  const make = (title) => viewer.present({ file: `/${title}.html`, title, generated: true }, { picture: false });
+  await make("Second");
+  viewer.toggle();
+  viewer.toggle();
+  assert.deepEqual(shown, ["Second", "hidden"], "first the page that waits, then the shortcut hides the viewer");
+  await make("Third");
+  chat.toggle();
+  assert.equal(shown.at(-1), "Third", "a key pressed in the viewer means the same");
+  await make("Fourth");
+  viewer.gallery("page:/Fourth.html").select(0, () => {});
+  viewer.toggle();
+  assert.equal(shown.at(-1), "hidden", "the user has seen it already");
+});
+
+test("a viewer that was put away never takes the keyboard from a prompt somebody is writing", async (t) => {
+  let draft = "";
+  const scope = sessionScope(tempDir(t), { ui: { theme: dark, getEditorText: () => draft } });
+  let calls = [];
+  const display = {
+    state: "away",
+    /** `back` gives the keyboard to whoever had it, `take` to the viewer. */
+    setVisible: (_shown, keyboard) => keyboard && calls.push("back"),
+    show: (_view, focus) => focus && calls.push("take"),
+    present: async () => ({ place: "waiting", kept: false, problems: [] }),
+    notice() {},
+  };
+  const viewer = new SessionViewer(scope, () => display);
+  const item = { kind: "page", key: "a", title: "A", path: "/a.html", pictures: [] };
+  const ways = {
+    shortcut: () => viewer.toggle(),
+    async waiting() {
+      await viewer.present({ file: "/b.html", title: "B", generated: true }, { picture: false });
+      viewer.toggle();
+    },
+    command: () => viewer.openItems([item], { by: "key" }),
+    click: () => viewer.openItems([item], { by: "click" }),
+  };
+  const all = async () => {
+    const said = {};
+    for (const [name, way] of Object.entries(ways)) {
+      calls = [];
+      await way();
+      said[name] = calls.at(-1);
+    }
+    return said;
+  };
+  assert.deepEqual(await all(), { shortcut: "back", waiting: "back", command: "take", click: undefined });
+  draft = "Why is";
+  assert.deepEqual(await all(), { shortcut: undefined, waiting: undefined, command: undefined, click: undefined });
+});
+
+test("a terminal that cannot send Ctrl+Shift with a letter is never told to use it", (t) => {
+  setEnv(t, { TERM_PROGRAM: "Apple_Terminal" });
+  const settings = { "keys.viewer": "ctrl+shift+v", "keys.reply": "ctrl+alt+r", "keys.aside": "" };
+  const scope = sessionScope(tempDir(t), { settings });
+  assert.deepEqual([scope.shortcut("keys.viewer"), scope.shortcut("keys.aside")], ["", ""]);
+  assert.match(scope.shortcut("keys.reply"), /R$/);
+  process.env.TERM_PROGRAM = "ghostty";
+  assert.match(scope.shortcut("keys.viewer"), /V$/);
 });

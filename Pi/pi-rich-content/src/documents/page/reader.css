@@ -1,7 +1,7 @@
 html, body { height: 100%; }
 body { display: flex; flex-direction: column; margin: 0; background: var(--desk); color: var(--fg); font: 14px/1.4 var(--sans); }
 
-/* One row at every width: below 560 px the search takes the place of the other controls while it is open. */
+/* One row at every width: below 680 px the search takes the place of the other controls while it is open. */
 header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 5px 10px; background: var(--bar); border-bottom: 1px solid var(--line); }
 .group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .group[hidden] { display: none; }
@@ -20,11 +20,26 @@ output { min-width: 34px; text-align: right; }
 .find { flex: 1 1 200px; justify-content: flex-end; min-width: 0; }
 .find input { flex: 1 1 100px; min-width: 84px; max-width: 260px; }
 .toggle, .done { display: none; }
-@media (max-width: 559px) {
+@media (max-width: 679px) {
   .toggle { display: block; }
   header:not([data-finding]) .find, header[data-finding] > :not(.find) { display: none; }
   header[data-finding] .find input { max-width: none; }
   header[data-finding] .done { display: block; }
+}
+
+.switch-source {font-size:13px; order:-1; padding-inline:4px;}
+.reader-alert {background:var(--math);color:var(--fg);padding:6px 12px;max-height:5.2em;overflow:auto;overflow-wrap:anywhere;border-bottom:1px solid var(--line);}
+@media(max-width:760px){header:has(.switch-source) .of {display:none;}}
+@media(max-width:460px){header:has(.switch-source) .group:not(.find) button:not(.scale){min-width:24px;}header:has(.switch-source) .at {max-width:48px;} header:has(.switch-source){gap:1px;padding-inline:1px;}}
+.index { position:absolute; top:48px; left:6px; z-index:50; max-height:75%; max-width:min(400px,96vw); overflow:auto; padding:4px; background:var(--paper); border:1px solid var(--line); box-shadow:var(--page-shadow); }
+.index button {display:block; width:100%; text-align:left; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+@media (max-width: 520px) {
+  header { gap:3px; padding-inline:4px; }
+  header .note, header .of {display:none;}
+  header button {min-width:30px;padding-inline:5px;}
+  .scale {min-width:45px;}
+  .group {gap:1px;}
+  .at {max-width:70px;}
 }
 
 #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
@@ -32,6 +47,7 @@ output { min-width: 34px; text-align: right; }
 .scroller { position: absolute; inset: 0; overflow: auto; }
 .layer { position: absolute; inset: 0; }
 .waiting { visibility: hidden; }
+.sheet-data { z-index:10; background:var(--paper); }
 [tabindex]:focus { outline: none; }
 .pdfViewer { padding: 14px 0; }
 .pdfViewer .page { border: 0 !important; margin: 0 auto 14px !important; box-shadow: 0 0 0 1px var(--page-ring), var(--page-shadow); }

@@ -3,11 +3,14 @@ import { existsSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 import { recordingPi, recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { AnswerCommands } from "../../src/answers/answer-commands.ts";
+import { RichSession } from "../../src/app/session.ts";
 import richContent from "../../src/extension.ts";
 import { TemporaryFiles } from "../../src/files/temporary.ts";
 import { hearLinkClicks } from "../../src/host/link-clicks.ts";
 import { patchMethods } from "../../src/host/patch.ts";
+import { createSettings } from "../../src/settings.ts";
 import { Outbox } from "../../src/viewer/outbox.ts";
 import { sdk, sdkFile, tui } from "../support/host.mjs";
 import { sessionScope } from "../support/scope.mjs";
@@ -122,12 +125,41 @@ test("shutdown during widget setup cannot leave a late session holding the edito
   assert.equal(host.tools.size, 0);
 });
 
+test("changing the viewer setting reports a failed cleanup instead of rejecting on Pi's event loop", async (t) => {
+  const root = tempDir(t);
+  sdk.initTheme("dark", false);
+  const { pi } = recordingPi();
+  const { ctx, record } = recordingContext(root);
+  Object.assign(ctx.ui, { theme: dark, getEditorText: () => "" });
+  const settings = createSettings(root).load();
+  const session = await RichSession.start(pi, ctx, settings, root);
+  t.after(() => session.dispose());
+  const opened = Promise.withResolvers();
+  session.view((viewer) => opened.resolve(viewer));
+  const viewer = await opened.promise;
+  const original = viewer.dispose.bind(viewer);
+  t.mock.method(viewer, "dispose", async () => {
+    await original();
+    throw new Error("The visual worker did not stop.");
+  });
+  settings.set("general.enabled", false);
+  session.settingsChanged(["general.enabled"]);
+  await until(
+    () =>
+      record.notices.some(
+        ({ message, level }) => level === "warning" && message.includes("visual worker did not stop"),
+      ),
+    "the user sees the cleanup failure",
+  );
+  assert.equal(session.viewerPlace, undefined);
+});
+
 test("a queued artifact reply cannot reach the chat or redraw after the session ends", async (t) => {
   const send = t.mock.fn();
   const draw = t.mock.fn();
   const scope = sessionScope(tempDir(t), { api: { sendUserMessage: send }, screen: { requestRender: draw } });
   const outbox = new Outbox(scope, () => scope.requestRender());
-  outbox.send({ file: "choices.html", title: "Choices" }, "First");
+  outbox.send("First", "Choices");
   scope.end();
   await Promise.resolve();
   assert.equal(send.mock.callCount(), 0);

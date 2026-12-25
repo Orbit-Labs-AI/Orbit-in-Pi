@@ -20,11 +20,13 @@ test("the runtime and the locked dependencies describe the package npm installs"
     "engines",
     "dependencies",
     "peerDependencies",
+    "peerDependenciesMeta",
     "devDependencies",
   ])
     assert.deepEqual(lock.packages[""][section], manifest[section], section);
-  for (const peer of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui"]) {
+  for (const peer of ["@earendil-works/pi-coding-agent", "@earendil-works/pi-tui", "typebox"]) {
     assert.equal(manifest.peerDependencies[peer], "*");
+    assert.equal(manifest.peerDependenciesMeta[peer].optional, true, `npm must not install a second ${peer}`);
     assert.ok(!lock.packages["node_modules/" + peer], "the package must not bring a second Pi host");
   }
 });
