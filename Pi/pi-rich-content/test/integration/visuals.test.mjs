@@ -7,10 +7,11 @@ import { stripVTControlCharacters as strip } from "node:util";
 import { Resvg } from "@resvg/resvg-js";
 import { createDraftPreview } from "../../src/input/draft.ts";
 import { installAdapter } from "../../src/markdown/adapter.ts";
+import { VisualCache } from "../../src/pictures/visual-cache.ts";
 import { collectVisuals, createVisuals, loadPicture } from "../../src/pictures/visuals.ts";
-import { KittyTransport } from "../../src/terminal/kitty.ts";
+import { imageIdAt, KittyTransport } from "../../src/terminal/kitty.ts";
 import { tui, sdk, sdkFile, piVersion } from "../support/host.mjs";
-import { capabilities } from "../support/viewer.mjs";
+import { capabilities, frame } from "../support/viewer.mjs";
 import { noisePng, plainPng } from "../support/visual-fixtures.mjs";
 const { createMermaidMarkdownTransformer } = await import(sdkFile("modes/interactive/components/mermaid.js").href);
 const { getThemeByName } = await import(sdkFile("modes/interactive/theme/theme.js").href);
@@ -77,6 +78,62 @@ test("full visual renderer precedes native grok conversion without mutating sour
   } finally {
     adapter.dispose();
   }
+});
+
+test("a diagram in an answer that streams in does not make Pi read the whole answer again in each frame", (t) => {
+  const lexer = t.mock.method(tui.Marked.prototype, "lexer").mock;
+  let rich = true;
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => true,
+    images: () => false,
+    foreground: () => "#ffffff",
+    math: () => undefined,
+    diagrams: () => rich,
+    warn: () => assert.fail("native fallback"),
+    visual: ({ source: diagram }) => [`DRAWN ${diagram.split("\n")[1]}`],
+  });
+  t.after(() => adapter.dispose());
+  const native = createMermaidMarkdownTransformer({ getMode: () => "streaming" });
+  let read = 0;
+  const transformers = [
+    (text, context) => {
+      const before = lexer.callCount();
+      const answer = native(text, context);
+      read += lexer.callCount() - before;
+      return answer;
+    },
+    (text, context) => adapter.transform(text, context),
+  ];
+  const answer = () =>
+    new sdk.AssistantMessageComponent(undefined, false, sdk.getMarkdownTheme(), "Thinking", 1, transformers);
+  const show = (component, text, streaming) => {
+    component.updateContent({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" }, streaming);
+    return component.render(80).map(strip);
+  };
+  const text = [
+    "~~~Mermaid theme\nflowchart LR\nA --> B\n~~~",
+    "1. In a list:\n\n    ````mermaid\n    flowchart LR\n    C --> D\n    ````",
+    "> ``` MERMAID\n> flowchart LR\n> E --> F\n> ```",
+    "````md\n```Mermaid\nas it is written\n```\n````",
+    "Then the text goes on, sentence by sentence.",
+  ].join("\n\n");
+  const streamed = answer();
+  for (let end = 1; end < text.length; end += 7) show(streamed, text.slice(0, end), true);
+  const rows = show(streamed, text, false);
+  assert.equal(read, 0, "Pi's own transformer finds nothing to draw");
+  assert.deepEqual(rows, show(answer(), text, false), "and the end looks like an answer that came at once");
+  for (const drawn of ["DRAWN A --> B", "DRAWN C --> D", "DRAWN E --> F"])
+    assert.ok(
+      rows.some((row) => row.includes(drawn)),
+      drawn,
+    );
+  assert.ok(
+    rows.some((row) => row.includes("```Mermaid")),
+    "an example keeps the spelling it was written with",
+  );
+  rich = false;
+  show(answer(), text, false);
+  assert.ok(read > 0, "with rich diagrams off, Pi's own are drawn");
 });
 
 test("input and dock image tokens never bypass the exact-file draft loader", () => {
@@ -360,10 +417,46 @@ test("a large picture is scaled down, and one that is not shown says why", async
   ].entries())
     assert.match(rows[index], expected);
   const signal = new AbortController().signal,
-    url = await loadPicture("screen.png", { cwd, signal, allow: async () => false });
-  const { widthPx, heightPx } = tui.getImageDimensions(url.slice(url.indexOf(",") + 1), /image\/\w+/.exec(url)[0]);
+    { data, mimeType } = await loadPicture("screen.png", { cwd, signal, allow: async () => false });
+  const { widthPx, heightPx } = tui.getImageDimensions(data, mimeType);
   assert.ok(widthPx > 2400 && widthPx * heightPx <= 4_000_000 && Math.abs(widthPx / heightPx - 3024 / 1964) < 0.01);
   await assert.rejects(loadPicture("poster.png", { cwd, signal, allow: async () => false }), /900 megapixels/);
+});
+
+test("a diagram for another height replaces the one before it, and asks once what the terminal can do", async (t) => {
+  capabilities(t);
+  t.mock.method(VisualCache.prototype, "drawing", (request, key) => ({ state: "ready", key, frame: frame(request) }));
+  let rows = 60;
+  const asked = { enabled: 0, images: 0, placeholders: 0 };
+  const ask = (name) => () => {
+    asked[name]++;
+    return true;
+  };
+  const service = createVisuals(tui, {
+    cwd: tmpdir(),
+    enabled: ask("enabled"),
+    images: ask("images"),
+    placeholders: ask("placeholders"),
+    fullscreen: () => true,
+    rows: () => rows,
+    theme: () => "dark",
+    onChange() {},
+  });
+  t.after(() => service.dispose());
+  const show = async (height) => {
+    rows = height;
+    const [row] = service.render({ kind: "mermaid", source: "flowchart LR\nA --> B" }, 80, { scope: "transcript" });
+    // One turn later the pictures are sent, and those nobody asked for are gone.
+    await Promise.resolve();
+    return imageIdAt(row);
+  };
+  const tall = await show(60);
+  assert.deepEqual(asked, { enabled: 2, images: 2, placeholders: 2 }, "for the drawing, and before it is sent");
+  assert.equal(await show(41), tall, "24 rows either way");
+  const low = await show(30);
+  assert.notEqual(low, tall);
+  assert.equal(service.shownAs(tall), undefined);
+  assert.equal(service.shownAs(low).kind, "mermaid");
 });
 
 test("draft references cannot use transcript image access even when called directly", async () => {
@@ -506,7 +599,7 @@ test("viewer reads only the selected exact outside image after invocation-local 
   try {
     assert.equal(await loadPicture(path, request), undefined);
     accepted = true;
-    assert.match(await loadPicture(path, request), /^data:image\/png;base64,/);
+    assert.equal((await loadPicture(path, request)).mimeType, "image/png");
     assert.equal(calls, 2);
     await assert.rejects(loadPicture("https://example.invalid/a.png", request), /on the web/);
     assert.equal(calls, 2);

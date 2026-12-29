@@ -5,6 +5,7 @@ import type {
   ToolNamespace,
 } from "@earendil-works/pi-coding-agent";
 import type { Static, TSchema } from "typebox";
+import { unlessStopped } from "../async.ts";
 import { plainText } from "../kit/text.ts";
 import type { TaskRegistry } from "../tasks/registry.ts";
 import type { Paint } from "../transcript/look.ts";
@@ -54,11 +55,16 @@ export function registerTaskTool<P extends TSchema, V extends TSchema, D>(
     namespace: TASK_NAMESPACE,
     outputSchema: value,
     async execute(_id, args, signal, onUpdate, ctx) {
+      signal?.throwIfAborted();
       if (progress && onUpdate) {
         const update = progress(args);
         onUpdate({ content: [{ type: "text", text: update.text }], details: update.details });
       }
-      const details = await run({ args, tasks: await tasks(), ctx, signal });
+      const called = tasks().then((registry) => {
+        signal?.throwIfAborted();
+        return run({ args, tasks: registry, ctx, signal });
+      });
+      const details = await unlessStopped(called, signal);
       const content = [{ type: "text" as const, text: text(details) }];
       return { content, details, structuredContent: toValue(details) };
     },

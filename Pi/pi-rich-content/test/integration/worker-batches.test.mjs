@@ -11,8 +11,9 @@ import { Repaint } from "../../src/app/repaint.ts";
 import { Repaints } from "../../src/markdown/repaints.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
 import { typesetCells } from "../../src/pictures/math-typeset.mjs";
+import { VisualCache } from "../../src/pictures/visual-cache.ts";
 import { KittyTransport } from "../../src/terminal/kitty.ts";
-import { sdk } from "../support/host.mjs";
+import { sdk, tui } from "../support/host.mjs";
 import { sessionScope } from "../support/scope.mjs";
 import { capabilities, dark, Terminal, PLACEHOLDER } from "../support/viewer.mjs";
 
@@ -507,6 +508,38 @@ test("the real worker transfers compressed pixels once; the wire reproduces the 
   }
 });
 
+test("Pi's final transcript prints the answer without starting new pictures or formulas", async (t) => {
+  capabilities(t);
+  sdk.initTheme("dark", false);
+  const dir = tempDir(t);
+  const scope = sessionScope(dir, { ui: { theme: dark, getEditorText: () => "" } });
+  const math = t.mock.method(MathCache.prototype, "get");
+  const pictures = t.mock.method(VisualCache.prototype, "drawing");
+  const renderer = new Renderer(scope, { openVisual() {} });
+  const screen = new tui.TuiMainScreen(new Terminal(), false, dir);
+  t.after(async () => {
+    screen.stop();
+    scope.end();
+    await renderer.dispose();
+  });
+  renderer.attach(screen);
+  const component = new sdk.AssistantMessageComponent(undefined, false, sdk.getMarkdownTheme(), "Thinking", 1, [
+    (m, c) => renderer.transform(m, c),
+  ]);
+  const text = "The result is $z_1$ and\n\n![Chart](./chart.png)\n\n$$x_2$$";
+  component.updateContent({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
+  const transcript = component.render(80).join("\n");
+  assert.match(transcript, /The result is/);
+  assert.match(transcript, /x/);
+  assert.equal(math.mock.callCount(), 0);
+  assert.equal(pictures.mock.callCount(), 0);
+  screen.start();
+  component.invalidate();
+  component.render(80);
+  assert.ok(math.mock.callCount() > 0, "a regular, running Pi draws the formula");
+  assert.ok(pictures.mock.callCount() > 0, "and the picture");
+});
+
 test("a session doing no math starts no typesetter, then answers and the live draft share one", async (t) => {
   capabilities(t);
   sdk.initTheme("dark", false);
@@ -516,7 +549,7 @@ test("a session doing no math starts no typesetter, then answers and the live dr
     settings: { "input.dock": true },
   });
   const workers = t.mock.method(MathCache.prototype, "createWorker");
-  const renderer = new Renderer(scope, () => {});
+  const renderer = new Renderer(scope, { openVisual() {} });
   t.after(async () => {
     scope.end();
     await renderer.dispose();

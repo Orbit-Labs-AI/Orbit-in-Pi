@@ -100,6 +100,7 @@ export function richCommands(host: CommandHost): Subcommand[] {
       true,
     ),
     inSession("source", "The last answer as Markdown", (session, _argument, ctx) => session.answers.source(ctx)),
+    inSession("select", "Choose one or more blocks in the chat or viewer", (session) => session.replies.select()),
     inSession("reply", "Reply to selected text, or pick the clipboard or a part of the last answer", (session) =>
       session.replies.reply(),
     ),
@@ -118,9 +119,12 @@ export function richCommands(host: CommandHost): Subcommand[] {
     ),
     inSession(
       "setup",
-      "What this terminal can show; install adds Ghostty with Homebrew",
-      (session, argument, ctx) => (argument ? session.setup.install(ctx, host.log) : session.setup.report()),
-      ["install"],
+      "What this terminal can show; install adds Ghostty, rex lets Rex bring the viewer's pane back",
+      ({ setup, saved }, argument, ctx) => {
+        if (argument === "rex") return setup.rex(ctx, host.log, saved?.block);
+        return argument ? setup.install(ctx, host.log) : setup.report();
+      },
+      ["install", "rex"],
     ),
     inSession(
       "demo",
@@ -145,5 +149,6 @@ async function openStatus(host: CommandHost, session: RichSession, ctx: Extensio
     import("./status-screen.ts"),
   ]);
   const install = host.log.read();
-  await showStatus(ctx.ui, (mode) => statusOf(session, { mode, install, pi: VERSION }));
+  const restart = await session.setup.afterRestart(session.saved.block);
+  await showStatus(ctx.ui, (mode) => statusOf(session, { mode, install, pi: VERSION, restart }));
 }

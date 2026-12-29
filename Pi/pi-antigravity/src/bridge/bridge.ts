@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { ImageContent } from "@earendil-works/pi-ai";
 import type { McpToolResult, TurnHandle } from "../acp/turn-types.ts";
 import { IDENTITY } from "../identity.ts";
 import { errorMessage } from "../kit/text.ts";
@@ -10,7 +9,7 @@ import { Timer } from "../system/timer.ts";
 import { asRecord, asString, trimmedString } from "../values.ts";
 import { Exchange, PROTOCOL_VERSION, type RpcRequest } from "./http.ts";
 import { ParkedCalls, type ToolRequest } from "./parked-calls.ts";
-import { fitToolResult } from "./results.ts";
+import { fitToolResult, type Steer } from "./results.ts";
 import { SessionRoutes } from "./routes.ts";
 import { CODEMODE } from "./tools.ts";
 import { PARK_TIMEOUT_MS, SESSION_HEADER, TOKEN_HEADER, type BridgeTools, type McpEndpointInfo } from "./types.ts";
@@ -38,6 +37,7 @@ export class McpBridge {
   readonly #routes = new SessionRoutes();
   readonly #calls: ParkedCalls;
   #running: Promise<Running> | undefined;
+  #isClosed = false;
   #endpoint: McpEndpointInfo | undefined;
 
   constructor(options: BridgeOptions = {}) {
@@ -52,6 +52,7 @@ export class McpBridge {
   }
 
   async start(): Promise<McpEndpointInfo> {
+    if (this.#isClosed) throw new Error("MCP bridge is closed");
     this.#running ??= this.#listen();
     const running = this.#running;
     try {
@@ -87,11 +88,7 @@ export class McpBridge {
   }
 
   /** Answers a call with Pi's result, and with what the user said while the tool ran. False when it waits no more. */
-  resolveToolResult(
-    callId: string,
-    result: McpToolResult,
-    steer?: { readonly text?: string; readonly images?: readonly ImageContent[] },
-  ): boolean {
+  resolveToolResult(callId: string, result: McpToolResult, steer?: Steer): boolean {
     if (!this.#calls.ids().includes(callId)) return false;
     const folder = this.#options.savedTextsDir;
     return this.#calls.resolve(
@@ -108,7 +105,9 @@ export class McpBridge {
     this.#calls.fail(reason, piSessionId);
   }
 
+  /** For good: a warm-up that comes later must not open a server nobody closes. */
   async close(): Promise<void> {
+    this.#isClosed = true;
     const running = this.#running;
     this.#running = undefined;
     this.#endpoint = undefined;

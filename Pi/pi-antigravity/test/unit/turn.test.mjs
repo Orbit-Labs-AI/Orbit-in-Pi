@@ -10,9 +10,11 @@ const settle = async () => {
 
 /** A turn on a connection the test answers for, on a clock it moves. */
 function start(t, options = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const [prompts, cancelled] = [[], []];
+  const check = t.mock.fn();
   const connection = {
+    check,
     prompt: (_id, blocks) => new Promise((resolve, reject) => void prompts.push({ blocks, resolve, reject })),
     cancel: (id) => void cancelled.push(id),
   };
@@ -35,7 +37,7 @@ function start(t, options = {}) {
     t.mock.timers.tick(count * 60_000);
     await settle();
   };
-  return { turn, prompts, cancelled, tool, minutes };
+  return { turn, prompts, cancelled, tool, minutes, check };
 }
 
 test("a turn hands on what AGY does in order, and ends with the answer to its prompt", async (t) => {
@@ -58,7 +60,7 @@ test("what comes after a bounded wait has given up is still delivered", async (t
 });
 
 test("silence ends a turn, but not while a tool of AGY's runs, Pi works, or the user is asked", async (t) => {
-  const { turn, cancelled, tool, minutes } = start(t);
+  const { turn, cancelled, tool, minutes, check } = start(t);
   tool("started");
   await minutes(60);
   tool("completed");
@@ -77,6 +79,55 @@ test("silence ends a turn, but not while a tool of AGY's runs, Pi works, or the 
   assert.deepEqual([status, stopReason], ["error", "inactivity_timeout"]);
   assert.match(error, /5m of inactivity/);
   assert.deepEqual(cancelled, ["s"]);
+  assert.equal(check.mock.callCount(), 1, "a stalled turn asks the connection to check the process");
+});
+
+test("a silent AGY is not cut off while one of its agents does something, and after that the limit is what it was", async (t) => {
+  let seenAt = 0;
+  const { turn, cancelled, minutes } = start(t, { agentsSeenAt: () => seenAt });
+  seenAt = Number.POSITIVE_INFINITY;
+  await minutes(60);
+  assert.deepEqual([turn.settled, cancelled], [false, []]);
+  seenAt = 0;
+  await minutes(4);
+  assert.equal(turn.settled, false);
+  await minutes(3);
+  assert.equal((await turn.outcome).stopReason, "inactivity_timeout");
+});
+
+test("the user is warned from the middle of a silence on, until somebody is heard or the turn ends", async (t) => {
+  const told = [];
+  let seenAt = 0;
+  const onQuiet = (quiet) => told.push(quiet && [quiet.quietMs / 60_000, quiet.limitMs / 60_000]);
+  const { turn, minutes } = start(t, { onQuiet, agentsSeenAt: () => seenAt });
+  await minutes(2);
+  assert.deepEqual(told, [], "not every pause is news");
+  await minutes(1);
+  assert.deepEqual(told.splice(0), [
+    [2.5, 5],
+    [2.75, 5],
+    [3, 5],
+  ]);
+  turn.pushUpdate({ type: "text_delta", delta: "x" });
+  assert.deepEqual(told.splice(0), [undefined], "AGY is heard");
+  await minutes(3);
+  told.length = 0;
+  seenAt = Number.POSITIVE_INFINITY;
+  await minutes(0.25);
+  assert.deepEqual(told.splice(0), [undefined], "an agent is seen");
+  seenAt = 0;
+  await minutes(5);
+  assert.equal(turn.settled, true);
+  assert.equal(told.at(-1), undefined, "nothing of it is left on the screen");
+});
+
+test("a call AGY never made, or one of its agents, keeps no turn alive", async (t) => {
+  const { turn, tool, minutes } = start(t);
+  tool("pending");
+  tool("not_made");
+  turn.pushUpdate({ type: "tool_call", toolCallId: "agent:t2", agentId: "agent", status: "in_progress" });
+  await minutes(5);
+  assert.equal((await turn.outcome).stopReason, "inactivity_timeout");
 });
 
 test("news of a call of Pi's tools keeps no turn alive, for the call itself says when it is done", async (t) => {

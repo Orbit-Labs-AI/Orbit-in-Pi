@@ -7,9 +7,9 @@ import { setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/file
 import { FakeRex } from "../../../../scripts/pi/testkit/rex.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Account } from "../../src/accounts/account.ts";
+import { isRunning } from "../../src/kit/programs.ts";
 import { AgyPanes } from "../../src/panes/panes.ts";
 import { VIEWS } from "../../src/panes/views.ts";
-import { isRunning } from "../../src/system/processes.ts";
 
 function terminal(t, exec) {
   const home = tempDir(t);
@@ -62,8 +62,9 @@ test("without rex on PATH or tmux, the tasks view opens directly through the mac
   const run = rex.exec();
   const { panes, ctx } = terminal(t, async (program, args) => {
     if (!program.endsWith("Rex Server.app/Contents/MacOS/rex")) return { code: 127, stdout: "", stderr: "not found" };
-    if (args[0] === "capture") return { code: 0, stdout: typed.length === 2 ? "Tasks" : "? for shortcuts" };
-    if (args[0].startsWith("send")) {
+    const [, verb] = args;
+    if (verb === "capture") return { code: 0, stdout: typed.length === 2 ? "Tasks" : "? for shortcuts" };
+    if (verb.startsWith("send")) {
       typed.push(args.at(-1));
       return { code: 0, stdout: "" };
     }

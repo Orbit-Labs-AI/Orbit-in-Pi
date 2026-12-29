@@ -155,8 +155,9 @@ test(
           child.on("close", (code) => {
             children.delete(child);
             try {
-              assert.equal(code, 0, stderr);
+              assert.ok(code === 0 || code === 1, stderr);
               resolve({
+                code,
                 events: mode === "json" ? stdout.trim().split("\n").filter(Boolean).map(JSON.parse) : [],
                 stdout,
                 stderr,
@@ -199,6 +200,7 @@ test(
           writeFileSync(config, contents);
           const before = requests.length;
           const result = await run(prompts[index], { mode });
+          assert.equal(result.code, 0, result.stderr);
           assert.equal(requests.length, before + 1, "Exactly one main request, no input/output translation or repair");
           const prompt = requests.at(-1).messages.findLast((message) => message.role === "user").content;
           assert.equal(
@@ -252,12 +254,17 @@ test(
       for (const bypass of ["0", ""]) {
         const before = requests.length;
         const normal = await run(prompts[0], { bypass, sessionId: `normal-session-${bypass || "unset"}` });
-        assert.equal(requests.length, before + 2, "One API retry, still no main-agent request");
+        assert.equal(
+          requests.length,
+          before + 1,
+          "Pi's settings repeat no attempt, and there is no main-agent request",
+        );
         assert.ok(
           requests.slice(before).every((request) => /prompt translator/.test(JSON.stringify(request.messages[0]))),
         );
         assert.ok(!normal.events.some((event) => event.type === "message_end" && event.message?.role === "assistant"));
         assert.match(normal.stderr, /Prompt NOT sent/);
+        assert.equal(normal.code, 1);
       }
     } finally {
       for (const child of children) child.kill("SIGKILL");

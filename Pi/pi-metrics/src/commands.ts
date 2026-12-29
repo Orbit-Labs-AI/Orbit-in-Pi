@@ -1,7 +1,5 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { DASHBOARD_NEEDS_TERMINAL } from "./dashboard/dashboard.ts";
 import type { MetricsEngine } from "./engine/engine.ts";
-import { footerState } from "./footer/footer-state.ts";
 import { IDENTITY } from "./identity.ts";
 import { CommandHub, notify, UsageError, type Subcommand } from "./kit/command/hub.ts";
 import { formatKey } from "./kit/keys.ts";
@@ -9,7 +7,7 @@ import { maintenanceCommands, type PackageLifecycle } from "./kit/lifecycle/life
 import type { UninstallPlan } from "./kit/lifecycle/uninstall.ts";
 import { dataDirectory } from "./kit/package.ts";
 import { settingsCommands } from "./kit/settings/commands.ts";
-import { footerDetails } from "./reports/details.ts";
+import { showDetails } from "./reports/details.ts";
 import { branchSummary } from "./reports/summary.ts";
 import { ACCOUNTS_MOVED, hasLeftoverAccounts, type MetricsSettings } from "./settings.ts";
 import type { TerminalInterface } from "./terminal-interface.ts";
@@ -32,19 +30,6 @@ const PANE_ACTIONS = words("open", "close", "toggle", "focus", "ratio", "side");
 const PANE_SIDES = words("right", "left", "below");
 const FOOTER_ACTIONS = words("on", "off", "collapse", "expand", "toggle");
 
-/** Everything the footer knows, also what did not fit: in Pi's editor, or as a message where there is none. */
-async function showDetails({ engine, terminal }: CommandTargets, ctx: ExtensionCommandContext): Promise<void> {
-  engine.sync(ctx);
-  const host = terminal()?.footer.host;
-  const state = footerState(engine, ctx, host ?? { branch: null, statuses: new Map(), collapsed: false });
-  const text = [
-    footerDetails(state, ctx.ui.theme, engine.session),
-    ...(host ? [] : ["Footer is disabled or replaced; Git branch and extension statuses are unavailable."]),
-  ].join("\n");
-  if (ctx.mode === "tui") await ctx.ui.editor("Pi Metrics · details · edits are discarded, nothing is sent", text);
-  else ctx.ui.notify(text, "info");
-}
-
 function viewCommands(targets: CommandTargets): Subcommand[] {
   return [
     {
@@ -52,7 +37,11 @@ function viewCommands(targets: CommandTargets): Subcommand[] {
       about: "Requests, TTFT, TPS, tokens, cache and cost of this session; also a bare /metrics",
       run: (_input, ctx) => notify(ctx, branchSummary(targets.engine, ctx)),
     },
-    { name: "details", about: "Full numeric details of the footer", run: (_input, ctx) => showDetails(targets, ctx) },
+    {
+      name: "details",
+      about: "Full numeric details of the footer",
+      run: (_input, ctx) => showDetails(targets.engine, ctx, targets.terminal()?.footer.host),
+    },
     {
       name: "pane",
       takes: "[open|close|toggle|focus|ratio <20-70>|side <right|left|below>]",

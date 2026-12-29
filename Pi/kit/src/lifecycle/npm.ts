@@ -38,9 +38,9 @@ export class NpmPackage {
     return versions.filter(isVersion).sort(compareVersions).at(-1);
   }
 
-  /** What changed from the installed version to this one, read from that release's own tarball. */
-  async notes(version: string): Promise<string | undefined> {
-    const { packageName, version: installed } = this.#identity;
+  /** What changed since `installed`, read from the tarball of the new version itself. */
+  async notes(version: string, installed: string): Promise<string | undefined> {
+    const { packageName } = this.#identity;
     const url = (await this.#view(`${packageName}@${version}`, "dist.tarball")).at(-1);
     if (!url?.startsWith("https://")) return undefined;
     try {

@@ -420,7 +420,7 @@ const plainFixtures = [
 ].map(([name, zh, en]) => ({ name, parts: [prose(zh, en)] }));
 
 test("literal rules invalidate the previous masking contract", () => {
-  assert.equal(LITERAL_RULES_VERSION, "literal-whitelist-v9");
+  assert.equal(LITERAL_RULES_VERSION, "literal-whitelist-v10");
 });
 
 test("empty input has no artificial segments or protected markers", () => {

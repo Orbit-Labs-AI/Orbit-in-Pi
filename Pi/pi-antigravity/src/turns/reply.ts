@@ -9,16 +9,18 @@ import type {
   ToolCall,
 } from "@earendil-works/pi-ai";
 import type { BridgeToolCall } from "../acp/turn-types.ts";
-import { PI_METRICS_USAGE_CONTRACT, type OrbitUsageMarker, type ProviderTiming } from "../metrics/contract.ts";
+import { USAGE_MARKER, type UsageMarker } from "../kit/metrics/contract.ts";
 import { MESSAGE_REF, type AgyMessageRef } from "../sessions/fork.ts";
-import { emptyMessage, noUsage } from "./message.ts";
+import { ASKS, emptyMessage, noUsage } from "./message.ts";
+import type { ProviderTiming } from "./usage-summary.ts";
 
 /** Pi stores the extra fields with the message, and other providers ignore them. */
 interface AgyMessage extends AssistantMessage {
-  orbitUsage: OrbitUsageMarker;
+  orbitUsage: UsageMarker;
   providerTiming?: ProviderTiming;
   providerThinkingLevel?: string;
   [MESSAGE_REF]?: AgyMessageRef;
+  [ASKS]?: string;
 }
 
 type Bill = Pick<AgyMessage, "usage"> &
@@ -48,11 +50,15 @@ export class Reply {
   constructor(stream: AssistantMessageEventStream, model: Model<Api>) {
     this.#stream = stream;
     this.model = model;
-    this.message = { ...emptyMessage(model), orbitUsage: { contract: PI_METRICS_USAGE_CONTRACT, kind: "exact" } };
+    this.message = { ...emptyMessage(model), orbitUsage: { contract: USAGE_MARKER, kind: "exact" } };
   }
 
   get isOver(): boolean {
     return this.#over;
+  }
+
+  get hasText(): boolean {
+    return this.message.content.some((block) => block.type === "text" && block.text.trim() !== "");
   }
 
   start(): void {
@@ -87,13 +93,18 @@ export class Reply {
     if (tokens <= 0 || usage.input + usage.output + usage.cacheRead + usage.cacheWrite) return;
     this.bill({
       usage: { ...noUsage(), input: tokens, totalTokens: tokens },
-      orbitUsage: { contract: PI_METRICS_USAGE_CONTRACT, kind: "synthetic" },
+      orbitUsage: { contract: USAGE_MARKER, kind: "synthetic" },
     });
   }
 
   /** Names the message of AGY's that this is, where a fork of the session can branch its conversation. */
   comesFrom(ref: AgyMessageRef): void {
     this.message[MESSAGE_REF] = ref;
+  }
+
+  /** It leaves a question of this conversation open: what the user says next is the answer. */
+  asksIn(conversationId: string): void {
+    this.message[ASKS] = conversationId;
   }
 
   /** The level AGY applied, which can be lower than the one Pi asked for. */

@@ -1,76 +1,52 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { COMPLETE_STOPS } from "../contract/observation.ts";
-import { isAmount, perSecond } from "../numbers.ts";
-import type { CharacterCounts } from "./request-meter.ts";
+import { COMPLETE_STOPS, MIN_UNSPLIT_MS } from "../contract/observation.ts";
+import { isCount, isMeasure, perSecond } from "../numbers.ts";
+import { delayedReasoning, HELD_MS, MIN_DECODE_MS, type Measurement } from "./request-meter.ts";
 
-/** Output decoded while the reply was observed, without the reasoning decoded before it, per second of the stream. */
-export const THROUGHPUT_BASIS = "decoded_output_tokens/observed_stream_elapsed_seconds";
+export type Decoded = readonly [tokens: number, ms: number] | null;
 
-export type RateUnavailable =
-  | "incomplete-response"
-  | "invalid-output-usage"
-  | "missing-output-usage"
-  | "hidden-output-only"
-  | "unknown-stream-duration"
-  | "unknown-request-duration";
-
-export interface RatedReply {
+interface Output {
   readonly stopReason: string;
-  readonly usage: Pick<AssistantMessage["usage"], "output" | "reasoning">;
-  readonly streamMs: number | null;
-  /** A verdict from when the reply was recorded: its stored usage was cleaned since. */
-  readonly rateUnavailable?: RateUnavailable | null;
-  readonly hiddenReasoningTokens?: number | null;
-  /** Absent in records of the first schema, where nobody knows whether thinking was seen. */
-  readonly charactersByKind?: CharacterCounts | null;
+  readonly usage: { readonly output: number; readonly reasoning?: number };
 }
 
-/** Reasoning decoded before the first observed token, whose time belongs to TTFT and not to the stream. */
-function hiddenReasoning({ hiddenReasoningTokens, usage, charactersByKind }: RatedReply): number {
-  if (hiddenReasoningTokens !== undefined) return hiddenReasoningTokens ?? 0;
-  return charactersByKind?.thinking === 0 && isAmount(usage.reasoning) ? usage.reasoning : 0;
-}
-
-function decodedTokens(reply: RatedReply): number {
-  return reply.usage.output - hiddenReasoning(reply);
-}
-
-export function rateUnavailable(reply: RatedReply): RateUnavailable | null {
-  const { stopReason, usage, streamMs, rateUnavailable: verdict } = reply;
-  if (!COMPLETE_STOPS.has(stopReason)) return "incomplete-response";
+/** A server's own decode clock has no delivery burst. Older records have neither a split nor a server clock. */
+export function decoded(
+  { stopReason, usage }: Output,
+  ttftMs: number | null,
+  streamMs: number | null,
+  hidden: number,
+  source: Measurement | "server" | "legacy",
+): Decoded {
+  if (!COMPLETE_STOPS.has(stopReason) || !isMeasure(streamMs)) return null;
   const { output, reasoning = 0 } = usage ?? {};
-  if (verdict === "invalid-output-usage" || !isAmount(output) || !isAmount(reasoning) || reasoning > output)
-    return "invalid-output-usage";
-  const hidden = reply.hiddenReasoningTokens ?? 0;
-  if (!isAmount(hidden) || hidden > reasoning) return "invalid-output-usage";
-  // Pi also uses zero when the provider reported no usage.
-  if (output === 0) return "missing-output-usage";
-  if (decodedTokens(reply) === 0) return "hidden-output-only";
-  return verdict === "unknown-stream-duration" || !isAmount(streamMs) || !streamMs ? "unknown-stream-duration" : null;
+  if (!isCount(output) || !isCount(reasoning) || reasoning > output || !isCount(hidden) || hidden > reasoning)
+    return null;
+  const tokens = output - hidden;
+  if (tokens === 0) return null;
+  if (source === "server") return streamMs >= MIN_DECODE_MS ? [tokens, streamMs] : null;
+  if (!hidden && delayedReasoning(ttftMs, streamMs, reasoning, output)) return null;
+  if (source === "legacy") return streamMs >= MIN_UNSPLIT_MS ? [tokens, streamMs] : null;
+  const { observedTokens, heldTokens } = source;
+  const ms = streamMs - HELD_MS;
+  if (ms < MIN_DECODE_MS || heldTokens >= observedTokens) return null;
+  return [tokens * ((observedTokens - heldTokens) / observedTokens), ms];
 }
 
-export function effectiveRate(reply: RatedReply): number | null {
-  return rateUnavailable(reply) ? null : perSecond(decodedTokens(reply), reply.streamMs ?? 0);
+export function effectiveRate({ decoded }: { decoded: Decoded }): number | null {
+  return decoded ? perSecond(...decoded) : null;
 }
 
+/** Aggregate the measured intervals, not the per-reply rates. An unrated reply contributes neither time nor tokens. */
 export class Coverage {
   requests = 0;
   outputTokens = 0;
-  requestMs = 0;
   streamMs = 0;
 
-  static of(replies: Iterable<RatedReply & { readonly responseMs: number | null }>): Coverage {
-    const coverage = new Coverage();
-    for (const reply of replies) coverage.add(reply);
-    return coverage;
-  }
-
-  add(reply: RatedReply & { readonly responseMs: number | null }): void {
-    if (effectiveRate(reply) === null) return;
+  add(decoded: Decoded): void {
+    if (!decoded) return;
     this.requests++;
-    this.outputTokens += decodedTokens(reply);
-    this.requestMs += reply.responseMs ?? 0;
-    this.streamMs += reply.streamMs ?? 0;
+    this.outputTokens += decoded[0];
+    this.streamMs += decoded[1];
   }
 
   get rate(): number | null {

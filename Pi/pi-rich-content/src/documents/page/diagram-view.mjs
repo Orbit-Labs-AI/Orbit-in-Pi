@@ -176,15 +176,17 @@ function draw({ shapes, links }) {
     const cx = x + w / 2,
       cy = y + h / 2;
     positions.set(shape.id, { cx, cy, w, h });
+    // Its label is drawn over everything, and still a part of it for who points at either.
+    const own = { id: `shape-${positions.size}`, "pointer-events": "all", "aria-label": shape.label ?? "" };
     if (shape.points) {
       if (!Array.isArray(shape.points) || shape.points.length > 10_000) throw new Error("Too many points on a line.");
       const points = shape.points.map(([a, b]) => [x + number(a), y + number(b)].join(",")).join(" ");
       scene.append(svg("polyline", { points, "marker-end": shape.arrow ? "url(#tip)" : "none" }));
-    } else if (shape.type === "ellipse") scene.append(svg("ellipse", { cx, cy, rx: w / 2, ry: h / 2 }));
+    } else if (shape.type === "ellipse") scene.append(svg("ellipse", { cx, cy, rx: w / 2, ry: h / 2, ...own }));
     else if (shape.type === "diamond")
-      scene.append(svg("polygon", { points: `${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}` }));
-    else if (shape.outline !== false) scene.append(svg("rect", { x, y, width: w, height: h, rx: 6 }));
-    if (shape.label) labels.push([cx, shape.lane ? y + 16 : cy, shape.label, w, shape.lane ? 26 : h]);
+      scene.append(svg("polygon", { points: `${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}`, ...own }));
+    else if (shape.outline !== false) scene.append(svg("rect", { x, y, width: w, height: h, rx: 6, ...own }));
+    if (shape.label) labels.push([cx, shape.lane ? y + 16 : cy, shape.label, w, shape.lane ? 26 : h, own.id]);
   }
   for (const { from, to, label, arrow } of links) {
     const a = positions.get(from),
@@ -209,7 +211,7 @@ function draw({ shapes, links }) {
   }
   const measure = document.createElement("canvas").getContext("2d");
   measure.font = "16px " + getComputedStyle(document.body).fontFamily;
-  for (const [x, y, label, w, h] of labels) {
+  for (const [x, y, label, w, h, of] of labels) {
     const text = svg("text", {
       x,
       y,
@@ -223,6 +225,7 @@ function draw({ shapes, links }) {
     const shown = value.length > 500 ? value.slice(0, 499) + "…" : value;
     const lines = w ? labelLines(shown, w, h, (value) => measure.measureText(value).width) : [shown];
     text.setAttribute("aria-label", value);
+    if (of) text.dataset.of = of;
     for (const [i, line] of lines.entries()) {
       const part = svg("tspan", { x, y: y + (i - (lines.length - 1) / 2) * 19 });
       part.textContent = line;

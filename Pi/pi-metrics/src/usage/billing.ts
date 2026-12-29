@@ -1,7 +1,8 @@
 import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
 import type { ModelRegistry, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { declaredParts, declaredUsage, type MarkedMessage, type UsagePart } from "../contract/usage-marker.ts";
+import { declaredParts, declaredUsage, type MarkedMessage } from "../contract/usage-marker.ts";
 import { isRecord } from "../kit/json.ts";
+import type { UsagePart } from "../kit/metrics/contract.ts";
 import { amount } from "../numbers.ts";
 
 export interface Billing {
@@ -42,6 +43,38 @@ export function isSubscription({ provider = "", api }: Billing, registry?: Regis
   return signedIn === true && isPlanProvider(provider, registry);
 }
 
+/** How a model is paid for: by a plan, or by credits for each use; null where that is as usual. */
+export type BillingKind = "plan" | "payg" | null;
+
+type AnsweringModel = { readonly provider: string; readonly id: string; readonly api: string } | undefined;
+
+/**
+ * What Pi's Radius gateway billed the latest answer to, by the rules of Pi's own footer: an answer that names no such
+ * credits ends it, an HTTP error does not, and it holds for the model that answered alone.
+ */
+export class CreditPool {
+  #last: { readonly provider: string; readonly id: string; readonly kind: "plan" | "payg" } | undefined;
+
+  /** True when that has changed. */
+  observe(status: number, headers: Readonly<Record<string, string>>, model: AnsweringModel): boolean {
+    if (status < 200 || status >= 300) return false;
+    const before = this.#last;
+    const kind = model?.api === "pi-messages" ? headers["x-radius-credit-pool"] : undefined;
+    this.#last =
+      model && (kind === "plan" || kind === "payg") ? { provider: model.provider, id: model.id, kind } : undefined;
+    return (
+      before?.provider !== this.#last?.provider || before?.kind !== this.#last?.kind || before?.id !== this.#last?.id
+    );
+  }
+
+  kindOf(model: AnsweringModel, registry?: Registry): BillingKind {
+    if (!model) return null;
+    const last = this.#last;
+    if (model.api === "pi-messages" && last?.provider === model.provider && last.id === model.id) return last.kind;
+    return isSubscription(model, registry) ? "plan" : null;
+  }
+}
+
 /**
  * Whether a price for this provider is an API equivalent and no charge. Claude's subscriptions are none: outside Claude's
  * own programs they draw on paid extra usage.
@@ -56,7 +89,7 @@ export function isPlanProvider(provider: string, registry: Registry | undefined)
   return registry?.getProvider(provider.trim())?.auth?.oauth?.isSubscription === true;
 }
 
-export function replyBilling(
+function replyBilling(
   message: Pick<AssistantMessage, "provider" | "model" | "responseModel" | "api"> & MarkedMessage,
 ): Billing {
   const { provider, model, responseModel, api } = message;

@@ -33,8 +33,18 @@ export function writeState(file: string, value: unknown): void {
 }
 
 /** Changes a file of the state folder that several Pi processes write, starting from what it has now. */
-export function editState(file: string, edit: (current: JsonRecord | undefined) => JsonRecord): void {
-  if (!stateWritesBlocked()) editJsonFile(file, edit, HOST_JSON_BYTES);
+export function editState(
+  file: string,
+  edit: (current: JsonRecord | undefined) => JsonRecord,
+  afterWrite?: () => void,
+): void {
+  if (!stateWritesBlocked()) editJsonFile(file, edit, HOST_JSON_BYTES, afterWrite);
+}
+
+/** When something was last written to a file; 0 while there is none, or nothing in it. */
+export function changedAt(file: string): number {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  return stat?.size ? stat.mtimeMs : 0;
 }
 
 /** Changes whenever the file does; empty while there is none. */

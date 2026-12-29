@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { calculateCost } from "@earendil-works/pi-ai";
 import { SessionUsage } from "../../src/engine/session-usage.ts";
 import {
   isAntigravity,
@@ -112,6 +113,19 @@ test("plans are known by the names of their providers, also when nobody is signe
   assert.equal(isPlanPrice({ provider: "openai-sub-1" }), true);
 });
 
+test("single-request estimates match Pi across tiers, image tokens and hour-long writes", () => {
+  for (const cost of [SONNET, { ...TIERED, imageOutput: 60 }]) {
+    for (const input of [1, 199_000, 199_001, 300_000]) {
+      for (const imageOutput of [undefined, 0, 80]) {
+        const usage = tokens({ input, cacheRead: 100, cacheWrite: 900, cacheWrite1h: 400, output: 100, imageOutput });
+        const { totalFromProvider: _, ...expected } = calculateCost({ cost }, structuredClone(usage));
+        assert.deepEqual(priceTokens(usage, cost), expected);
+        assert.deepEqual(usage.cost, NO_COST);
+      }
+    }
+  }
+});
+
 test("a tier follows the prompt of one request, and usage summed over several the average one", () => {
   const usage = tokens({ input: 100_000, output: 10_000, cacheRead: 150_000 });
   close(priceTokens(usage, TIERED).total, 0.4 + 0.18 + 0.06);
@@ -186,8 +200,8 @@ test("what a plan's usage would cost is marked wherever it is added to money tha
     usage.add(replyEntry({ provider, model: "m", usage: tokens({ input: 100, output: 10, cost: paid }) }));
   assert.deepEqual([usage.native.cost, usage.native.equivalentCost], [7, 4]);
   assert.equal(usage.rows.find(({ provider }) => provider === "openai-sub-1").equivalentCost, 1);
-  assert.equal(equivalentNote(usage.native), " (incl. $4.000 API-eq)");
-  assert.equal(equivalentNote({ cost: 2, equivalentCost: 2 }), " API-eq");
+  assert.equal(equivalentNote(usage.native), " (COST $3 · PLAN ≈$4)");
+  assert.equal(equivalentNote({ cost: 2, equivalentCost: 2 }), " on plan");
   assert.equal(equivalentNote({ cost: 2 }), "");
 });
 
@@ -222,6 +236,33 @@ test("Kimi accounts are priced at Kimi Coding's rates, also when they are no lon
   const catalog = catalogOf({ "kimi-coding/k3": SONNET });
   for (const provider of ["kimi-sub-2", "kimi-api-2"])
     assert.equal(catalog.estimate({ provider, model: "k3" })?.output, 15);
+});
+
+test("Kimi Coding's free k3.2-flash entry gets the API equivalent of kimi-k3.2-flash", () => {
+  const price = { input: 0.3, output: 1.2, cacheRead: 0.006, cacheWrite: 0.3 };
+  const catalog = catalogOf({ "kimi-coding/k3.2-flash": FREE, "opencode-go/kimi-k3.2-flash": price });
+  for (const provider of ["kimi-coding", "kimi-api-2", "kimi-sub-1"]) {
+    const { totals } = chargeFor(tokens({ input: 1e6 }), { provider, model: "k3.2-flash" }, catalog);
+    close(totals.equivalentCost, price.input);
+  }
+});
+
+test("replacing a provider changes its direct price immediately and its indexed aliases within a second", (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const models = [{ provider: "acme", id: "acme-large", cost: SONNET }];
+  const catalog = catalogOf(models);
+  const exact = () => catalog.rates({ provider: "acme", model: "acme-large" });
+  const alias = () => catalog.estimate({ provider: "antigravity", model: "acme-large" });
+  assert.deepEqual([exact(), alias()], [SONNET, SONNET]);
+  models[0] = { ...models[0], cost: OPUS };
+  assert.equal(exact(), OPUS);
+  now = 1000;
+  assert.equal(alias(), OPUS);
+  models[0] = { ...models[0], cost: FREE };
+  assert.equal(exact(), undefined, "a free model stops quoting the previous price immediately");
+  now = 2000;
+  assert.deepEqual([exact(), alias()], [undefined, undefined]);
 });
 
 test("models that codemode scripts call are priced too", () => {

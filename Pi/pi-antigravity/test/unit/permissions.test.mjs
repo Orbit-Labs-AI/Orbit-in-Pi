@@ -3,19 +3,19 @@ import test from "node:test";
 import { recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { PermissionGate } from "../../src/dialogs/permissions.ts";
 import { ActiveSession } from "../../src/sessions/active.ts";
+import { dialogs } from "../support/dialogs.mjs";
 
-test("an answer to a permission dialog from the previous session grants nothing", async () => {
+test("an answer to a permission dialog from the previous session grants nothing", async (t) => {
   const active = new ActiveSession();
   const gate = new PermissionGate(active, { get: () => "auto" });
   const next = recordingContext("/project", { sessionManager: { getSessionId: () => "new-session" } });
-  const first = recordingContext("/project", {
-    answers: {
-      select: (_title, options) => {
-        active.attach(next.ctx);
-        return options[0];
-      },
+  const first = recordingContext("/project");
+  first.ctx.ui.custom = dialogs(t, [
+    (screen) => {
+      active.attach(next.ctx);
+      screen.press("1");
     },
-  });
+  ]).custom;
   active.attach(first.ctx);
   const answer = await gate.answer({
     toolCall: { name: "run_command", kind: "execute" },

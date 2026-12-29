@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { e2e, piWithMetrics, USAGE } from "../support/pi.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { e2e, hasFooter, piWithMetrics, USAGE } from "../support/pi.mjs";
 
-const RUN = "orbit.pi-metrics.run.v2";
+const RUN = "orbit.pi-metrics.activity.v3";
 
 test(
   "every request of a run is measured by itself and kept with its session, and the model never sees any of it",
@@ -19,11 +20,11 @@ test(
           ? [
               { wait: 75 },
               { thinking: "A thought." },
-              { wait: 170 },
+              { wait: 700 },
               { tool: "read", args: { path: "note.txt" } },
               { usage },
             ]
-          : [{ wait: 250 }, { text: "All " }, { wait: 170 }, { text: "done." }, { usage }];
+          : [{ wait: 250 }, { text: "All " }, { wait: 700 }, { text: "done." }, { usage }];
       },
     });
     writeFileSync(join(pi.project, "note.txt"), "A note.\n");
@@ -34,46 +35,52 @@ test(
 
     const [first, second, ...none] = pi.saved("work");
     assert.equal(none.length, 0);
-    for (const [record, hidden, stopReason] of [
-      [first, 0, "toolUse"],
-      [second, 4, "stop"],
-    ]) {
-      const stored = pi.session("work").find(({ id }) => id === record.messageEntryId).message;
-      const { totalFromProvider: _flag, ...cost } = stored.usage.cost;
-      assert.deepEqual(record.usage, { ...stored.usage, cost });
-      assert.deepEqual(
-        [record.stopReason, record.reasoningTokens, record.hiddenReasoningTokens],
-        [stopReason, 4, hidden],
-      );
-      assert.equal(record.outputTps, (24 - hidden) / (record.streamMs / 1000));
-      assert.ok(record.responseMs >= record.ttftMs + record.streamMs - 1);
-      assert.equal(record.runId, first.runId);
+    const stored = (record) => pi.session("work").find(({ id }) => id === record.reply).message;
+    assert.deepEqual([stored(first).stopReason, stored(second).stopReason], ["toolUse", "stop"]);
+    for (const record of [first, second]) {
+      const { usage } = stored(record);
+      assert.deepEqual([usage.output, usage.reasoning], [24, 4]);
+      assert.equal(record.run, first.run);
+      assert.equal("usage" in record, false);
+      const { streamMs, decoded } = record;
+      assert.ok(Number.isFinite(streamMs));
+      // A busy client can receive the two chunks closer together than the loopback model sent them.
+      // Durations in the session are rounded, so either outcome is possible at exactly 600 ms.
+      if (decoded === null) {
+        assert.ok(streamMs <= 600, `a ${streamMs} ms stream should leave 500 ms after the initial 100 ms`);
+        continue;
+      }
+      assert.equal(decoded[1], streamMs - 100);
+      assert.ok(decoded[1] >= 500);
+      assert.ok(decoded[0] > 0 && decoded[0] < usage.output);
+      if (record === second)
+        assert.equal(
+          decoded[0],
+          (24 - 4) * (5 / 9),
+          "the hidden reasoning and the initial four characters are excluded",
+        );
     }
     assert.ok(first.ttftMs >= 75 && second.ttftMs >= 250, `${first.ttftMs}, ${second.ttftMs}`);
-    assert.equal(second.firstThinkingMs, null, "nobody saw it think");
-    const activity = pi.saved("work", RUN).at(-1);
-    assert.deepEqual(
-      [
-        activity.state,
-        activity.requestIds.length,
-        activity.knownReasoningTokens,
-        activity.tools.map((x) => x.toolName),
-      ],
-      ["settled", 2, 8, ["read"]],
-    );
-    assert.equal(activity.ttftMs, first.run.ttftMs, "the user waited once");
-    assert.equal(activity.effectiveTps, 44 / ((first.streamMs + second.streamMs) / 1000));
-
+    const [activity, ...extra] = pi.saved("work", RUN);
+    assert.deepEqual([activity.run, activity.aborted, extra.length], [first.run, false, 0]);
+    assert.ok(activity.ttftMs >= first.ttftMs);
+    assert.ok(activity.toolMs >= 0);
     await run("Go on.");
     const records = pi.saved("work");
-    assert.equal(new Set(records.map(({ messageEntryId }) => messageEntryId)).size, 3, "one more after a resume");
+    assert.equal(new Set(records.map(({ reply }) => reply)).size, 3, "one more after a resume");
     assert.deepEqual(
-      [records[2].sessionTotals.output, records[2].sessionTotals.input, records[2].sessionTotals.cacheRead],
+      records.reduce(
+        ([output, input, cacheRead], r) => {
+          const { usage } = stored(r);
+          return [output + usage.output, input + usage.input, cacheRead + usage.cacheRead];
+        },
+        [0, 0, 0],
+      ),
       [72, 1200, 1800],
     );
     await run("Fail.").catch(() => undefined);
     const failed = pi.saved("work").at(-1);
-    assert.deepEqual([failed.stopReason, failed.ttftMs, failed.outputTps], ["error", null, null]);
+    assert.deepEqual([stored(failed).stopReason, failed.ttftMs, failed.decoded], ["error", null, null]);
     assert.doesNotMatch(JSON.stringify(pi.model.requests), /orbit\.pi-metrics|ttftMs|sessionTotals/);
     assert.doesNotMatch(JSON.stringify([records, pi.saved("work", RUN)]), /A thought|A note|All |synthetic-local-only/);
   },
@@ -89,13 +96,61 @@ test(
     assert.equal(stdout.trim(), Array(6).fill("Some words.").join(" "));
     assert.match(
       stderr,
-      /^Pi Metrics · 1 requests · mean TTFT\(obs\) \d+ms · EFF TPS [\d.]+ tok\/s\nIN 400 · OUT 24 · CACHE R 600 W 0 · COST \$0\.000748 · HIT 60%\n$/,
+      /^Pi Metrics · 1 requests · mean TTFT\(obs\) [\d.]+m?s · EFF TPS [\d.]+ tok\/s\nIN 400 · OUT 24 · CACHE R 600 W 0 · COST \$0\.000748 · HIT 60%\n$/,
     );
     const quiet = await run();
     assert.deepEqual([quiet.stderr, quiet.stdout], ["", stdout]);
     assert.equal(pi.saved("print").length, 2);
   },
 );
+
+test("killing Pi inside a script preserves the previous turn and resumes it as interrupted", e2e, async (t) => {
+  const pi = await piWithMetrics(t, {
+    settings: { defaultTools: ["+codemode"] },
+    respond: (_, count) =>
+      count === 1
+        ? [
+            { thinking: "plan" },
+            { wait: 700 },
+            { tool: "codemode", args: { code: 'return await tools.read({path:"note.txt"})' } },
+            { usage: USAGE },
+          ]
+        : { tool: "codemode", args: { code: 'return await tools.write({path:"out.txt",content:"done"})' } },
+  });
+  writeFileSync(join(pi.project, "note.txt"), "A note.\n");
+  const confirm = join(pi.project, "confirm.ts");
+  writeFileSync(
+    confirm,
+    `export default function(pi) {
+    pi.on("tool_call",async(event,ctx)=>{
+      if (event.toolName==="write") await ctx.ui.confirm("Nested write","Approve writing the file?");
+    });
+  }`,
+  );
+  const open = () =>
+    pi.terminal(t, { session: "crash", columns: 160, args: ["-e", "builtin:codemode", "-e", confirm] });
+  const ui = open();
+  await ui.see(hasFooter);
+  ui.send("Run two scripts.");
+  await ui.see("Approve writing the file?", "the second script is waiting for permission");
+  const state = (key) => ui.tmux("display-message", "-p", "-t", "pi:0.0", key).trim();
+  process.kill(Number(state("#{pane_pid}")), "SIGKILL");
+  await until(() => state("#{pane_dead}") === "1", "Pi was stopped");
+  const rows = pi.saved("crash");
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].scripts[0].id, rows[0].scripts[0].starts.length], ["call-1", 1]);
+  assert.equal(pi.saved("crash", RUN).length, 0);
+  const [tokens, ms] = rows[0].decoded;
+  const resumed = open();
+  await resumed.see(
+    (screen) => screen.includes("incomplete") && screen.includes(`EFF TPS ${(tokens / (ms / 1000)).toFixed(1)} tok/s`),
+    "the interrupted activity's measured rate",
+  );
+  resumed.send("/metrics");
+  await resumed.see("1 recorded requests · 1 activities");
+  await resumed.exit();
+  assert.deepEqual(pi.saved("crash"), rows, "reading the saved turn never repeats it");
+});
 
 test("removing the package leaves what it recorded, and Pi goes on with the session without it", e2e, async (t) => {
   const pi = await piWithMetrics(t);

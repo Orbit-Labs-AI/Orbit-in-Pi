@@ -1,7 +1,14 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import type { Look } from "../layout/look.ts";
+import { lazy } from "../lazy.ts";
 import { slash, type PackageIdentity } from "../package.ts";
 import { errorMessage, plainText, plainLine } from "../text.ts";
+
+const columns = lazy(() => import("../layout/columns.ts"));
+const PLAIN: Look = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+/** Pi's margin on both sides of what a command says. */
+const MARGIN = 2;
 
 interface CommandInput {
   readonly words: readonly string[];
@@ -57,7 +64,10 @@ export class CommandHub {
     const help: Subcommand = {
       name: "help",
       about: "List every subcommand",
-      run: (_input, ctx) => this.#say(ctx, this.help),
+      run: async (_input, ctx) => {
+        const room = ctx.mode === "tui" ? (process.stdout.columns ?? 80) - MARGIN : Infinity;
+        this.#say(ctx, await this.help(room));
+      },
     };
     const all = [...subcommands, help].map((item) => [item.name, item] as const);
     this.#subcommands = new Map(all);
@@ -73,14 +83,15 @@ export class CommandHub {
     return `Usage: ${slash(this.#options.identity)} [${[...this.#subcommands.keys()].join("|")}]`;
   }
 
-  get help(): string {
+  async help(width: number): Promise<string> {
     const { identity, notes } = this.#options;
-    const heads = this.subcommands.map((item) => [item.name, item.takes].filter(Boolean).join(" "));
-    const width = Math.max(...heads.map((head) => head.length));
-    const lines = this.subcommands.map((item, index) => `  ${heads[index]?.padEnd(width)}  ${item.about}`);
+    const { fields } = await columns();
+    const all = this.subcommands.map(
+      ({ name, takes, about }) => [[name, takes].filter(Boolean).join(" "), about] as const,
+    );
     return [
       `${identity.product} ${identity.version} · ${slash(identity)} <subcommand>`,
-      ...lines,
+      ...fields(all, width - 2, PLAIN).map((row) => `  ${row}`),
       ...(notes?.() ?? []),
     ].join("\n");
   }

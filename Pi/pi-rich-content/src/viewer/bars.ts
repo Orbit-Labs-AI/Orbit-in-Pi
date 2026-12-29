@@ -1,71 +1,103 @@
-import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { formatKey } from "../kit/keys.ts";
+import { cellWidth, clip, pad, shorten, wrapWithin } from "../kit/layout/cells.ts";
+import { Line, type Act } from "../kit/layout/line.ts";
+import { pack } from "../kit/layout/pack.ts";
 import { plainLine } from "../kit/text.ts";
 import type { ViewerTheme as Theme, ViewHost } from "./display.ts";
-import type { Stage, StageQuestion } from "./stage.ts";
+import type { Stage, StageButton } from "./stage.ts";
 
 const NOTICE_MS = 4000;
+const LONGEST_NOTICE_MS = 15_000;
+/** A longer notice stays until it can be read: so long for each character. */
+const READING_MS = 60;
+/** The title keeps so many cells of a wide bar, or that share of it, before its buttons go behind "More". */
 const TITLE_COLUMNS = 14;
-/** With less room than this for the status, the keys go. */
-const STATUS_COLUMNS = 12;
+const TITLE_SHARE = 0.35;
+/** The way out is told in its shortest form where the status would get less than this. */
+const STATUS_COLUMNS = 24;
+const MORE = "More";
+/** Blank cells around the arrows of the gallery, for a finger where they have a row of their own. */
+const SLIM = 1;
+const WIDE = 2;
 
-/** Without its beginning where it is too long: the end of a path says more. */
-function ending(text: string, columns: number): string {
-  const width = visibleWidth(text);
-  if (width <= columns || columns < STATUS_COLUMNS) return text;
-  return `…${sliceByColumn(text, width - columns + 1, columns - 1)}`;
+/** A button of the title. Those of the highest rank go behind "More" first and together, one without a rank never does. */
+export interface Segment extends StageButton {
+  readonly rank?: number;
 }
 
-/** A part of the title bar; the ones with the highest rank go first when the bar is too narrow. */
-export interface Segment {
-  readonly label: string;
-  readonly rank: number;
-  run?(): void;
+export interface Gallery {
+  readonly at: number;
+  readonly of: number;
+  step(by: number): void;
 }
 
-/** Where the bars stand: behind the panel's edge, over so many columns, the footer ending in this row. */
-interface BarPlace {
-  readonly edge: number;
-  readonly columns: number;
-  readonly row: number;
+/** What the bars say and offer. */
+interface Shown {
+  readonly title: string;
+  readonly segments: readonly Segment[];
+  readonly gallery: Gallery | undefined;
+  readonly status: string;
+  readonly selection?: Line | undefined;
+  /** What helps now, from the longest way to say it to the shortest. */
+  readonly hints: readonly string[];
+  readonly focused: boolean;
+  /** Not while a question waits for its answer. */
+  more?: (() => void) | undefined;
 }
 
-interface Footer {
+interface Hinted {
   readonly stage: Stage;
+  readonly beside: boolean;
   readonly key: string;
   readonly focused: boolean;
   readonly pane: ViewHost["pane"];
   readonly count: number;
 }
 
-function hintsFor(edge: number, { stage, key, pane, focused, count }: Footer): string[] {
-  if (!focused && (edge || pane)) {
-    const action = pane?.canHide === false ? "close" : "hide";
-    const toggle = key ? `${formatKey(key)} ${action}` : "";
+export function hintsFor({ stage, key, pane, focused, count, beside }: Hinted): string[] {
+  if (!focused && (beside || pane)) {
+    const toggle = key ? `${formatKey(key)} hide` : "";
     const use = stage.takesKeys ? "Click to type in the page" : "Click to use the keys here";
     return [[use, toggle].filter(Boolean).join(" · "), toggle];
   }
-  const escape = edge || pane ? "Esc back to the chat" : "Esc close";
-  if (stage.takesKeys) return [`Keys go to the page · ${escape}`, escape];
+  if (stage.selecting)
+    return [stage.hint() || "Space selects · Enter replies · Esc ends selection", "Esc ends selection", "Esc done"];
+  const leave = beside || pane ? "Esc back to the chat" : "Esc hide";
+  const short = beside || pane ? "Esc back" : "Esc hide";
+  const more = `${formatKey(stage.takesKeys ? "f1" : "?")} more`;
+  if (stage.takesKeys) return [`Keys go to the page · ${leave} · ${more}`, `${leave} · ${more}`, leave, short];
   const next = count > 1 ? "←/→ next · " : "";
-  return [[stage.hint(), `${next}${escape}`].filter(Boolean).join(" · "), `${next}${escape}`, escape];
+  const rest = `${next}${leave}`;
+  return [[stage.hint(), rest, more].filter(Boolean).join(" · "), `${rest} · ${more}`, rest, leave, short];
 }
 
-interface Button {
-  readonly label: string;
-  readonly row: number;
-  readonly from: number;
-  readonly to: number;
-  run(): void;
+const buttonWidth = (label: string): number => cellWidth(label) + 2;
+
+/** With fewer rows than this a viewer is all stage. */
+export const FRAMED = 4;
+export const CLOSE = "Close";
+
+/** Close stays at the right edge. Pi needs to release the keyboard on that click, before the viewer can answer. */
+export function clickedClose({ button, type, height, y, width, x }: TuiMouseEvent): boolean {
+  return button === "left" && type === "click" && height >= FRAMED && y === 0 && x >= width - buttonWidth(CLOSE);
 }
 
-/** The title bar and the footer around a stage: how they look, and which button the pointer is on. */
+/** The cells a status can take beside what always stays: how to get out of here. */
+function statusRoom(columns: number, hints: readonly string[]): number {
+  const rooms = hints.slice(-2).map((hint) => columns - cellWidth(hint) - 4);
+  return Math.max(1, rooms.find((room) => room >= STATUS_COLUMNS) ?? rooms.at(-1) ?? columns);
+}
+
+/** The title bar and the footer around a stage. What they leave out or shorten is behind "More". */
 export class ViewerBars {
   readonly #theme: () => Theme;
   readonly #changed: () => void;
-  #buttons: Button[] = [];
-  #hovered: string | undefined;
+  /** The rows as they were drawn last, by their place in the viewer. */
+  readonly #lines = new Map<number, Line>();
+  #pointer: { readonly x: number; readonly y: number } | undefined;
   #notice: { readonly text: string; readonly timer: ReturnType<typeof setTimeout> } | undefined;
+  #last = "";
 
   constructor(theme: () => Theme, changed: () => void) {
     this.#theme = theme;
@@ -73,101 +105,118 @@ export class ViewerBars {
   }
 
   notice(text: string): void {
-    this.clearNotice();
+    clearTimeout(this.#notice?.timer);
+    this.#last = plainLine(text);
+    const time = Math.min(LONGEST_NOTICE_MS, Math.max(NOTICE_MS, this.#last.length * READING_MS));
     const timer = setTimeout(() => {
       this.#notice = undefined;
       this.#changed();
-    }, NOTICE_MS).unref();
-    this.#notice = { text: plainLine(text), timer };
+    }, time).unref();
+    this.#notice = { text: this.#last, timer };
     this.#changed();
+  }
+
+  /** What was said last, also after it left the footer. */
+  get last(): string {
+    return this.#last;
   }
 
   clearNotice(): void {
     clearTimeout(this.#notice?.timer);
     this.#notice = undefined;
+    this.#last = "";
   }
 
-  /** The buttons belong to the frame they were drawn in. */
-  begin(): void {
-    this.#buttons = [];
+  at(x: number, y: number): Act | undefined {
+    return this.#lines.get(y)?.at(x);
   }
 
-  at(x: number, y: number): Button | undefined {
-    return this.#buttons.find(({ row, from, to }) => row === y && x >= from && x < to);
-  }
-
-  hover(button: Button | undefined): void {
-    if (this.#hovered === button?.label) return;
-    this.#hovered = button?.label;
+  hover(at: { x: number; y: number } | undefined): void {
+    const place = at && this.at(at.x, at.y) ? at : undefined;
+    if (place?.x === this.#pointer?.x && place?.y === this.#pointer?.y) return;
+    this.#pointer = place;
     this.#changed();
   }
 
-  title({ edge, columns }: BarPlace, title: string, segments: readonly Segment[], focused: boolean): string {
-    const theme = this.#theme();
-    const widthOf = (items: readonly Segment[]): number =>
-      items.reduce((sum, { label }) => sum + visibleWidth(label) + 2, 0);
-    let shown = segments;
-    for (let rank = Math.max(...segments.map((item) => item.rank)); rank > 0; rank--) {
-      if (widthOf(shown) <= columns - TITLE_COLUMNS) break;
-      shown = shown.filter((segment) => segment.rank !== rank);
-    }
-    const width = widthOf(shown);
-    const name = truncateToWidth(` ${plainLine(title)}`, Math.max(0, columns - width), "…");
-    let at = edge + columns - width;
-    const bar = shown.map(({ label, run }) => {
-      const from = at;
-      at += visibleWidth(label) + 2;
-      if (!run) return theme.fg("muted", ` ${label} `);
-      this.#buttons.push({ label, run, row: 0, from, to: at });
-      const text = theme.fg("accent", ` ${label} `);
-      return this.#hovered === label ? theme.inverse(text) : text;
+  /** The row above the stage and those below it, in a viewer of this size. */
+  draw(columns: number, height: number, shown: Shown): { title: string; footer: string[] } {
+    const { gallery, segments, status } = shown;
+    const name = plainLine(shown.title);
+    const fixed = fixedWidth(segments);
+    const arrows = gallery ? galleryWidth(gallery, SLIM) : 0;
+    const isAbove = columns - fixed - buttonWidth(MORE) - arrows >= TITLE_COLUMNS;
+    const said = plainLine(status);
+    const room = columns - (isAbove ? arrows : 0);
+    const wanted = Math.min(cellWidth(name) + 2, Math.max(TITLE_COLUMNS, Math.floor(columns * TITLE_SHARE)));
+    const packing = { width: ({ label }: Segment) => buttonWidth(label), more: () => 0 };
+    const { hidden } = pack(segments, room - wanted - (shown.more ? buttonWidth(MORE) : 0), packing);
+    const gone = new Set(hidden.map(({ rank }) => rank));
+    this.#lines.clear();
+    const title = this.#title(columns, name, {
+      ...shown,
+      gallery: isAbove ? gallery : undefined,
+      segments: segments.filter(({ rank }) => !gone.has(rank)),
     });
-    const gap = " ".repeat(Math.max(0, columns - width - visibleWidth(name)));
-    const line = theme.fg("text", theme.bold(name)) + gap + bar.join("");
-    return theme.bg(focused ? "selectedBg" : "toolPendingBg", truncateToWidth(line, columns, ""));
+    const footer = shown.selection
+      ? [shown.selection]
+      : this.#footer(columns, height, shown, isAbove ? undefined : gallery, said);
+    footer.forEach((line, index) => this.#lines.set(height - footer.length + index, line));
+    return { title, footer: footer.map(({ text }) => clip(text, columns)) };
   }
 
-  /** What is on show, or what just happened, and the keys that help here; a question of the page comes first. */
-  footer(place: BarPlace, footer: Footer): string[] {
-    const { stage } = footer;
-    const { question } = stage;
-    if (question) return this.#asked(place, question);
-    const status = stage.status();
-    const hints = hintsFor(place.edge, footer);
+  #button(line: Line, y: number, label: string, act: Act, blank = SLIM): void {
+    const text = " ".repeat(blank) + label + " ".repeat(blank);
+    const from = line.width;
+    const { x = -1, y: row = -1 } = this.#pointer ?? {};
     const theme = this.#theme();
-    const { columns } = place;
-    // The last hint is the shortest: how to get out of here is worth more than the folders of a path.
-    const room = columns - visibleWidth(hints.at(-1) ?? "") - 4;
-    const left = this.#notice
-      ? theme.fg("accent", ` ${this.#notice.text}`)
-      : theme.fg("muted", ` ${ending(plainLine(status), room)}`);
-    const used = visibleWidth(left);
-    const right = hints.find((hint) => used + visibleWidth(hint) + 3 <= columns) ?? "";
-    const gap = " ".repeat(Math.max(1, columns - used - visibleWidth(right) - 1));
-    return [truncateToWidth(left + gap + theme.fg("dim", right), columns, "…")];
+    const shown = theme.fg("accent", text);
+    line.add(row === y && x >= from && x < from + cellWidth(text) ? theme.inverse(shown) : shown, act);
   }
 
-  /** A question over as many rows as it takes, up to half of the viewer's, with the answers behind it. */
-  #asked({ edge, columns, row }: BarPlace, { text, answer }: StageQuestion): string[] {
+  #gallery(line: Line, y: number, { at, of, step }: Gallery, blank: number): void {
+    this.#button(line, y, "‹", () => step(-1), blank);
+    line.add(this.#theme().fg("muted", ` ${at}/${of} `));
+    this.#button(line, y, "›", () => step(1), blank);
+  }
+
+  #title(columns: number, name: string, { focused, gallery, more, segments }: Shown): string {
     const theme = this.#theme();
-    const all = wrapTextWithAnsi(plainLine(text), Math.max(1, columns - 2));
-    const lines = all.slice(0, Math.max(1, row >> 1));
-    if (lines.length < all.length) lines.push(`${truncateToWidth(lines.pop() ?? "", Math.max(1, columns - 3), "")}…`);
-    const answers = [
-      { label: "Yes", accept: true },
-      { label: "No", accept: false },
+    // "More" stands before the buttons that never go there.
+    const buttons = [
+      ...segments.filter(({ rank }) => rank),
+      ...(more && columns >= buttonWidth(MORE) + fixedWidth(segments) ? [{ label: MORE, run: more }] : []),
+      ...segments.filter(({ rank }) => !rank),
     ];
-    if (visibleWidth(lines.at(-1) ?? "") > columns - 11) lines.push("");
-    let at = edge + visibleWidth(lines.at(-1) ?? "") + 2;
-    const buttons = answers.map(({ label, accept }) => {
-      const from = at;
-      at += label.length + 2;
-      this.#buttons.push({ label, row, from, to: at, run: () => answer(accept) });
-      return theme.fg("accent", ` ${label} `);
-    });
-    return lines.map((line, index) => {
-      const last = index === lines.length - 1 ? buttons.join("") : "";
-      return truncateToWidth(theme.fg("warning", ` ${line} `) + last, columns, "");
-    });
+    const taken = buttons.reduce(
+      (sum, { label }) => sum + buttonWidth(label),
+      gallery ? galleryWidth(gallery, SLIM) : 0,
+    );
+    const room = Math.max(0, columns - taken);
+    const line = new Line();
+    line.add(theme.fg("text", theme.bold(pad(room > 2 ? ` ${shorten(name, room - 2)}` : "", room))));
+    if (gallery) this.#gallery(line, 0, gallery, SLIM);
+    for (const { label, run } of buttons) this.#button(line, 0, label, run);
+    this.#lines.set(0, line);
+    return theme.bg(focused ? "selectedBg" : "toolPendingBg", clip(line.text, columns));
+  }
+
+  #footer(columns: number, height: number, { hints }: Shown, gallery: Gallery | undefined, status: string): Line[] {
+    const theme = this.#theme();
+    const beside = statusRoom(columns, hints);
+    const notice = this.#notice?.text ?? "";
+    const fits = !gallery && cellWidth(notice) <= beside;
+    const line = new Line();
+    if (gallery) this.#gallery(line, height - 1, gallery, WIDE);
+    else if (notice && fits) line.add(theme.fg("accent", ` ${notice}`));
+    else line.add(theme.fg("muted", ` ${shorten(status, beside)}`));
+    const hint = hints.find((one) => line.width + cellWidth(one) + 2 <= columns) ?? "";
+    if (hint) line.add(" ".repeat(columns - line.width - cellWidth(hint) - 1)).add(theme.fg("dim", hint));
+    if (!notice || fits) return [line];
+    const rows = wrapWithin(notice, Math.max(1, columns - 2), Math.max(1, Math.floor(height / 3)));
+    return [...rows.map((row) => new Line(theme.fg("accent", pad(` ${row}`, columns)))), line];
   }
 }
+
+const fixedWidth = (segments: readonly Segment[]): number =>
+  segments.reduce((sum, { label, rank }) => sum + (rank ? 0 : buttonWidth(label)), 0);
+const galleryWidth = ({ at, of }: Gallery, blank: number): number => `${at}/${of}`.length + 2 + 2 * (1 + 2 * blank);

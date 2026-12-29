@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -39,27 +40,49 @@ def error(message: str) -> None:
 
 def run_command(label: str, argv: list[str], timeout: int = COMMAND_TIMEOUT) -> bool:
     """Wait for a bounded local command so launch and execution errors are visible."""
+    cancelled = False
+    waiting = False
+
+    def stop(signum, _frame):
+        nonlocal cancelled
+        cancelled = True
+        # A signal during Popen must not lose the handle to a command it has just started.
+        if waiting:
+            raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, stop)
     try:
-        result = subprocess.run(
+        with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
-            check=False,
             shell=False,
-        )
+        ) as command:
+            try:
+                waiting = True
+                if not cancelled:
+                    _, stderr = command.communicate(timeout=timeout)
+            finally:
+                waiting = False
+                # The context manager reaps the command before Python exits.
+                if command.returncode is None:
+                    command.kill()
     except subprocess.TimeoutExpired:
         error(f"{label} timed out after {timeout}s; delivery is unknown (not retried)")
         return False
     except OSError as exc:
         error(f"{label} could not start: {diagnostic(str(exc))}")
         return False
-    if result.returncode != 0:
-        detail = diagnostic(result.stderr or "") or "no diagnostic output"
-        error(f"{label} exited with status {result.returncode}: {detail}")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if cancelled:
+            raise SystemExit(128 + signal.SIGTERM)
+    if command.returncode != 0:
+        detail = diagnostic(stderr or "") or "no diagnostic output"
+        error(f"{label} exited with status {command.returncode}: {detail}")
         return False
     return True
 

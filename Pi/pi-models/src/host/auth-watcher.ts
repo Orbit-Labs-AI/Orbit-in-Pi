@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from "node:fs";
+import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import { basename, dirname } from "node:path";
 
 const SETTLE_MS = 150;
@@ -21,9 +21,11 @@ export class AuthWatcher {
   start(): void {
     if (this.#watcher || this.#disposed) return;
     try {
-      this.#watcher = watch(dirname(this.#file), { persistent: false }, (_event, name) => {
+      // Pi writes through a link, so the folder of the file itself is the one that changes.
+      const file = existsSync(this.#file) ? realpathSync(this.#file) : this.#file;
+      this.#watcher = watch(dirname(file), { persistent: false }, (_event, name) => {
         // Its lock, auth.json.lock, changes with every read.
-        if (name === null || name === basename(this.#file)) this.#lookIn(SETTLE_MS);
+        if (name === null || name === basename(file)) this.#lookIn(SETTLE_MS);
       });
       this.#watcher.on("error", () => this.#close());
     } catch {

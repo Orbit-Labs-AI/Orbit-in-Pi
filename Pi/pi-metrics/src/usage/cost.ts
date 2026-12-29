@@ -1,5 +1,5 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import type { UsagePart } from "../contract/usage-marker.ts";
+import type { UsagePart } from "../kit/metrics/contract.ts";
 import { amount, isAmount } from "../numbers.ts";
 import type { Billing } from "./billing.ts";
 import { priceTokens, type PriceCatalog } from "./catalog.ts";
@@ -81,7 +81,7 @@ function estimatedCost(usage: Usage, billing: Billing, catalog: PriceCatalog): C
   return rates && priceTokens(usage, rates);
 }
 
-export function pricedUsage(raw: Usage, billing: Billing | undefined, catalog: PriceCatalog): PricedUsage {
+function pricedUsage(raw: Usage, billing: Billing | undefined, catalog: PriceCatalog): PricedUsage {
   const usage = cleanUsage(raw);
   // Nothing, when the provider says so, is the price of a free model and not a missing one.
   if (raw.cost?.totalFromProvider === true) return { usage, source: "provider" };

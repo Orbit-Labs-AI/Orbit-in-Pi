@@ -1,10 +1,24 @@
+import { RowBlocks } from "./row-blocks.mjs";
+import { linesFor, Stack } from "./row-lines.mjs";
 import { node, View, style } from "./view.mjs";
 
 await style("rows.css");
 
 export const linesName = (first, last) => (last > first ? `lines ${first}–${last}` : `line ${first}`);
 
-/** Fixed-height lists keep only the visible rows and a small margin in Chrome. Indices refer to the unfolded source. */
+/** The room beside a line for the sign that folds it, in digits, and for the edges of its text and the scroll bar. */
+const FOLD = 3.5;
+const EDGES = 3;
+const LEAST = 8;
+const ruler = document.createElement("canvas").getContext("2d");
+
+/** In a stacked patch the first side of a line can be hidden. */
+const firstValue = (row) => [...row.querySelectorAll(".value")].find((part) => part.offsetWidth) ?? row;
+
+/**
+ * Lists keep only the visible rows and a small margin in Chrome. A long line takes as many lines as it needs, which can be
+ * told from its length: the letters are of one width, and it may break anywhere. Indices refer to the unfolded source.
+ */
 export class Rows extends View {
   unit = "Line";
   rows = [];
@@ -18,10 +32,15 @@ export class Rows extends View {
   #top;
   #hit;
   #list = node("div", "row-list");
-  #observer = new ResizeObserver(() => this.#draw());
+  /** Whether its number stands before each line. */
+  isNumbered = true;
+  #room = 0;
+  #stack = new Stack(0);
+  #observer = new ResizeObserver(() => (this.#measure() === this.#room ? this.#draw() : this.resize()));
   #anchor;
   #focus;
   #all = false;
+  #blocks;
 
   constructor(stage, options) {
     super(stage, options);
@@ -91,9 +110,33 @@ export class Rows extends View {
     this.#height = Math.round(this.lineHeight * this.scale);
     this.root.style.setProperty("--row", this.#height + "px");
     this.root.style.fontSize = 13 * this.scale + "px";
-    this.#list.style.height = this.#height * this.shown.length + "px";
-    this.root.scrollTop = top * this.#height;
+    this.#room = this.#measure();
+    this.root.style.setProperty("--room", this.#room);
+    const count = this.#room && this.lineCounter(this.#room);
+    this.#stack = new Stack(this.shown.length, count && ((position) => count(this.rows[this.shown[position]])));
+    this.#list.style.height = this.#stack.above(this.shown.length) * this.#height + "px";
+    this.root.scrollTop = this.#stack.above(top) * this.#height;
     this.redraw();
+  }
+
+  /** The digits a line has room for; 0 where rows are no text to wrap. */
+  get room() {
+    return this.#room;
+  }
+
+  #measure() {
+    if (this.cell) return 0;
+    const digits = this.isNumbered ? String(this.offset + this.rows.length).length + FOLD : 0;
+    this.root.style.setProperty("--digits", digits);
+    const { fontFamily, fontSize } = getComputedStyle(this.root);
+    ruler.font = `${fontSize} ${fontFamily}`;
+    const { width } = ruler.measureText("0".repeat(100));
+    return Math.max(LEAST, Math.floor((this.root.clientWidth * 100) / width - digits - EDGES));
+  }
+
+  /** Set the columns once per width, then count lines without touching the page. */
+  lineCounter(room) {
+    return ({ text }) => linesFor(text, room);
   }
 
   redraw() {
@@ -102,13 +145,14 @@ export class Rows extends View {
   }
 
   #draw() {
-    const top = Math.floor(this.root.scrollTop / this.#height);
+    const { clientHeight, scrollTop } = this.root;
+    const top = this.#stack.at(Math.floor(scrollTop / this.#height));
     if (top !== this.#top) {
       this.#top = top;
       this.changed();
     }
     const first = Math.max(0, top - 6);
-    const last = Math.min(this.shown.length, top + Math.ceil(this.root.clientHeight / this.#height) + 6);
+    const last = Math.min(this.shown.length, this.#stack.at(Math.ceil((scrollTop + clientHeight) / this.#height)) + 6);
     if (first === this.#first && last === this.#last) return;
     const list = this.#list;
     if (this.#first === -1 || first >= this.#last || last <= this.#first) {
@@ -126,7 +170,7 @@ export class Rows extends View {
     }
     while (this.#first > first) list.prepend(this.#row(--this.#first));
     while (this.#last < last) list.append(this.#row(this.#last++));
-    list.style.paddingTop = first * this.#height + "px";
+    list.style.paddingTop = this.#stack.above(first) * this.#height + "px";
   }
 
   #row(position) {
@@ -134,6 +178,7 @@ export class Rows extends View {
     const item = this.rows[i];
     const row = node("div", "record");
     row.dataset.index = i;
+    row.style.setProperty("--lines", this.#stack.above(position + 1) - this.#stack.above(position));
     row.classList.toggle("match", this.#hit === i);
     if (!this.cell) {
       const label = node("span", "number", String(this.offset + i + 1));
@@ -164,8 +209,56 @@ export class Rows extends View {
       }
     if (expand) this.#layout();
     this.#hit = i;
-    this.root.scrollTop = this.shown.indexOf(i) * this.#height;
+    this.root.scrollTop = this.#stack.above(this.shown.indexOf(i)) * this.#height;
     this.redraw();
+  }
+
+  /** What one can choose here as a whole, see block-set.d.mts. */
+  get blocks() {
+    return (this.#blocks ??= new RowBlocks(this));
+  }
+
+  /** The number in `rows` of the row at a place of the window. */
+  rowAt({ x, y }) {
+    const row = document.elementFromPoint(x, y)?.closest(".row-list > [data-index]");
+    return row && this.#list.contains(row) ? Number(row.dataset.index) : undefined;
+  }
+
+  /** One box around those of these rows that are drawn, without their numbers. */
+  boxOf(first, last) {
+    const drawn = [...this.#list.children].filter(({ dataset: { index } }) => index >= first && index <= last);
+    if (!drawn.length) return undefined;
+    const area = this.root.getBoundingClientRect();
+    const [{ top }, { bottom }] = [drawn[0], drawn.at(-1)].map((row) => row.getBoundingClientRect());
+    const lefts = drawn.map((row) => firstValue(row).getBoundingClientRect().left);
+    return {
+      left: Math.max(area.left, Math.min(...lefts) - 4),
+      top: Math.max(area.top, top),
+      right: area.left + this.root.clientWidth,
+      bottom: Math.min(area.top + this.root.clientHeight, bottom),
+    };
+  }
+
+  /** Scrolls as little as it takes to see a row. */
+  bring(index) {
+    const position = this.shown.findLastIndex((i) => i <= index);
+    const [top, bottom] = [position, position + 1].map((at) => this.#stack.above(at) * this.#height);
+    const { clientHeight, scrollTop } = this.root;
+    if (top < scrollTop) this.root.scrollTop = top;
+    else if (bottom > scrollTop + clientHeight) this.root.scrollTop = bottom - clientHeight;
+    this.#draw();
+  }
+
+  get spot() {
+    return { layer: this.layer, line: this.place.at, left: this.root.scrollLeft, scale: this.scale };
+  }
+
+  async goBack(spot) {
+    await super.goBack(spot);
+    await this.goTo(spot.line);
+    // Nobody looked for this line, so it is not marked.
+    this.reveal();
+    this.root.scrollLeft = spot.left;
   }
 
   search(query) {
@@ -199,11 +292,11 @@ export class Rows extends View {
       const point = this.#position(caret.offsetNode, caret.offset);
       if (point) return point;
     }
-    const row = document.elementFromPoint(clientX, clientY)?.closest(".record");
+    const target = document.elementFromPoint(clientX, clientY);
+    const row = target?.closest(".record");
     if (!row || !this.#list.contains(row)) return;
-    const index = Number(row.dataset.index);
-    const left = row.querySelector(".value").getBoundingClientRect().left;
-    return { index, offset: clientX <= left ? 0 : this.rows[index].text.length };
+    const field = firstValue(target.closest(".before,.after") ?? row);
+    return this.#position(field, clientX <= field.getBoundingClientRect().left ? 0 : field.childNodes.length);
   }
 
   /** Where a selection begins and ends in the text of its rows, whether or not these are still drawn. */
@@ -239,9 +332,11 @@ export class Rows extends View {
 
   between(a, b) {
     const lines = [];
+    let outermost = Infinity;
+    for (let i = a.index; i <= b.index; i++) outermost = Math.min(outermost, this.rows[i].depth ?? 0);
     for (let i = a.index; i <= b.index; i++) {
       const { text, depth = 0 } = this.rows[i];
-      const indent = i === a.index ? "" : "  ".repeat(depth);
+      const indent = i === a.index ? "" : "  ".repeat(depth - outermost);
       lines.push(indent + text.slice(i === a.index ? a.offset : 0, i === b.index ? b.offset : undefined));
     }
     return lines.join("\n");

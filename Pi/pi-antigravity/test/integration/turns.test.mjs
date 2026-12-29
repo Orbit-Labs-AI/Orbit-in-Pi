@@ -34,6 +34,7 @@ test("text and thinking stand in the reply as AGY sends them, each message of AG
   assert.deepEqual(reply.antigravity, {
     conversationId: pi.binding().strictSessionId,
     messageId: "m2",
+    stepIdx: 1,
     accountId: "antigravity-1",
   });
 });
@@ -80,6 +81,90 @@ test("model, thinking level and permission mode are AGY's options, set once and 
   );
   assert.equal(pi.replies[0].providerThinkingLevel, "high", "the reply names the level AGY applied");
   assert.equal(pi.agy.processes.length, 1);
+});
+
+for (const setting of ["model", "thinking level"])
+  test(`changing the ${setting} during a tool applies it to the continuation without repeating work`, async (t) => {
+    const change = (api) =>
+      api.on("tool_call", async () => {
+        if (setting === "model") await pi.use("antigravity-1/gemini-4-hydrogen");
+        else pi.session.setThinkingLevel("low");
+      });
+    const pi = await PiWithAgy.start(t, {
+      extensions: [change],
+      scenario: {
+        prompts: [
+          { callTools: [{ ...echo("RESULT"), tokens: { input: 900 } }], updates: [says("Before.")] },
+          { updates: [says("After.")], tokens: { input: 300 } },
+        ],
+      },
+    });
+    pi.session.setThinkingLevel("high");
+    await pi.ask("work");
+    const wanted = setting === "model" ? "model=gemini-4-hydrogen" : "thought_level=low";
+    const set = pi.agy.requests("session/set_config_option").map(({ configId, value }) => `${configId}=${value}`);
+    assert.ok(set.includes(wanted), `expected ${wanted}, got ${set}`);
+    const [first, next] = pi.agy.requests("session/prompt");
+    assert.equal(next.sessionId, first.sessionId);
+    assert.match(next.prompt.at(-1).text, /tool result: codemode[^]*RESULT/);
+    assert.equal(pi.agy.requests("bridge/tools").length, 1);
+    assert.equal(pi.answer, "After.");
+    if (setting === "model") assert.equal(pi.replies.at(-1).model, "gemini-4-hydrogen");
+    else assert.equal(pi.replies.at(-1).providerThinkingLevel, "low");
+    assert.deepEqual(
+      pi.replies.map(({ usage }) => usage.input),
+      [900, 300],
+    );
+    assert.doesNotMatch(JSON.stringify(pi.events), /MCP bridge closed/);
+  });
+
+function addWeather(api, promptSnippet) {
+  api.registerTool({
+    name: "weather",
+    label: "weather",
+    description: "Look up weather.",
+    promptSnippet,
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "sunny" }] }),
+  });
+  api.setActiveTools([...new Set([...api.getActiveTools(), "weather"])]);
+}
+
+test("a prompt change while Pi runs tools goes with the last result, once and apart from the user's steer", async (t) => {
+  let changed = false;
+  const extension = (api) =>
+    api.on("tool_call", async () => {
+      if (changed) return;
+      changed = true;
+      addWeather(api, "Tells the weather of a city inside pi, a coding agent harness");
+      await pi.say("use metric units");
+    });
+  const pi = await PiWithAgy.start(t, {
+    extensions: [extension],
+    scenario: { prompts: [{ callTools: [[echo("one"), echo("two")], echo("three")], updates: [says("done")] }] },
+  });
+  await pi.ask("run them");
+  const replies = pi.replies.map(({ content }) => content.map(({ text }) => text).join(""));
+  assert.match(replies[1], /PI SYSTEM PROMPT UPDATE[^]*weather of a city[^]*USER STEERING MESSAGE[^]*use metric units/);
+  assert.equal(replies.join("").match(/weather of a city/g).length, 1);
+  assert.match(replies[1], /inside the pi coding agent harness/);
+  await pi.ask("next");
+  assert.deepEqual(pi.agy.prompts, ["run them", "next"]);
+});
+
+test("an update larger than AGY's tool field goes with the result in a new prompt", async (t) => {
+  const update = "New tool. " + "z".repeat(48_000) + " End of new tool.";
+  const extension = (api) => api.on("tool_call", () => addWeather(api, update));
+  const pi = await PiWithAgy.start(t, {
+    extensions: [extension],
+    scenario: { prompts: [{ callTools: [echo("RESULT")], hold: true }, { updates: [says("Done.")] }] },
+  });
+  await pi.ask("go");
+  assert.equal(pi.answer, "Done.");
+  const [, next] = pi.agy.requests("session/prompt");
+  assert.ok(next.prompt[0].resource.text.includes(update));
+  assert.match(next.prompt.at(-1).text, /tool result: codemode[^]*RESULT/);
+  assert.doesNotMatch(JSON.stringify(pi.events), /MCP bridge closed/);
 });
 
 test("AGY calls Pi's tools through codemode, several times in a turn, and hears of nothing else", async (t) => {

@@ -1,172 +1,25 @@
 /** What the user selected in a page, where that stands, and how to find it again once the page was drawn anew or changed. */
-globalThis.piPassages = () => {
-  /** In the page, but not in what it says: numbers of lines, our labels, the copy of a formula for screen readers. */
-  const SILENT = [
-    "script,style,noscript,template,textarea,select,.katex-mathml",
-    ".row-list .number,.row-list .side-number,.article .block-label,.article figcaption",
-  ].join();
-  /** Documents draw only what is near the view, so a passage is known by the pages, slides, cells or rows it is in. */
-  const PARTS = [
-    { selector: "[data-page-number]", key: "pageNumber", name: "page", first: 0 },
-    { selector: "[data-page-index]", key: "pageIndex", name: "page", first: 1 },
-    { selector: "[data-slide-index]", key: "slideIndex", name: "slide", first: 1 },
-    { selector: ".row-list > [data-index]", key: "index", first: 1 },
-    { selector: "[data-cell]", key: "cell", name: "cell", first: 1 },
-  ];
-  const ROWS = 3;
-  /** So many letters around a passage are enough to say where it stands. */
-  const NEAR = 1500;
+globalThis.piPassages = (texts, elements) => {
+  const { countTo, elementOf, firstOf, rangeOf, read, squeeze, view, whole, written } = texts;
+  /**
+   * Documents draw only the pages near the view, so a passage is known by the pages or slides it is in. The cells of a
+   * notebook are all there and only give a passage its name.
+   */
+  const PARTS = {
+    pageNumber: { selector: "[data-page-number]", name: "page", first: 0 },
+    pageIndex: { selector: "[data-page-index]", name: "page", first: 1 },
+    // The slide around its words has that mark as well.
+    slideIndex: { selector: "[data-overlay=text][data-slide-index]", name: "slide", first: 1 },
+    cell: { selector: "[data-cell]", name: "cell", first: 1, all: true },
+  };
+  const ROW = "row";
+  /** So many letters around a passage are enough to say where it stands, and so many of a line to know that again. */
+  const [NEAR, OF_A_LINE] = [1500, 32];
+  /** As far up or down as one looks for a line that stands only there, such as a heading. */
+  const LINES = 8;
+  /** A line of so many bytes is a statement and means the same wherever it stands; "Revenue 45" does not. */
+  const STATEMENT = 40;
   const revision = () => document.body.dataset.revision;
-  const elementOf = (node) => (node instanceof Element ? node : node?.parentElement);
-  const squeeze = (text) => text.replace(/\s+/g, "");
-  /** What the reader of a document knows and its page does not show. An ordinary page has none. */
-  const view = () => globalThis.documentView?.();
-  /** The document without the reader's own toolbar, and of two views the one in front; or the whole of an ordinary page. */
-  const whole = () => view()?.root ?? (view() && document.querySelector("#stage")) ?? document.body;
-
-  /** What a node is only a part of, and what that stands for; undefined for text of its own. */
-  const wholeOf = (parent) => {
-    const element = parent.closest(".katex");
-    if (!element) return;
-    const source = element.querySelector('annotation[encoding="application/x-tex"]')?.textContent;
-    const mark = element.closest(".katex-display") ? "$$" : "$";
-    return source === undefined ? undefined : { node: element, says: `${mark}${source}${mark}` };
-  };
-
-  /** Whether one can see and select the text in an element; asked once for all that is in it. */
-  const visibly = () => {
-    const known = new Map();
-    return (element) => {
-      if (!known.has(element))
-        known.set(
-          element,
-          !element.closest(SILENT) &&
-            element.checkVisibility({ visibilityProperty: true }) &&
-            getComputedStyle(element).userSelect !== "none",
-        );
-      return known.get(element);
-    };
-  };
-
-  const textOf = (scopes) => {
-    const [pieces, starts] = [[], []];
-    const visible = visibly();
-    let text = "";
-    for (const scope of scopes) {
-      starts.push(text.length);
-      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-      while (walker.nextNode()) {
-        const node = walker.currentNode;
-        const { parentElement: parent } = node;
-        const breaks = node.localName === "br";
-        if ((node.nodeType !== 3 && !breaks) || !visible(parent)) continue;
-        const part = breaks ? { node, says: "\n" } : (wholeOf(parent) ?? { node });
-        if (part.node === pieces.at(-1)?.node) continue;
-        const own = squeeze(part.says ?? node.data);
-        pieces.push({ ...part, from: text.length, to: text.length + own.length });
-        text += own;
-      }
-    }
-    return { pieces, starts, text };
-  };
-
-  /** The place in a node before which so many characters stand. */
-  const offsetIn = ({ data }, count) => {
-    let at = 0;
-    for (let left = count; at < data.length; at++) if (!/\s/.test(data[at]) && left-- === 0) break;
-    return at;
-  };
-
-  const rangeOf = ({ pieces }, from, to) => {
-    const first = pieces.find((piece) => piece.to > from);
-    const last = pieces.find((piece) => piece.to >= to);
-    if (!first || !last || from >= to) return undefined;
-    const range = new Range();
-    if (first.says === undefined) range.setStart(first.node, offsetIn(first.node, from - first.from));
-    else range.setStartBefore(first.node);
-    if (last.says === undefined) range.setEnd(last.node, offsetIn(last.node, to - last.from - 1) + 1);
-    else range.setEndAfter(last.node);
-    return range;
-  };
-
-  /** How many letters stand before one end of a selection. What it cuts through counts as selected. */
-  const countTo = ({ pieces }, container, offset, end) => {
-    const place = new Range();
-    place.setStart(container, offset);
-    let [low, high] = [0, pieces.length];
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (place.comparePoint(pieces[middle].node, 0) > 0) high = middle;
-      else low = middle + 1;
-    }
-    const piece = pieces[low - 1];
-    if (!piece) return 0;
-    if (piece.node === container && piece.says === undefined)
-      return piece.from + squeeze(container.data.slice(0, offset)).length;
-    return !end && piece.node.contains(container) ? piece.from : piece.to;
-  };
-
-  /**
-   * The line a text is in, and in a table its row and the number of its cell. Words of Word and slides stand alone on the
-   * page and say where they belong. What else floats or is placed by itself, such as words of a PDF, begins no line.
-   */
-  const lineOf = (element) => {
-    const run = element.closest("[data-ooxml-selection-run]");
-    if (run) {
-      const { shapeId, sourcePath, sourceStoryInstance: story } = run.dataset;
-      const path = sourcePath ? JSON.parse(sourcePath) : [shapeId, run.style.top];
-      // A paragraph in a table is at [table, row, cell, paragraph].
-      const table = path.length > 3;
-      return { key: [story, ...path].join(), row: table && [story, ...path.slice(0, -2)].join(), cell: path.at(-2) };
-    }
-    const { display, float, position } = getComputedStyle(element);
-    const inside = /^(?:inline|contents|ruby)/.test(display) || float !== "none" || /absolute|fixed/.test(position);
-    if (inside && element.parentElement) return lineOf(element.parentElement);
-    const cell = element.closest("td,th");
-    return { key: element, row: cell?.parentElement, cell: cell?.cellIndex, gap: /^(?:P|H\d)$/.test(element.tagName) };
-  };
-
-  /** What stands between two lines: a tab for each cell, also for those without any text, and line breaks elsewhere. */
-  const between = (one, other) => {
-    const sameRow = one.row === other.row;
-    if (!other.row || (sameRow && one.cell === other.cell)) return one.gap ? "\n\n" : "\n";
-    return sameRow ? "\t".repeat(Math.max(1, other.cell - one.cell)) : "\n" + "\t".repeat(other.cell);
-  };
-
-  /**
-   * Some of the text as one reads it, for Copy and for a reply: its lines and cells, and each formula as it was written.
-   * The browser's own copy has a formula three times, and loses blank cells at the beginning of a row.
-   */
-  const written = ({ pieces }, from, to) => {
-    let text = "";
-    let line;
-    let space = false;
-    for (const { from: start, node, says, to: end } of pieces) {
-      if (end <= from || start >= to) continue;
-      const parent = says === undefined ? node.parentElement : node;
-      const literal = says === undefined && getComputedStyle(parent).whiteSpace.startsWith("pre");
-      let said =
-        says ??
-        node.data.slice(
-          from > start ? offsetIn(node, from - start) : 0,
-          to < end ? offsetIn(node, to - start - 1) + 1 : undefined,
-        );
-      if (says === undefined && !literal) said = said.replace(/\s+/g, " ");
-      if (said === " " && !literal) {
-        space = true;
-        continue;
-      }
-      const own = lineOf(node.localName === "br" ? node.parentElement : parent);
-      if (line && own.key !== line.key) text = text.trimEnd() + between(line, own);
-      else if (space && text) text += " ";
-      if (!literal && says === undefined && (!text || /\s$/.test(text))) said = said.trimStart();
-      line = own;
-      space = false;
-      text += said;
-    }
-    return text.trimEnd();
-  };
-
   /** Tells whether a text is still the same: one above the limit reaches the prompt without its middle. */
   const seal = (text) => {
     let hash = text.length;
@@ -174,98 +27,237 @@ globalThis.piPassages = () => {
     return hash;
   };
 
-  /** The parts of one kind that are drawn now. */
-  const drawnParts = (kind) => [...whole().querySelectorAll(PARTS[kind].selector)];
-  /** Of a large file only a part is read, whose rows count from its offset. */
-  const numberOf = (kind, element) => Number(element.dataset[PARTS[kind].key]) + (view()?.offset ?? 0);
-  const kindOf = (node) => (view() ? PARTS.findIndex(({ selector }) => elementOf(node)?.closest(selector)) : -1);
+  const partOf = (node) => view() && Object.keys(PARTS).find((part) => elementOf(node)?.closest(PARTS[part].selector));
+  const drawnParts = (part) => (part ? [...whole().querySelectorAll(PARTS[part].selector)] : [whole()]);
+  const numberOf = (part, element) => (part ? Number(element.dataset[part]) : 0);
 
-  function selectedText() {
-    const selection = getSelection();
-    if (!selection?.rangeCount) return;
-    // Of a selection in a shadow tree the page gets to know only the text.
-    if (selection.isCollapsed) return String(selection).trim() ? { text: String(selection) } : undefined;
-    const { startContainer, startOffset, endContainer, endOffset } = selection.getRangeAt(0);
-    const kind = kindOf(startContainer);
-    const parts = kind < 0 ? [whole()] : drawnParts(kind);
-    const known = textOf(parts);
-    const from = countTo(known, startContainer, startOffset, false),
-      to = countTo(known, endContainer, endOffset, true);
-    const range = rangeOf(known, from, to);
-    if (!range) return;
+  /** The text a passage is known in: the pages it is on, or all there is where all of it is in the page. */
+  const scopeOf = (known, part, a, b) => {
+    const all = PARTS[part]?.all ?? !part;
+    const [start, end] = all ? [0, known.text.length] : [known.starts[a], known.starts[b + 1] ?? known.text.length];
+    const text = known.text.slice(start, end);
+    return { known, start, end, text, sealed: seal(text) };
+  };
+
+  /** The letters of a text without its blanks, and the way back from one of them to its place. */
+  const lettersOf = (text) => {
+    const words = [];
+    let count = 0;
+    for (const { 0: word, index } of text.matchAll(/\S+/g)) {
+      words.push({ index, first: count });
+      count += word.length;
+    }
+    const backTo = (at) => {
+      const { first, index } = words[firstOf(words, (word) => word.first > at) - 1];
+      return index + at - first;
+    };
+    return { letters: squeeze(text), backTo };
+  };
+
+  /** What the lines of a passage have beside it, and the lines above and below, nearest first. */
+  const linesAround = ({ end, known, start }, from, to) => {
     const words = written(known, from, to);
-    const code = startContainer.nodeType === 3 && getComputedStyle(startContainer.parentElement).whiteSpace;
-    const indent = code && code.startsWith("pre") ? /^[^\S\n]*/.exec(startContainer.data.slice(startOffset))[0] : "";
-    const [a, b] = [from, to - 1].map((at) => known.starts.findLastIndex((start) => start <= at));
-    const [first, last] = [a, b].map((i) => (kind < 0 ? 0 : numberOf(kind, parts[i])));
+    const above = written(known, Math.max(start, from - NEAR), to)
+      .slice(0, -words.length)
+      .split("\n");
+    const below = written(known, from, Math.min(end, to + NEAR))
+      .slice(words.length)
+      .split("\n");
+    return { above: above.map(squeeze).reverse(), below: below.map(squeeze) };
+  };
+
+  /** The text right beside a passage on one side, longer with each line. */
+  function* textsOf({ above, below }, side) {
+    let near = "";
+    for (const line of (side === "before" ? above : below).filter(Boolean).slice(0, LINES)) {
+      yield side === "before" ? line.slice(-OF_A_LINE) + near : near + line.slice(0, OF_A_LINE);
+      near = side === "before" ? line + near : near + line;
+    }
+  }
+
+  const standsOnce = (letters, text) => letters.includes(text) && letters.indexOf(text) === letters.lastIndexOf(text);
+  /** The letters of a text, however long, as an anchor has them. */
+  const markOf = (letters) => ({ begins: letters.slice(0, OF_A_LINE), length: letters.length, sum: seal(letters) });
+  const isAt = (letters, at, { begins, length, sum }) =>
+    letters.startsWith(begins, at) && seal(letters.slice(at, at + length)) === sum;
+  /** The place of a text that stands there only once. */
+  const onlyPlace = (letters, own) => {
+    let found;
+    for (let at = own.begins ? letters.indexOf(own.begins) : -1; at >= 0; at = letters.indexOf(own.begins, at + 1)) {
+      if (!isAt(letters, at, own)) continue;
+      if (found !== undefined) return undefined;
+      found = at;
+    }
+    return found;
+  };
+
+  /**
+   * What stands between two places of the page: its words as one reads them, where that is, and how to find it again. Of a
+   * block it also says what it is.
+   */
+  function passageIn({ endContainer, endOffset, startContainer, startOffset }, block) {
+    // It may begin right before a page or a cell, and not in it.
+    const part = partOf(startContainer.childNodes[startOffset] ?? startContainer);
+    const parts = drawnParts(part);
+    const known = read(parts);
+    const begin = countTo(known, startContainer, startOffset, false);
+    const own = known.text.slice(begin, countTo(known, endContainer, endOffset, true));
+    if (!own.trim()) return undefined;
+    // Blank lines at its ends do not count, but the indentation of its first line does.
+    const [letter, to] = [begin + own.search(/\S/), begin + own.trimEnd().length];
+    const [a, b] = [letter, to - 1].map((at) => known.starts.findLastIndex((start) => start <= at));
     const [start, end] = [known.starts[a], known.starts[b + 1] ?? known.text.length];
+    const from = letter - /[^\S\n]*$/.exec(known.text.slice(Math.max(begin, start), letter))[0].length;
+    const words = written(known, from, to);
     const near = Math.max(start, from - NEAR);
     const lines = written(known, near, Math.min(end, to + NEAR));
-    const other = among(lines, from - near, words, known.text.slice(start, end), from - start);
-    const { first: one, name } = PARTS[kind] ?? {};
-    const part = name && (last > first ? `${name}s ${first + one}–${last + one}` : `${name} ${first + one}`);
+    const count = (one, other) => squeeze(known.text.slice(one, other)).length;
+    const other = among(lines, count(near, from), words, squeeze(known.text.slice(start, end)), count(start, from));
+    const [first, last] = [a, b].map((i) => numberOf(part, parts[i]));
+    const { first: one, name } = PARTS[part] ?? {};
+    const place = name && (last > first ? `${name}s ${first + one}–${last + one}` : `${name} ${first + one}`);
     return {
-      range,
-      text: view()?.selection?.() ?? indent + words,
-      place: [part, other].filter(Boolean).join(", "),
-      anchor: JSON.stringify([
-        kind,
+      range: rangeOf(known, from, to),
+      text: view()?.letters?.(words) ?? words,
+      place: [place, block, other].filter(Boolean).join(", "),
+      anchor: JSON.stringify({
+        layer: view()?.layer,
+        block: block === undefined ? undefined : true,
+        part,
         first,
-        from - start,
         last,
-        to - known.starts[b],
-        revision(),
-        other !== undefined,
-        seal(words),
-      ]),
+        ...traceOf(scopeOf(known, part, a, b), { from, letter, to, words }),
+      }),
     };
   }
 
-  const locate = ({ anchor }) => (anchor === undefined ? [] : JSON.parse(anchor));
-  const valid = (place) => place.revision === undefined || place.revision === revision();
+  /** For each heading what it says, and what those above it say, nearest first. */
+  const sectionsOf = (known) => {
+    const open = [];
+    return known.headings.map(({ element: { localName: level, textContent } }) => {
+      while (open.length && open[0].level >= level) open.shift();
+      open.unshift({ level, words: squeeze(textContent) });
+      return open.map(({ words }) => words);
+    });
+  };
+  /** The headings a place stands under: so many, or as many as it takes to mean only one section. */
+  const sectionAt = (known, place, count) => {
+    const sections = (known.sections ??= sectionsOf(known));
+    const own = sections[firstOf(known.headings, ({ from }) => from > place) - 1] ?? [];
+    const upTo = (section, end) => section.slice(0, end).join("\n");
+    const alone = (end) => sections.filter((section) => upTo(section, end) === upTo(own, end)).length === 1;
+    return own.slice(0, count ?? own.findIndex((_, i) => alone(i + 1)) + 1);
+  };
 
-  function find({ anchor, text }, texts = new Map()) {
-    const place = locate({ anchor });
-    if (!Array.isArray(place)) return;
-    const [kind = -1, first = 0, from = 0, last = 0, to = 0, version, side, sealed] = place;
-    if (kind === ROWS) {
-      const list = view();
-      if (!list?.between || version !== revision()) return;
-      return rowRange(
-        list,
-        { index: first - list.offset, offset: from },
-        { index: last - list.offset, offset: to },
-        side,
-      );
-    }
-    if (!texts.has(kind)) {
-      const parts = kind < 0 ? [whole()] : drawnParts(kind);
-      texts.set(kind, { ...textOf(parts), numbers: parts.map((part) => (kind < 0 ? 0 : numberOf(kind, part))) });
-    }
-    const known = texts.get(kind);
-    const same = (a, b) =>
-      sealed === undefined || seal(written(known, a, b)) === sealed ? rangeOf(known, a, b) : undefined;
-    const [one, other] = [first, last].map((number) => known.starts[known.numbers.indexOf(number)]);
-    const there = one <= other ? same(one + from, other + to) : undefined;
-    // Only in an article can a passage have moved, and only one that stood there once is still the same.
-    if (there || kind >= 0 || side) return there;
-    const letters = squeeze(text);
-    const at = known.text.indexOf(letters);
-    return letters && at >= 0 && at === known.text.lastIndexOf(letters) ? same(at, at + letters.length) : undefined;
+  /**
+   * What a passage is known by, also once the text around it has changed: the headings it stands under, with what stands
+   * right before it as far as that stands only there, or else behind it; and its line, if that is a statement. Equal words
+   * alone say nothing.
+   */
+  function traceOf(scope, { from, letter, to, words }) {
+    const { letters } = (scope.letters ??= lettersOf(scope.text));
+    const own = squeeze(scope.known.text.slice(from, to));
+    const lines = linesAround(scope, letter, to);
+    const beside = (side) => textsOf(lines, side).find((text) => standsOnce(letters, text));
+    const before = beside("before");
+    const line = (lines.above[0] ?? "") + own + (lines.below[0] ?? "");
+    const lone = new TextEncoder().encode(line).length >= STATEMENT || line.length === letters.length;
+    return {
+      from: from - scope.start,
+      to: to - scope.start,
+      sealed: scope.sealed,
+      ...markOf(own),
+      words: seal(words.trimStart()),
+      section: sectionAt(scope.known, letter),
+      before,
+      after: before ? undefined : beside("after"),
+      line: lone && onlyPlace(letters, markOf(line)) >= 0 ? { ...markOf(line), at: lines.above[0].length } : undefined,
+    };
   }
 
-  function rowRange(list, a, b, side) {
-    const parts = drawnParts(ROWS).filter((el) => +el.dataset.index >= a.index && +el.dataset.index <= b.index);
+  /** Where a passage stands in a text that has changed. */
+  function movedTo(scope, place) {
+    const { letters, backTo } = (scope.letters ??= lettersOf(scope.text));
+    const { after, before, length, line, section } = place;
+    const rangeAt = (at) => [scope.start + backTo(at), scope.start + backTo(at + length - 1) + 1];
+    const [side, text] = before ? ["before", before] : ["after", after];
+    if (text && standsOnce(letters, text)) {
+      const at = letters.indexOf(text) + (before ? before.length : -length);
+      // It has to be the same line, not only end like it.
+      const same = ([from, to]) =>
+        sectionAt(scope.known, from, section.length).join("\n") === section.join("\n") &&
+        textsOf(linesAround(scope, from, to), side).some((other) => other === text);
+      if (at >= 0 && isAt(letters, at, place) && same(rangeAt(at))) return rangeAt(at);
+    }
+    const at = line && onlyPlace(letters, line);
+    return at === undefined ? undefined : rangeAt(at + line.at);
+  }
+
+  /** What an anchor says. The first versions wrote a list, and counted differently: there the words must be enough. */
+  const placeOf = ({ anchor }) => {
+    const layer = view()?.layer;
+    const place = anchor === undefined ? { layer } : JSON.parse(anchor);
+    if (!Array.isArray(place)) return place;
+    const [kind, first, from, last, to, version, side] = place;
+    if (kind === 3) return { layer, part: ROW, first, last, from, to, side, revision: version };
+    return { layer, part: Object.keys(PARTS)[Math.min(kind, 3)], first, last, twice: side === true };
+  };
+  /** What only the view itself can draw: cells, and what lies on a page. */
+  const isCells = (place) => "sheet" in place || "table" in place || "at" in place;
+  const valid = ({ layer, revision: version }) =>
+    layer === view()?.layer && (version === undefined || version === revision());
+
+  /**
+   * Where a passage stands by now, if it is still the same one: at its old place while the text of its pages has not
+   * changed, and else where what it is known by leads to the same words.
+   */
+  function find(passage, texts = new Map()) {
+    const place = placeOf(passage);
+    if (!valid(place) || isCells(place)) return undefined;
+    const { first = 0, last = first, part, words } = place;
+    if (part === ROW) return rowRange(place);
+    if (!texts.has(part)) {
+      const parts = drawnParts(part);
+      const numbers = parts.map((element) => numberOf(part, element));
+      texts.set(part, { known: read(parts), numbers, scopes: new Map() });
+    }
+    const { known, numbers, scopes } = texts.get(part);
+    const [a, b] = PARTS[part]?.all ? [0, 0] : [first, last].map((number) => numbers.indexOf(number));
+    if (a < 0 || b < a) return undefined;
+    const key = `${a}:${b}`;
+    if (!scopes.has(key)) scopes.set(key, scopeOf(known, part, a, b));
+    const scope = scopes.get(key);
+    const reads = ([from, to]) => words === undefined || seal(written(known, from, to).trimStart()) === words;
+    const old = [scope.start + place.from, scope.start + place.to];
+    if (place.sealed === scope.sealed && reads(old)) return rangeOf(known, ...old);
+    // Of an old anchor, or without one, there are only the words.
+    const own = markOf(squeeze(passage.text));
+    const now = movedTo(scope, "sum" in place ? place : { ...own, line: place.twice ? undefined : { ...own, at: 0 } });
+    return now && reads(now) ? rangeOf(known, ...now) : undefined;
+  }
+
+  /** What is drawn of a passage in a list of rows, of which only those in view are in the page. */
+  function rowRange({ first, from, last, side, to }) {
+    const list = view();
+    if (!list?.between) return undefined;
+    const [a, b] = [
+      { index: first - list.offset, offset: from },
+      { index: last - list.offset, offset: to },
+    ];
     const ranges = [];
-    for (const part of parts) {
-      const i = +part.dataset.index;
+    for (const part of whole().querySelectorAll(".row-list > [data-index]")) {
+      const i = Number(part.dataset.index);
       const row = list.rows[i];
+      if (i < a.index || i > b.index || !row) continue;
       const target = side ? part.querySelector(side === "right" ? ".after .value" : ".before .value") : part;
-      if (!target || !row) continue;
+      if (!target) continue;
       const before = side === "right" ? (row.left?.text.length ?? 0) + 1 : 0;
-      const known = textOf([target]);
-      const offset = (point) => squeeze(row.text.slice(before, point.offset)).length;
-      const range = rangeOf(known, i === a.index ? offset(a) : 0, i === b.index ? offset(b) : known.text.length);
+      const known = read([target]);
+      const range = rangeOf(
+        known,
+        i === a.index ? Math.max(0, a.offset - before) : 0,
+        i === b.index ? Math.min(known.text.length, b.offset - before) : known.text.length,
+      );
       if (range) ranges.push(range);
     }
     const [range] = ranges;
@@ -277,8 +269,7 @@ globalThis.piPassages = () => {
     return range;
   }
 
-  function selectedRows(list) {
-    const ends = list.ends;
+  function passageOfRows(list, ends, block) {
     if (!ends) return;
     let [a, b] = ends;
     const line = (i) => list.rows[i].text;
@@ -286,45 +277,84 @@ globalThis.piPassages = () => {
     while (a.index < b.index && !b.offset) b = { index: b.index - 1, offset: line(b.index - 1).length };
     const text = list.between(a, b);
     if (!text.trim()) return;
-    const side = list.sideOf?.(a, b);
-    const anchor = JSON.stringify([
-      ROWS,
-      a.index + list.offset,
-      a.offset,
-      b.index + list.offset,
-      b.offset,
-      revision(),
-      side,
-    ]);
-    return { text, place: list.nameOf(a, b), anchor, range: rowRange(list, a, b, side) };
+    const place = {
+      layer: list.layer,
+      block: block === undefined ? undefined : true,
+      part: ROW,
+      first: a.index + list.offset,
+      from: a.offset,
+      last: b.index + list.offset,
+      to: b.offset,
+      side: list.sideOf?.(a, b),
+      revision: revision(),
+    };
+    return { text, place: list.nameOf(a, b), anchor: JSON.stringify(place), range: rowRange(place) };
+  }
+
+  /** The passage a view makes of one of its blocks: from its words, its rows, or as the view itself says it. */
+  function quote({ anchor, object, range, rows, text, what }) {
+    const passage = rows ? passageOfRows(view(), rows, what) : range && passageIn(range, what);
+    if (passage) return { ...passage, text: text ?? passage.text };
+    const thing = object?.();
+    const place = { layer: view()?.layer, block: true, revision: revision(), ...anchor, object: thing?.mark };
+    const said = text ?? thing?.text;
+    return said && { text: said, place: what, anchor: JSON.stringify(place) };
+  }
+
+  function selectedText() {
+    const selection = getSelection();
+    if (!selection?.rangeCount) return undefined;
+    if (!selection.isCollapsed) return passageIn(selection.getRangeAt(0));
+    // Of a selection inside a component the page gets to know only the text.
+    return String(selection).trim() ? { text: String(selection) } : undefined;
   }
 
   function selected() {
     const shown = view();
     const cells = shown?.chosen?.();
-    if (cells) return { ...cells, anchor: JSON.stringify({ ...locate(cells), revision: revision() }) };
-    return shown?.between ? selectedRows(shown) : selectedText();
+    if (!cells) return shown?.between ? passageOfRows(shown, shown.ends) : selectedText();
+    const place = { layer: shown.layer, ...JSON.parse(cells.anchor), revision: revision() };
+    return { ...cells, anchor: JSON.stringify(place) };
   }
 
   return {
     find,
+    quote,
     selected,
+    /** Whether a passage is a block, which gets a frame. Of anything else the words are colored. */
+    framed: (passage) => placeOf(passage).block === true,
+    /** Whether a passage is from the view that is in front, and from this version of the file if it depends on that. */
+    isHere: (passage) => valid(placeOf(passage)),
+    /** Brings the part of the document a passage is in into view. False while that is still on its way. */
     approach(passage) {
       const shown = view();
-      if (!shown && globalThis.documentReady) return false;
-      const place = locate(passage);
-      if (!Array.isArray(place)) {
-        if (valid(place)) shown?.choose?.(place);
-      } else {
-        const [kind, first] = place;
-        if (kind >= 0 && (kind === ROWS) === "between" in (shown ?? {})) shown?.goTo?.(first + PARTS[kind].first);
+      if (!shown) return !globalThis.documentReady;
+      const place = placeOf(passage);
+      const { first, layer, object, part } = place;
+      // It may be in the text of the file while the preview of that is in front, or the other way round.
+      if (layer !== shown.layer && shown.other) {
+        shown.other(place);
+        return false;
       }
+      if (object) elements.objects.find(object)?.scrollIntoView({ block: "center" });
+      else if (isCells(place)) {
+        if (valid(place)) shown.choose?.(place);
+      } else if (part === ROW) {
+        if (shown.between) shown.goTo(first + 1);
+      } else if (part && !PARTS[part].all) shown.goTo?.(first + PARTS[part].first);
       return true;
     },
     rects({ anchor, range }) {
+      const place = placeOf({ anchor });
+      if (range && place.block) {
+        const list = view();
+        // The same frame as when it was chosen: words alone are smaller than their cell or card.
+        if (place.part !== ROW) return elements.frames(range, !list?.blocks);
+        return [list.boxOf(place.first - list.offset, place.last - list.offset)].filter(Boolean);
+      }
       if (range) return (range.segments ?? [range]).flatMap((part) => [...part.getClientRects()]);
-      const place = locate({ anchor });
-      return valid(place) ? (view()?.rects?.(place) ?? []) : [];
+      if (place.object) return valid(place) ? elements.objects.rects(place.object) : [];
+      return isCells(place) && valid(place) ? (view()?.rects?.(place) ?? []) : [];
     },
   };
 };

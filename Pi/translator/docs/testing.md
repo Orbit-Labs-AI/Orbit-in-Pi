@@ -11,14 +11,16 @@ Use Node.js 22.19 or later, npm, Pi, Claude Code with plugin support, and tmux o
 From `Pi/translator`:
 
 ```sh
+npm run typecheck
 npm test
 npm run test:claude
 ```
 
-`npm run test:all` runs both commands. Check the skipped count: some integration tests skip if the corresponding host or tmux is unavailable. A run with skips does not establish host compatibility.
+`npm run test:all` runs both test commands. Run the type check separately. Check the skipped count: some integration tests skip if the corresponding host or tmux is unavailable. A run with skips does not establish host compatibility.
 
 | Command | What to look for |
 | --- | --- |
+| `node --import=../../scripts/pi/register.mjs --test test/pi-settings.test.mjs test/pi-compose.test.mjs` | Long model IDs and settings on small screens, the packed picker and the input queue in Pi. |
 | `node --test test/pi-package.test.mjs` | Pi installs the packed package from a loopback registry, translates before submission and removes the package. Direct loading of the bundle entry submits the same English prompt. |
 | `node --test test/package.test.mjs test/install.test.mjs` | Tarball contents, license, version agreement, links, safe reinstallation and rollback. |
 | `node --test test/docs.test.mjs` | Both guides match the command names and defaults, and release notes link to existing sections. |

@@ -9,9 +9,15 @@ export class JsonFile {
   #stamp: string | undefined;
   #content = EMPTY;
   #blocked = false;
+  #onSnapshot?: (snapshot: Readonly<JsonRecord>) => void;
 
   constructor(path: string) {
     this.path = path;
+  }
+
+  observeSnapshots(accept: (snapshot: Readonly<JsonRecord>) => void): void {
+    accept(this.read());
+    this.#onSnapshot = accept;
   }
 
   get blocked(): boolean {
@@ -38,6 +44,7 @@ export class JsonFile {
     const read = readJsonFile(this.path, HOST_JSON_BYTES);
     this.#blocked = read.state === "unreadable" && (!this.#stamp || !info.isFile() || size > HOST_JSON_BYTES);
     if (read.state === "read") {
+      this.#onSnapshot?.(read.value);
       this.#stamp = stamp;
       this.#content = read.value;
     }

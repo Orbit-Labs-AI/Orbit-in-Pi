@@ -5,7 +5,7 @@ import type { TaskStatus } from "../records/task.ts";
 export type Paint = Pick<Theme, "fg" | "bold">;
 type Color = Parameters<Theme["fg"]>[0];
 
-const LOOK: Readonly<Record<TaskStatus, { readonly glyph: string; readonly color: Color }>> = {
+export const LOOK = {
   starting: { glyph: "●", color: "accent" },
   running: { glyph: "●", color: "accent" },
   completed: { glyph: "✓", color: "success" },
@@ -14,7 +14,7 @@ const LOOK: Readonly<Record<TaskStatus, { readonly glyph: string; readonly color
   timed_out: { glyph: "×", color: "error" },
   interrupted: { glyph: "×", color: "error" },
   unknown: { glyph: "?", color: "dim" },
-};
+} as const satisfies Readonly<Record<TaskStatus, { readonly glyph: string; readonly color: Color }>>;
 
 export function glyph(theme: Paint, status: TaskStatus): string {
   return theme.fg(LOOK[status].color, LOOK[status].glyph);

@@ -26,6 +26,8 @@ const MAX_DRAFT_IMAGES = 32;
 /** The widest picture of a formula, in cells. */
 const MAX_COLUMNS = 200;
 const TAGGED = /\\tag(?![a-zA-Z])/;
+/** Formulas are pictures in cells that stand in a text like characters, pictures on rows of their own, or text. */
+type Way = "cells" | "rows" | "text";
 interface Placed {
   id: number;
   columns: number;
@@ -66,7 +68,8 @@ export class FormulaRenderer {
   readonly #images: ImageLayers<KittyTransport>;
   readonly #pending = new PendingMath();
   /** Whether Pi takes a row of a picture for one character of its width. Else it would tear pictures apart. */
-  readonly #keepsWhole: boolean;
+  #keepsWhole: boolean | undefined;
+  #way: Way | undefined;
   #hinted = false;
   #inputIds = new Set<number>();
 
@@ -75,13 +78,11 @@ export class FormulaRenderer {
     this.#copyRoles = copyRoles;
     this.#active = active;
     this.#textMath = createTextMathRenderer(host.tui.visibleWidth);
-    const row = foldedRows(1, 3, 1)[0]!;
-    this.#keepsWhole = host.tui.visibleWidth(row) === 3 && host.tui.wrapTextWithAnsi(`ab${row}`, 3).length === 2;
     const { sequence: write, screen, gaveUp } = host.options;
     this.#images = new ImageLayers(
       () =>
         new KittyTransport({
-          enabled: () => this.placeholderMath(),
+          enabled: () => this.#ask() === "cells",
           write,
           screen,
           gaveUp,
@@ -90,7 +91,9 @@ export class FormulaRenderer {
     );
   }
 
-  clearPending(): void {
+  /** Ends a drawing: what it knew of the terminal and of formulas on their way can be different in the next. */
+  drawn(): void {
+    this.#way = undefined;
     this.#pending.clear();
   }
 
@@ -130,10 +133,21 @@ export class FormulaRenderer {
     this.#textMath.dispose();
   }
 
-  placeholderMath(): boolean {
-    if (!this.#keepsWhole || !this.#active() || !this.#host.options.enabled() || !this.#host.options.images())
-      return false;
-    return this.#host.options.placeholders?.() === true;
+  #ask(): Way {
+    const { options, tui } = this.#host;
+    if (!this.#active() || !options.enabled() || !options.images() || !tui.getCapabilities().images) return "text";
+    if (!options.placeholders?.()) return "rows";
+    if (this.#keepsWhole === undefined) {
+      const row = foldedRows(1, 3, 1)[0]!;
+      this.#keepsWhole = tui.visibleWidth(row) === 3 && tui.wrapTextWithAnsi(`ab${row}`, 3).length === 2;
+    }
+    return this.#keepsWhole ? "cells" : "rows";
+  }
+
+  /** The terminal is asked once in a drawing: a long chat has thousands of formulas. */
+  #drawnAs(way: Way): boolean {
+    this.#way ??= this.#ask();
+    return this.#way === way;
   }
 
   #formulaColor(component: NativeMarkdown, frame: Frame): string {
@@ -176,7 +190,7 @@ export class FormulaRenderer {
     formula: { source: string; width: number; inline: boolean; number?: number },
   ): { lines: string[]; columns: number } | Preview | undefined {
     const { source, width, inline, number } = formula;
-    if (!this.#equationAdmissible(frame, source, width, inline) || !this.placeholderMath()) return undefined;
+    if (!this.#equationAdmissible(frame, source, width, inline) || !this.#drawnAs("cells")) return undefined;
     const cell = this.#host.tui.getCellDimensions();
     if (!validCell(cell)) return undefined;
     // Reserve the slot even on a cache miss/failure: partial results must not
@@ -320,7 +334,7 @@ export class FormulaRenderer {
   }
 
   #imageLines(component: NativeMarkdown, frame: Frame, formula: Formula, width: number): string[] {
-    if (!frame.context || !this.#host.options.images() || !this.#host.tui.getCapabilities().images || width < 8) {
+    if (!frame.context || !this.#drawnAs("rows") || width < 8) {
       return this.#fallback(component, formula, width);
     }
     const cell = this.#host.tui.getCellDimensions();
@@ -372,7 +386,7 @@ export class FormulaRenderer {
   }
 
   inlineMath(component: NativeMarkdown, frame: Frame, token: Token, inlineWidth: number): Token {
-    if (token.pending && this.placeholderMath()) this.#warm(frame, component);
+    if (token.pending && this.#drawnAs("cells")) this.#warm(frame, component);
     if (token.pending || !token.text || !frame.context || component.options.renderLatex === false) return token;
     const image = this.#kittyEquation(component, frame, {
       source: token.text,
@@ -394,13 +408,7 @@ export class FormulaRenderer {
     if (!topLevel || frame.draft || component.defaultTextStyle?.bgColor || frame.inBox) return false;
     if (!token.text || token.text.length > 8192 || !frame.context || frame.context.messageType === "assistant-thinking")
       return false;
-    return (
-      !this.placeholderMath() &&
-      component.options.renderLatex !== false &&
-      this.#host.options.images() &&
-      Boolean(this.#host.tui.getCapabilities().images) &&
-      frame.formulas.size < 64
-    );
+    return component.options.renderLatex !== false && this.#drawnAs("rows") && frame.formulas.size < 64;
   }
 
   #formulaMarker(b: BlockRender, formula: Omit<Formula, "marker">): string[] | undefined {
@@ -418,9 +426,7 @@ export class FormulaRenderer {
     if (
       frame.context?.isStreaming &&
       frame.context.messageType !== "assistant-thinking" &&
-      component.options.renderLatex !== false &&
-      this.#host.options.images() &&
-      this.#host.tui.getCapabilities().images
+      component.options.renderLatex !== false
     )
       this.#host.options.warmMath?.();
   }
@@ -431,7 +437,7 @@ export class FormulaRenderer {
     const isMathFence = mathFence && codeFence(token.raw) === "closed";
     if (
       ((token.type === "latexBlock" && token.pending) || (mathFence && !isMathFence)) &&
-      (this.placeholderMath() || this.#nativeImageMath(b))
+      (this.#drawnAs("cells") || this.#nativeImageMath(b))
     )
       this.#warm(b.frame, component);
     const completeMath = token.type === "latexBlock" && !token.pending;

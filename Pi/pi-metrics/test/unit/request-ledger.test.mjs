@@ -4,14 +4,17 @@ import { RequestLedger } from "../../src/requests/request-ledger.ts";
 import { recordOf } from "../support/requests.mjs";
 
 const request = (id, ttftMs, message) =>
-  recordOf([[ttftMs, "text_delta", "text"], [ttftMs + 1000]], { id, reasoning: null, ...message });
+  recordOf([[ttftMs, "text_delta", "a"], [ttftMs + 500, "text_delta", "more-text"], [ttftMs + 1000]], {
+    id,
+    reasoning: null,
+    ...message,
+  });
 const run = (fields) => ({
-  runId: "run",
+  run: "run",
   state: "settled",
   ttftMs: 300,
   effectiveTps: 50,
-  toolWallMs: 400,
-  recordingComplete: true,
+  toolMs: 400,
   ...fields,
 });
 
@@ -30,7 +33,7 @@ test("the branch tells how long its requests took, those with a cached prompt ap
   );
   assert.deepEqual(
     [latency.coveredRequests, latency.totalRequests, latency.latestTtftMs, latency.tpotMs],
-    [21, 21, 300, 10],
+    [21, 21, 5000, 10],
   );
   assert.deepEqual(latency.wallSplit, { ttftMs: 26_000, streamMs: 21_000, compactionMs: 2000, toolMs: 400 });
 });
@@ -41,15 +44,27 @@ test("the rate of an activity is its own, or nobody's until its first request en
   assert.equal(ledger.live(undefined, undefined).effTps, 100, "that of the branch, without an activity");
   ledger.addRun(run());
   const measured = { ttftMs: 700, liveTps: 33 };
-  const started = run({ state: "running", effectiveTps: null, ttftMs: null, toolWallMs: 70 });
-  assert.deepEqual(ledger.live(measured, started), { activeTtftMs: 700, liveObsTps: 33, effTps: null });
+  const started = run({ state: "running", effectiveTps: null, ttftMs: null, toolMs: 70 });
+  assert.equal(ledger.live({ ttftMs: null, responseMs: 1234 }, started).waitingMs, 1234);
+  assert.deepEqual(ledger.live(measured, started), {
+    waitingMs: null,
+    activeTtftMs: 700,
+    liveObsTps: 33,
+    effTps: null,
+  });
   assert.deepEqual(ledger.live(undefined, { ...started, ttftMs: 250, effectiveTps: 44 }), {
-    activeTtftMs: 250,
+    waitingMs: null,
+    activeTtftMs: null,
     liveObsTps: null,
     effTps: 44,
   });
   assert.equal(ledger.latency(measured, started).wallSplit.toolMs, 470, "its tools take time already");
-  assert.deepEqual(ledger.live(undefined, undefined), { activeTtftMs: null, liveObsTps: null, effTps: 50 });
+  assert.deepEqual(ledger.live(undefined, undefined), {
+    waitingMs: null,
+    activeTtftMs: null,
+    liveObsTps: null,
+    effTps: 50,
+  });
 });
 
 test("an empty branch has no figures", () => {

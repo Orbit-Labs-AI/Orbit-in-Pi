@@ -1,9 +1,9 @@
 {
  "summary": {
   "requests": 5,
-  "measuredRequests": 5,
+  "measuredRequests": 3,
   "meanTtftMs": 900,
-  "outputTps": 76.25,
+  "outputTps": 76.666666667,
   "runCount": 2,
   "meanRunTtftMs": 750,
   "totals": {
@@ -57,15 +57,6 @@
   "cost": 0.0845,
   "equivalentCost": 0.0845
  },
- "translator": {
-  "attempts": 0,
-  "reported": 0,
-  "unreported": 0,
-  "totals": null,
-  "invalid": 0,
-  "duplicates": 0,
-  "conflicts": 0
- },
  "perModel": [
   {
    "provider": "fixture-plan",
@@ -73,17 +64,9 @@
    "requests": 2,
    "input": 8000,
    "output": 300,
-   "reasoning": 140,
    "cacheRead": 6000,
    "cacheWrite": 0,
    "costUsd": 0.0505,
-   "cacheMissExtraUsd": 0.024,
-   "rates": {
-    "input": 5,
-    "output": 15,
-    "cacheRead": 1,
-    "cacheWrite": 5
-   },
    "equivalentCost": 0.0505
   },
   {
@@ -92,17 +75,9 @@
    "requests": 3,
    "input": 5000,
    "output": 400,
-   "reasoning": 200,
    "cacheRead": 9000,
    "cacheWrite": 1000,
    "costUsd": 0.034,
-   "cacheMissExtraUsd": 0,
-   "rates": {
-    "input": 2,
-    "output": 10,
-    "cacheRead": 1,
-    "cacheWrite": 3
-   },
    "equivalentCost": 0.034
   }
  ],
@@ -116,8 +91,6 @@
   "wasteUsd": 0.024,
   "hitSteps": 3,
   "eligibleSteps": 4,
-  "lastCallAtMs": 946728023000,
-  "cacheTtlMs": 300000,
   "evictions": 0,
   "partialMisses": 0,
   "idleExpiries": 0,
@@ -126,8 +99,8 @@
  "latency": {
   "activeTtftMs": null,
   "liveObsTps": null,
-  "effTps": 76.25,
-  "latestTtftMs": 500,
+  "effTps": 65,
+  "latestTtftMs": 1000,
   "meanTtftMs": 900,
   "p50TtftMs": 1000,
   "p95TtftMs": 1500,
@@ -136,15 +109,16 @@
   "cachedAvgTtftMs": 1000,
   "uncachedAvgTtftMs": 750,
   "retainedEffTps": 65,
-  "tpotMs": 13.114754098,
-  "coveredRequests": 5,
+  "tpotMs": 13.043478261,
+  "coveredRequests": 3,
   "totalRequests": 5,
   "wallSplit": {
    "ttftMs": 4500,
    "streamMs": 8000,
    "compactionMs": 0,
    "toolMs": 3000
-  }
+  },
+  "waitingMs": null
  },
  "httpErrors": [],
  "turns": [
@@ -231,7 +205,7 @@
    0.007,
    500,
    1000,
-   50,
+   null,
    "cached",
    1,
    false
@@ -253,7 +227,7 @@
    0.016,
    1500,
    1000,
-   100,
+   null,
    "cached",
    0,
    false
@@ -348,7 +322,7 @@
    0,
    100,
    500,
-   50,
+   null,
    "cached",
    "orchard"
   ],
@@ -361,7 +335,7 @@
    0,
    100,
    1500,
-   100,
+   null,
    "cached",
    "orchard"
   ],
@@ -396,7 +370,6 @@
   [
    "model_switch",
    "Model → fixture-plan/meadow",
-   "info",
    3
   ]
  ],
@@ -443,9 +416,8 @@
     "main",
     1,
     0,
-    0,
     1,
-    8,
+    5,
     0.0845,
     true
    ]
@@ -467,10 +439,7 @@
   "reply-5",
   "meadow-run",
   "interrupted",
-  3,
-  0,
-  false,
-  null,
+  65,
   65
  ]
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { toChat, toViewer } from "../../src/pane/protocol.ts";
 import { createVisualPainter } from "../../src/pictures/visual-painter.ts";
 import { RenderedVisual } from "../../src/viewer/rendered-visual.ts";
 import { StillStage } from "../../src/viewer/stage-still.ts";
@@ -21,6 +22,7 @@ import {
 import { noisePng } from "../support/visual-fixtures.mjs";
 
 const AREA = { columns: 80, rows: 21 };
+const info = { title: "Picture", waiting: () => [], identity: () => assert.fail("not asked for until needed") };
 const SOURCE = Object.freeze({ kind: "mermaid", source: "graph TD; SYNTHETIC_SOURCE_NEVER_DISPLAY-->B" });
 const text = (rows) => rows.map(strip).join("\n");
 const keyOf = (request) => JSON.stringify(request);
@@ -83,7 +85,7 @@ function drawn(t, { painter, answer = ready } = {}) {
     },
     "Mermaid",
   );
-  const stage = new StillStage(host, visual);
+  const stage = new StillStage(host, visual, info);
   t.after(() => stage.dispose());
   return Object.assign(f, { stage, visual, render: (area = AREA) => stage.render(area) });
 }
@@ -233,12 +235,18 @@ test("a refused upload becomes that preview, without asking again and again", as
 });
 
 /** A 200×100 picture on a stage of 40×10 cells of 8×16 pixels. */
-async function scaled(t, png = noisePng(200, 100).toString("base64")) {
+async function scaled(t, png = noisePng(200, 100).toString("base64"), selection = info) {
   capabilities(t);
   const terminal = new Terminal();
   let changes = 0;
+  const quotes = [],
+    copies = [];
   const host = {
     tui,
+    chat: { quote: (reply, aside) => quotes.push({ type: "quote", quote: reply, aside }) },
+    copy: (text) => copies.push(text),
+    leave: () => {},
+    notice: assert.fail,
     theme: () => dark,
     changed() {
       changes++;
@@ -247,6 +255,7 @@ async function scaled(t, png = noisePng(200, 100).toString("base64")) {
   const stage = new StillStage(
     host,
     new TerminalPicture(host, { terminal }, { data: png, mimeType: "image/png" }, (size) => `${size} · plan.png`),
+    selection,
   );
   t.after(() => stage.dispose());
   assert.match(text(stage.render({ columns: 40, rows: 10 })), /Opening the picture/);
@@ -259,7 +268,7 @@ async function scaled(t, png = noisePng(200, 100).toString("base64")) {
     );
     return { ...values, row, column: rows[row].indexOf("\x1b"), height: rows.length };
   };
-  return { stage, terminal, place };
+  return { stage, terminal, place, quotes, copies };
 }
 
 test("the terminal crops and scales a picture that is sent only once", async (t) => {
@@ -287,6 +296,94 @@ test("the terminal crops and scales a picture that is sent only once", async (t)
   assert.equal(uploads(f.terminal.writes).length, 0);
 });
 
+test("picture regions are in original pixels, from a drag and two keyboard corners, even after zoom and pan", async (t) => {
+  const waiting = [];
+  const f = await scaled(t, undefined, {
+    title: "Plan.png",
+    item: "turn:3",
+    identity: () => "a".repeat(43),
+    waiting: () => waiting,
+    key: (action) => (action === "reply" ? "ctrl+shift+r" : "ctrl+shift+q"),
+  });
+  const { stage } = f;
+  const draw = () => stage.render({ columns: 40, rows: 10 });
+  const pointer = (type, x, y, alt = false) => stage.mouse(mouse({ type, button: "left", x, y, alt }));
+  f.place();
+  pointer("press", 5, 2, true);
+  pointer("drag", 14, 5);
+  const shown = draw();
+  assert.ok(shown.every((row) => tui.visibleWidth(row) <= 40));
+  assert.match(strip(shown[2]), /╭1─+╮/);
+  pointer("release", 14, 5);
+  stage.key("\x03");
+  assert.equal(
+    f.copies[0],
+    "Plan.png, upright picture, 200 by 100 pixels\nRegion in pixels from the top left: x=25, y=20, width=50, height=40.",
+  );
+  stage.key("\x1b");
+  stage.key("+");
+  stage.key("+");
+  stage.key("\x1b[C");
+  const place = f.place();
+  assert.deepEqual([place.x, place.y, place.w, place.h], [49, 18, 128, 64]);
+  stage.select();
+  draw();
+  pointer("press", 20, 2);
+  pointer("release", 29, 5);
+  stage.key("\x1b[114;6u");
+  const [sent] = f.quotes;
+  assert.equal(sent.aside, false);
+  assert.deepEqual(
+    sent.quote.passages.map((p) => p.text),
+    [
+      "Region in pixels from the top left: x=25, y=20, width=50, height=40.",
+      "Region in pixels from the top left: x=113, y=30, width=32, height=27.",
+    ],
+  );
+  assert.deepEqual(toChat(sent), sent);
+  const altered = structuredClone(sent);
+  altered.quote.passages[0].source.anchor = altered.quote.passages[0].source.anchor.replace('"x":25', '"x":290');
+  assert.equal(toChat(altered), undefined, "no invalid pathless region can enter the chat");
+  waiting.push({ ...sent.quote, id: 9, comment: "Why here?" });
+  assert.deepEqual(toViewer({ type: "marks", quotes: waiting }).quotes, waiting);
+  stage.key("0");
+  assert.match(text(draw()), /╭#9/);
+  pointer("press", 7, 3);
+  assert.equal(f.quotes.at(-1).quote.id, 9);
+  const row = draw()[3];
+  const corner = tui.visibleWidth(row.slice(0, row.indexOf("╭#9")));
+  assert.equal(corner, 22);
+  const before = f.quotes.length;
+  pointer("press", corner, 3);
+  assert.equal(f.quotes.length, before + 1, "the visible corner of a scaled region opens its reply");
+  const other = structuredClone(waiting[0]);
+  other.id = 10;
+  for (const { source } of other.passages) source.anchor = source.anchor.replace("turn:3", "turn:4");
+  waiting.push(other);
+  draw();
+  pointer("press", 7, 3);
+  assert.equal(
+    f.quotes.at(-1).quote.id,
+    9,
+    "a reply on an identical picture in a different answer does not take this click",
+  );
+  waiting.length = 0;
+  stage.revealRegion(sent.quote.passages[1].source.anchor);
+  assert.match(text(draw()), /╭1─/, "a click on the sent reply finds the region in a fitted picture");
+  const clear = stage.selectionBar(80);
+  clear.at(strip(clear.text).indexOf("Clear"))();
+  stage.key("\x1b");
+  stage.select();
+  draw();
+  pointer("move", 20, 5);
+  for (const key of [" ", "\x1b[C", "\x1b[C", "\x1b[B", " ", "\x1b[113;6u"]) stage.key(key);
+  assert.equal(f.quotes.at(-1).aside, true);
+  assert.equal(
+    f.quotes.at(-1).quote.passages[0].text,
+    "Region in pixels from the top left: x=100, y=50, width=15, height=20.",
+  );
+});
+
 test("a picture keeps its proportions on any screen, however wide or tall", async (t) => {
   const { stage } = await scaled(t, noisePng(200, 200).toString("base64"));
   for (const area of [
@@ -309,6 +406,7 @@ test("a picture that cannot be decoded says so", async (t) => {
     const stage = new StillStage(
       host,
       new TerminalPicture(host, { terminal }, { data, mimeType: "image/png" }, (size) => size),
+      info,
     );
     await until(() => text(stage.render(AREA)).includes("cannot be decoded"), "the failed decode is reported");
     assert.match(text(stage.render(AREA)), /cannot be decoded/);

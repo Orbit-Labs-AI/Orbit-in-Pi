@@ -1,5 +1,5 @@
 // Claude Code cannot import files outside its plugin, so this scanner must run without host APIs.
-export const LITERAL_RULES_VERSION = "literal-whitelist-v9";
+export const LITERAL_RULES_VERSION = "literal-whitelist-v10";
 const HAN = /\p{Script=Han}/u;
 const LATIN = /\p{Script=Latin}/u;
 const GLUED = /\p{Script=Han}\p{Script=Latin}|\p{Script=Latin}\p{Script=Han}/u;
@@ -157,7 +157,12 @@ function pathEnd(text, start) {
     );
   if (!prefix) return 0;
   const end = asciiRun(text, start, PATH_CHAR);
-  if (end <= start + prefix[0].length || !clearRightEdge(text, start, end)) return 0;
+  if (
+    end <= start + prefix[0].length ||
+    !clearRightEdge(text, start, end) ||
+    !/[A-Za-z0-9]/u.test(text.slice(start, end))
+  )
+    return 0;
   if (prefix[0] === "/" && start > 0 && HAN.test(text[start - 1]) && !/[\\/]/u.test(text.slice(start + 1, end)))
     return 0;
   return end;
@@ -172,7 +177,7 @@ const INSTRUCTION_LEAD =
   /^(?:请|麻烦|打开|查看|检查|阅读|修改|删除|更新|复制|移动|重命名|运行|访问|参考|比较|保留)(?=\p{Script=Han})/u;
 
 function boundedLiteral(token) {
-  if (/[：、]|\]\(/u.test(token)) return false;
+  if (!/[\p{L}\p{N}]/u.test(token) || /[：、]|\]\(/u.test(token)) return false;
   if (!/^[\p{L}\p{N}\p{M}._~+@%#=:\\/()（）【】[\]-]+$/u.test(token)) return false;
   // A word between paths may be an instruction, as in ./old.ts改为new.ts.
   if (/\.[A-Za-z][A-Za-z0-9]{0,9}\p{Script=Han}/u.test(token)) return false;
@@ -221,7 +226,8 @@ function tokenLiteralEnd(text, start) {
     break;
   }
   if (end < text.length && text[end] !== "." && !TOKEN_RIGHT.test(text[end])) return 0;
-  return boundedLiteral(text.slice(start, end)) ? end : 0;
+  const token = text.slice(start, end);
+  return boundedLiteral(token) ? end : 0;
 }
 
 function quotedPath(inner) {
@@ -363,7 +369,10 @@ function inlineLiteralEnd(text, start, references, ahead) {
   const closingQuote = { '"': '"', "'": "'", "“": "”", "‘": "’", "「": "」", "『": "』", "《": "》" }[ch];
   if (closingQuote && (start === 0 || !/[A-Za-z0-9_]/u.test(text[start - 1]))) {
     const close = ahead(closingQuote, start + 1);
-    if (close > start + 1 && sameLine(close) && quotedPath(text.slice(start + 1, close))) return close + 1;
+    if (close > start + 1 && sameLine(close)) {
+      const inner = text.slice(start + 1, close);
+      if (quotedPath(inner)) return close + 1;
+    }
   }
   return urlEnd(text, start) || emailEnd(text, start) || tokenLiteralEnd(text, start) || pathEnd(text, start);
 }
@@ -374,7 +383,8 @@ const commonHan = (code) => code >= 0x4e00 && code <= 0x9fff;
 const insideWord = (before, code) =>
   asciiWord(code) ? asciiWord(before) : commonHan(code) && (commonHan(before) || asciiWord(before));
 
-export function splitLiterals(text, { output = false, contextual, task = false } = {}) {
+/** `literalAt` lets the host name literals of its own: where one ends, and whether it is a `line` that keeps its place. */
+export function splitLiterals(text, { output = false, contextual, task = false, literalAt } = {}) {
   let parts = [];
   const references = new Set([...text.matchAll(/^ {0,3}\[([^\]\r\n]+)\]:/gmu)].map((m) => m[1].trim().toLowerCase()));
   const ahead = searchAhead(text);
@@ -386,14 +396,16 @@ export function splitLiterals(text, { output = false, contextual, task = false }
     }
     const lineStart = i === 0 || text[i - 1] === "\n";
     const blockEnd = lineStart ? lineLiteralEnd(text, i) : 0;
-    const end = blockEnd || inlineLiteralEnd(text, i, references, ahead);
+    const own = blockEnd ? undefined : literalAt?.(text, i);
+    const end = blockEnd || own?.end || inlineLiteralEnd(text, i, references, ahead);
     if (end > i) {
       if (plain < i) parts.push({ text: text.slice(plain, i), literal: false });
       const value = text.slice(i, end);
       parts.push({
         text: value,
         literal: true,
-        block: blockEnd > i && /^(?: {0,3}> ?)* {0,3}(?:`{3,}|~{3,})/u.test(value),
+        block: own?.line === true || (blockEnd > i && /^(?: {0,3}> ?)* {0,3}(?:`{3,}|~{3,})/u.test(value)),
+        ...(own?.line && { line: true }),
       });
       plain = i = end;
     } else i++;
@@ -420,9 +432,9 @@ export function proseText(text, options) {
 }
 
 // Only split prose; cutting inside a literal would expose part of it to the model.
-export function outputSegments(text, { task = false } = {}) {
-  const literals = splitLiterals(text, { output: true, task }),
-    cuts = new Set([0, text.length]);
+export function outputSegments(text, { task = false, spans } = {}) {
+  const literals = spans ?? splitLiterals(text, { output: true, task });
+  const cuts = new Set([0, text.length]);
   let offset = 0,
     residual = "";
   for (const part of literals) {
@@ -470,7 +482,20 @@ export function outputSegments(text, { task = false } = {}) {
   return segments;
 }
 
+export function inputSpans(text, options) {
+  if (!HAN.test(text)) return;
+  const spans = splitLiterals(text, options);
+  return spans.some((part) => !part.literal && HAN.test(part.text)) ? spans : undefined;
+}
+
+// Keep the literal boundaries used by the language check: masking needs exactly the same ones.
+export function analyzeOutput(text, { task = false } = {}) {
+  if (!LATIN.test(text)) return;
+  const spans = splitLiterals(text, { output: true, task });
+  const segments = outputSegments(text, { task, spans });
+  if (segments.some((part) => part.translate)) return { spans, segments };
+}
+
 export function needsTranslation(text, { output = false, task = false } = {}) {
-  if (!(output ? LATIN : HAN).test(text)) return false;
-  return output ? outputSegments(text, { task }).some((part) => part.translate) : HAN.test(proseText(text));
+  return Boolean(output ? analyzeOutput(text, { task }) : inputSpans(text));
 }

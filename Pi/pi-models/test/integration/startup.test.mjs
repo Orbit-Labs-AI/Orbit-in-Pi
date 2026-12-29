@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { recordingContext, recordingPi } from "../../../../scripts/pi/testkit/extension-api.mjs";
@@ -25,12 +25,25 @@ const installed = (was) => ({
 const CHECKS = { "pi-models/config.json": { update: { check: true } } };
 const [CLAUDE] = CHANNELS;
 
-function npm(t) {
-  const bin = tempDir(t);
-  const log = join(bin, "log");
-  writeFileSync(join(bin, "npm"), `#!/bin/sh\necho "$*" >> "${log}"\necho '"9.9.9"'\n`, { mode: 0o755 });
-  setEnv(t, { PATH: `${bin}${delimiter}${process.env.PATH}`, PI_OFFLINE: undefined });
-  return () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
+/** The start of an installation from npm, on its own or in Orbit in Pi: this checkout is a clone, which never asks npm. */
+function startOf(t, { exec, folder = `npm/node_modules/${IDENTITY.packageName}` }) {
+  setEnv(t, { PI_OFFLINE: undefined });
+  const agentDir = writeFiles(tempDir(t), CHECKS);
+  const { ctx, record, expire } = recordingContext(agentDir, { isProjectTrusted: () => true });
+  const ui = new SessionUi();
+  ui.attach(ctx);
+  const identity = { ...IDENTITY, root: join(agentDir, folder) };
+  return {
+    agentDir,
+    expire,
+    ui,
+    notices: record.notices,
+    async announce() {
+      const lifecycle = new PackageLifecycle(recordingPi({ exec }).pi, agentDir, identity);
+      const settings = openSettings(agentDir);
+      await announceStart({ lifecycle, settings, accounts: { notes: [] }, features: [] }, ui);
+    },
+  };
 }
 
 test("the first start says nothing and an update says where it came from; only a terminal session records it", async (t) => {
@@ -76,45 +89,71 @@ test("the start names accounts that moved, settings and accounts it ignored, and
 });
 
 test("with update.check on the start names a newer release and how to install it; off, npm is never asked", async (t) => {
-  const asked = npm(t);
-  const quiet = await startSession(t, {}, TERMINAL);
-  await until(() => existsSync(quiet.file("pi-models/state.json")), "the start");
-  assert.deepEqual(asked(), []);
-  const pi = await startSession(t, CHECKS, TERMINAL);
-  await until(() => pi.notices.length, "the hint");
-  assert.equal(
-    pi.notices[0].message,
-    `Pi Models 9.9.9 is available (installed ${version}). Update with: pi install npm:@orbit-labs-ai/pi-models@9.9.9`,
+  const asked = [];
+  const exec = async (_command, args) => (asked.push(args.join(" ")), { code: 0, stdout: '"9.9.9"' });
+  const quiet = startOf(t, { exec });
+  writeFiles(quiet.agentDir, { "pi-models/config.json": {} });
+  await quiet.announce();
+  assert.deepEqual([quiet.notices, asked], [[], []]);
+  const alone = startOf(t, { exec });
+  writeFiles(alone.agentDir, {
+    "settings.json": { packages: [`npm:${IDENTITY.packageName}`, "npm:neighbor@1.2.3"] },
+    [`npm/node_modules/${IDENTITY.packageName}/package.json`]: { name: IDENTITY.packageName, version },
+  });
+  await alone.announce();
+  assert.deepEqual(
+    alone.notices.map(({ message }) => message),
+    [`Pi Models 9.9.9 is available (installed ${version}). Update with: pi update npm:@orbit-labs-ai/pi-models`],
   );
-  assert.deepEqual(asked(), ["view @orbit-labs-ai/pi-models version --json"]);
-  assert.ok(readJson(pi.file("pi-models/state.json")).lastUpdateCheck, "the next check is a day away");
+  assert.deepEqual(asked, ["view @orbit-labs-ai/pi-models version --json"]);
+  assert.ok(readJson(join(alone.agentDir, "pi-models/state.json")).lastUpdateCheck, "the next check is a day away");
 });
 
-test("a session that ends while npm answers gets no hint, and nothing fails", async (t) => {
+for (const local of [false, true]) {
+  test(`the hint replaces an exact ${local ? "project" : "user"} pin even with an unpinned copy beside it`, async (t) => {
+    const name = IDENTITY.packageName;
+    const folder = `npm/node_modules/${name}`;
+    const exec = async () => ({ code: 0, stdout: '"9.9.9"' });
+    const pi = startOf(t, { exec, folder: local ? ".pi/" + folder : folder });
+    const plain = `npm:${name}`;
+    const pinned = { source: `${plain}@${version}`, extensions: ["index.ts"] };
+    writeFiles(pi.agentDir, {
+      "settings.json": { packages: [local ? plain : pinned] },
+      ".pi/settings.json": { packages: [local ? pinned : plain] },
+      [folder + "/package.json"]: { name, version },
+      [".pi/" + folder + "/package.json"]: { name, version },
+    });
+    await pi.announce();
+    const command = `pi install ${local ? "--local " : ""}${plain}@9.9.9`;
+    assert.ok(pi.notices[0].message.endsWith("Update with: " + command), pi.notices[0].message);
+  });
+}
+
+test("in Orbit in Pi the hint names the bundle, since installing Pi Models beside it would load it twice", async (t) => {
+  const bundle = "npm/node_modules/@orbit-labs-ai/orbit-in-pi";
+  const exec = async () => ({ code: 0, stdout: '"9.9.9"' });
+  const pi = startOf(t, { exec, folder: `${bundle}/Pi/pi-models` });
+  const manifest = { name: "@orbit-labs-ai/orbit-in-pi", version, pi: { extensions: ["./Pi/pi-models/index.ts"] } };
+  writeFiles(pi.agentDir, {
+    "settings.json": { packages: [`npm:${IDENTITY.packageName}@${version}`, `npm:${manifest.name}`] },
+    [`${bundle}/package.json`]: manifest,
+  });
+  await pi.announce();
+  const [{ message }] = pi.notices;
+  assert.match(message, /^Orbit in Pi 9\.9\.9 is available .* pi update npm:@orbit-labs-ai\/orbit-in-pi$/);
+});
+
+test("a session that ends while npm answers gets no hint, and nothing fails", { timeout: 10_000 }, async (t) => {
   const pending = Promise.withResolvers();
   const started = Promise.withResolvers();
-  const agentDir = writeFiles(tempDir(t), CHECKS);
-  setEnv(t, { PI_OFFLINE: undefined });
-  const { pi } = recordingPi({
-    exec: () => {
-      started.resolve();
-      return pending.promise;
-    },
-  });
-  const { ctx, record, expire } = recordingContext(agentDir);
-  const ui = new SessionUi();
-  ui.attach(ctx);
-  const lifecycle = new PackageLifecycle(pi, agentDir, IDENTITY);
-  const announcing = announceStart(
-    { lifecycle, settings: openSettings(agentDir), accounts: { notes: [] }, features: [] },
-    ui,
-  );
+  const pi = startOf(t, { exec: () => (started.resolve(), pending.promise) });
+  const announcing = pi.announce();
   await started.promise;
-  ui.detach();
-  expire();
+  pi.ui.detach();
+  pi.expire();
   pending.resolve({ code: 0, stdout: '"9.9.9"' });
   await announcing;
-  assert.deepEqual(record.notices, []);
+  assert.deepEqual(pi.notices, []);
 });
 
 const ASKED = Symbol.for("orbit.pi-models.uninstall-asked");

@@ -1,5 +1,5 @@
+import type { AgentObservationV2 } from "../kit/metrics/contract.ts";
 import type { SwarmStatus } from "../swarm/status.ts";
-import type { AgentObservationV2 } from "./contract.ts";
 import { stepObservation, type ObservationTarget } from "./observations.ts";
 import { StepCursors, type StepReading } from "./step-cursors.ts";
 
@@ -8,14 +8,14 @@ export class SwarmObservations {
   readonly #cursors = new StepCursors();
 
   collect(swarm: SwarmStatus, reader: StepReading, accountId: string, target: ObservationTarget): AgentObservationV2[] {
-    const { workers, members } = swarm;
-    const coordinator = members.find((member) => !workers.includes(member));
-    return workers.flatMap(({ name, conversationId, model }) => {
+    return swarm.workers.flatMap(({ name, conversationId, model, startedBy }) => {
+      // What subagents use is reported with the other conversations AGY starts.
+      if (startedBy) return [];
       const origin = {
         source: "antigravity-swarm",
         mode: "swarm" as const,
         agentId: name,
-        parentAgentId: coordinator?.name ?? "coordinator",
+        parentAgentId: swarm.coordinator.name,
         conversationId,
         provider: accountId,
         ...(model ? { model } : {}),

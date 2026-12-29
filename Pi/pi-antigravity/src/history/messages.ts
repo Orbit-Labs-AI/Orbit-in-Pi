@@ -20,6 +20,11 @@ export interface UserInput {
   readonly media: readonly MediaBlock[];
 }
 
+export interface PlacedInput extends UserInput {
+  /** Its place in the transcript. */
+  readonly index: number;
+}
+
 export interface ToolOutcome {
   readonly toolCallId: string;
   readonly toolName: string;
@@ -44,7 +49,7 @@ function inputOf({ content }: UserMessage): UserInput {
   };
 }
 
-const isEmpty = ({ text, images, media }: UserInput): boolean => !text && !images.length && !media.length;
+export const isEmpty = ({ text, images, media }: UserInput): boolean => !text && !images.length && !media.length;
 
 /** Text in a user message that the user did not write: a summary, a shell command's output, or what AGY has already. */
 export function isBacklogUserText(text: string): boolean {
@@ -52,6 +57,17 @@ export function isBacklogUserText(text: string): boolean {
   return (
     [COMPACTION, BRANCH_SUMMARY, BASH_RUN].some((form) => form.test(said)) || deliveredPrefixOf(said) !== undefined
   );
+}
+
+/** The transcript in which a steer that AGY did not take is what it was: a message of the user. */
+export function withLostSteers(messages: Transcript, fromIndex: number, isLost: (text: string) => boolean): Transcript {
+  return messages.map((message, index) => {
+    if (index < fromIndex || message.role !== "user" || typeof message.content === "string") return message;
+    const said = textOf(message.content).trimStart();
+    const text = said.slice(steerPrefixOf(said)?.length ?? said.length).trim();
+    if (!text || !isLost(text)) return message;
+    return { ...message, content: [{ type: "text", text }, ...message.content.filter(({ type }) => type !== "text")] };
+  });
 }
 
 /** Where the messages end that ask for something: updates of Pi's prompt and what AGY has already do not. */
@@ -108,11 +124,11 @@ export function trailingToolResults(
 }
 
 /** What the user said last: the messages after `afterIndex` back to a reply, a tool result or text of Pi's own. */
-export function trailingUserInputs(messages: Transcript, afterIndex = 0): { runStart: number; inputs: UserInput[] } {
+export function trailingUserInputs(messages: Transcript, afterIndex = 0): { runStart: number; inputs: PlacedInput[] } {
   const end = askEnd(messages);
   // An early release could remember more messages than there are; the prompt must not vanish behind that.
   const floor = Math.max(0, afterIndex >= messages.length ? end - 1 : afterIndex);
-  const inputs: UserInput[] = [];
+  const inputs: PlacedInput[] = [];
   let runStart = messages.length;
   for (let index = end - 1; index >= floor; index--) {
     const message = messages[index];
@@ -120,7 +136,7 @@ export function trailingUserInputs(messages: Transcript, afterIndex = 0): { runS
     if (message?.role !== "user" || isBacklogUserText(textOf(message.content))) break;
     runStart = index;
     const input = inputOf(message);
-    if (!isEmpty(input)) inputs.unshift(input);
+    if (!isEmpty(input)) inputs.unshift({ ...input, index });
   }
   return { runStart, inputs };
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
@@ -17,10 +18,11 @@ import { readJson, readLines, setEnv, tempDir, writeFiles } from "../../../../sc
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import antigravity from "../../src/extension.ts";
 import {
-  PI_METRICS_AGENT_EVENT_V2,
-  PI_METRICS_CAPABILITIES,
-  PI_METRICS_CAPABILITIES_CONTRACT,
-} from "../../src/metrics/contract.ts";
+  AGENT_EVENT_V2,
+  CAPABILITIES,
+  CAPABILITIES_CONTRACT,
+  CAPABILITIES_REQUEST,
+} from "../../src/kit/metrics/contract.ts";
 import { ACTIVITY_WIDGET_KEY } from "../../src/transcript/widget.ts";
 import { AgyData } from "./agy-data.mjs";
 import { MockAgy } from "./agy.mjs";
@@ -42,6 +44,7 @@ class Interface {
   dialogs = [];
   widgets = new Map();
   statuses = new Map();
+  editor = "";
   #keys = new Set();
 
   constructor(answers) {
@@ -58,8 +61,10 @@ class Interface {
       select: asked("select"),
       confirm: asked("confirm"),
       input: asked("input"),
-      custom: async () => undefined,
-      setWidget: (key, lines) => (lines ? this.widgets.set(key, lines) : this.widgets.delete(key)),
+      custom: answers.custom ?? ((factory) => this.#open(factory)),
+      setWidget: (key, content) => (content ? this.widgets.set(key, content) : this.widgets.delete(key)),
+      setEditorText: (text) => (this.editor = text),
+      getEditorText: () => this.editor,
       setStatus: (key, text) => (text ? this.statuses.set(key, text) : this.statuses.delete(key)),
       onTerminalInput: (handler) => {
         this.#keys.add(handler);
@@ -71,6 +76,25 @@ class Interface {
 
   press(data) {
     for (const handler of this.#keys) handler(data);
+  }
+
+  /** Notes what a panel says as it does a notice. `answers.panel` can use it; else the user leaves it at once. */
+  async #open(factory) {
+    const terminal = { columns: 100, rows: 200 };
+    const { promise, resolve } = Promise.withResolvers();
+    const tui = { terminal, requestRender: () => undefined };
+    const panel = await factory(tui, plainTheme, { matches: () => false }, resolve);
+    this.panel = {
+      rows: (columns = 100, rows = 200) => {
+        Object.assign(terminal, { columns, rows });
+        return panel.render(columns).map((row) => row.trimEnd());
+      },
+      press: (...keys) => keys.forEach((key) => panel.handleInput(key)),
+    };
+    this.notices.push({ message: this.panel.rows().join("\n"), level: "panel" });
+    await this.answers.panel?.(this.panel);
+    this.panel.press("\x1b");
+    return promise;
   }
 
   get text() {
@@ -193,7 +217,7 @@ export class PiWithAgy {
     });
     return session.bindExtensions({
       mode: this.mode,
-      ...(this.mode === "tui" ? { uiContext: this.ui.context } : {}),
+      ...(["tui", "rpc"].includes(this.mode) ? { uiContext: this.ui.context } : {}),
       onError: ({ event, error }) => this.errors.push(`${event}: ${error}`),
       commandContextActions: {
         waitForIdle: () => session.waitForIdle(),
@@ -288,20 +312,42 @@ export class PiWithAgy {
     return this.session.setModel(this.session.modelRuntime.getModel(provider, id.join("/")));
   }
 
-  /** Stands in for the plugin pi-metrics: announces what it takes, and returns what it gets from then on. */
+  /** Stands in for the plugin pi-metrics: says what it takes, now and when it is asked, and returns what it gets. */
   metrics() {
     const observed = [];
-    this.bus.emit(PI_METRICS_CAPABILITIES, {
-      contract: PI_METRICS_CAPABILITIES_CONTRACT,
-      observations: [PI_METRICS_AGENT_EVENT_V2],
-    });
-    this.bus.on(PI_METRICS_AGENT_EVENT_V2, (observation) => void observed.push(observation));
+    const announce = () =>
+      this.bus.emit(CAPABILITIES, {
+        contract: CAPABILITIES_CONTRACT,
+        observations: [AGENT_EVENT_V2],
+      });
+    announce();
+    this.bus.on(CAPABILITIES_REQUEST, announce);
+    this.bus.on(AGENT_EVENT_V2, (observation) => void observed.push(observation));
     return observed;
   }
 
-  /** What stands above the editor. */
+  /** What stands above the editor, in rows of 80 columns. */
   get widget() {
-    return this.ui.widgets.get(ACTIVITY_WIDGET_KEY) ?? [];
+    return this.#drawn(ACTIVITY_WIDGET_KEY);
+  }
+
+  /** The row below the input field that AGY's agents share with tasks and artifacts. */
+  get tray() {
+    return this.#drawn("orbit.tray.v1").join();
+  }
+
+  #drawn(key) {
+    const content = this.ui.widgets.get(key) ?? [];
+    if (Array.isArray(content)) return content;
+    const tui = {
+      terminal: { columns: 80, rows: 40 },
+      requestRender: () => undefined,
+      addInputListener: () => () => {},
+    };
+    const component = content(tui, plainTheme);
+    const rows = component.render(80).map((row) => stripVTControlCharacters(row).trim());
+    component.dispose?.();
+    return rows;
   }
 
   /** An answer of the other provider's model. */

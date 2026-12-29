@@ -1,4 +1,5 @@
-import { node, style, View } from "./view.mjs";
+import { layTables } from "./prose-tables.mjs";
+import { goToPlace, node, partOnTop, placeIn, style, View } from "./view.mjs";
 
 await style("article.css");
 
@@ -18,6 +19,7 @@ export class Article extends View {
       body.ariaLabel = title;
       paper.append(body);
     }
+    layTables(paper);
     this.root.append(paper);
     const visible = new Set();
     const observer = new IntersectionObserver(
@@ -55,6 +57,17 @@ export class Article extends View {
 
   goTo(i) {
     this.#sections[i - 1]?.body.scrollIntoView({ block: "start" });
+  }
+
+  get spot() {
+    const bodies = this.#sections.map(({ body }) => body);
+    const section = partOnTop(this.root, bodies);
+    return { layer: this.layer, section, ...placeIn(this.root, bodies[section]), scale: this.scale };
+  }
+
+  async goBack(spot) {
+    await super.goBack(spot);
+    await goToPlace(this.root, () => this.#sections[spot.section]?.body, spot);
   }
 
   *#words() {

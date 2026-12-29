@@ -1,17 +1,21 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Agents } from "../agents/agents.ts";
 import type { AgentRequests } from "../agents/observation-ledger.ts";
-import type { Delegation } from "../agents/stored-children.ts";
-import { agentRate, type AnyObservation } from "../contract/observation.ts";
+import type { ToolChild } from "../agents/tool-children.ts";
+import { agentRate } from "../contract/observation.ts";
+import type { MetricsEngine } from "../engine/engine.ts";
 import type { SessionMetrics } from "../engine/session-metrics.ts";
-import type { FooterState } from "../footer/footer-state.ts";
-import { modelName, performanceChips, statuses, tokenChips, usageChips } from "../footer/footer-values.ts";
-import { clean, formatRate, formatTime } from "../format.ts";
+import { footerState, type FooterState, type HostState } from "../footer/footer-state.ts";
+import { modelName, performance, statuses, contextShare } from "../footer/footer-values.ts";
+import { clean, formatRate, formatTime, formatHit } from "../format.ts";
+import { lazy } from "../kit/lazy.ts";
+import type { AnyObservation } from "../kit/metrics/contract.ts";
 import { quotaDetails } from "../quota/quota-text.ts";
-import type { TranslatorGroup, TranslatorLedger } from "../translator/translator-ledger.ts";
 import { isPlanPrice } from "../usage/billing.ts";
+import { formatCost } from "../usage/totals.ts";
+import type { Figure, Report } from "./reader.ts";
 
-export const NATIVE_NOTE =
+const NATIVE_NOTE =
   "Native totals update as Pi records usage, including child usage from top-level tool reports. The details break down that usage without counting it again.";
 export const OVERLAP_NOTE =
   "Unresolved overlap: child usage may already be in native costs. These children are not added to GRAND.";
@@ -27,26 +31,35 @@ function requestDetail(report: AnyObservation): string {
   ].join("\n");
 }
 
-function delegationDetails({ toolCallId, toolResultEntryId, mode, results }: Delegation): string[] {
-  return results.map((result) => {
-    const { slot, agent, model, exitCode, turns, input, output, cacheRead, cacheWrite, cost, costFromProvider } =
-      result;
-    const provider = model?.includes("/") ? model.split("/")[0] : undefined;
-    const note = !costFromProvider && isPlanPrice({ provider }) ? " API-eq" : "";
-    return [
-      `${toolCallId}[${slot}]`,
-      mode,
-      agent,
-      model ?? "?",
-      `exit ${exitCode ?? "?"}`,
-      `turns ${turns ?? "?"}`,
-      `IN ${input ?? "?"}`,
-      `OUT ${output ?? "?"}`,
-      `CACHE R ${cacheRead ?? "?"} W ${cacheWrite ?? "?"}`,
-      `COST ${cost === null ? "?" : `$${cost}${note}`}`,
-      `entry ${toolResultEntryId}`,
-    ].join(" · ");
-  });
+function childDetails(child: ToolChild): string {
+  const {
+    toolCallId,
+    slot,
+    label,
+    provider,
+    model,
+    exitCode,
+    turns,
+    status,
+    tokens,
+    costFromProvider,
+    toolResultEntryId,
+  } = child;
+  const { input, output, cacheRead, cacheWrite, cost } = tokens;
+  const equivalentCost = !costFromProvider && provider && isPlanPrice({ provider }) ? cost : 0;
+  return [
+    `${toolCallId}[${child.resultSlot ?? slot}]`,
+    status,
+    label,
+    [provider, model].filter(Boolean).join("/") || "?",
+    `exit ${exitCode ?? "?"}`,
+    `turns ${turns}`,
+    `IN ${input}`,
+    `OUT ${output}`,
+    `CACHE R ${cacheRead} W ${cacheWrite}`,
+    `COST ${cost || costFromProvider ? formatCost({ cost, equivalentCost }) : "?"}`,
+    toolResultEntryId ? `entry ${toolResultEntryId}` : "nested tool",
+  ].join(" · ");
 }
 
 function agentLine({ source, agentId, last, rate, covered, count, running }: AgentRequests): string {
@@ -55,7 +68,7 @@ function agentLine({ source, agentId, last, rate, covered, count, running }: Age
 }
 
 /** What other agents reported, apart from the totals and rates of Pi itself, which it is no part of. */
-export function agentDetails({ observations, delegations }: Agents): string[] {
+function agentDetails({ observations, tools }: Agents): string[] {
   const { agents, requests, rejected } = observations;
   return [
     "Other agents · active branch · opt-in request observations",
@@ -64,75 +77,97 @@ export function agentDetails({ observations, delegations }: Agents): string[] {
     ...(requests.length ? [] : ["No instrumented agent requests. Parent tool duration cannot supply child TTFT/TPS."]),
     "Subagent tool reports · breakdown only · usage only, no observed TTFT/TPS; no parent request coverage",
     "Native totals already include child usage from top-level tool reports. Details are never added again. Usage reported only in the details may be missing from native totals.",
-    ...delegations.flatMap(delegationDetails),
+    ...tools.children.filter((child) => child.toolName === "subagent").map(childDetails),
     `Rejected agent events since restore: ${rejected}. Pending history restores as interrupted.`,
   ];
 }
 
-function reported({ totals, reported: count }: Pick<TranslatorGroup, "totals" | "reported">): string {
-  if (!totals) return count ? "Reported totals unavailable (numeric range exceeded)." : "Usage unreported — not free.";
-  const { input, output, cacheRead, cacheWrite, cost } = totals;
-  return `IN ${input} · OUT ${output} · CACHE R ${cacheRead} W ${cacheWrite} · COST $${cost}`;
+const display = lazy(() => import("./reader.ts"), "tui");
+
+function figure(name: string, value: number | string): Figure {
+  return { name, value: String(value) };
 }
 
-function translatorLine(group: TranslatorGroup): string {
-  const { provider, model, direction, status, attempts, reported: count, unreported } = group;
-  return `${clean(provider)}/${clean(model)} · ${direction} · ${clean(status)} · attempts ${attempts} (${count} reported, ${unreported} unreported) · ${reported(group)}`;
-}
-
-export function translatorDetails({ summary, groups }: TranslatorLedger): string[] {
-  const { attempts, reported: count, unreported, invalid, duplicates, conflicts } = summary;
+/** The same figures in a reader and in a plain-text client. */
+export function footerDetails(state: FooterState, session: SessionMetrics): Report {
+  const { cwd, branch, name, unresolvedOverlap, totals, agentTotals, context, request } = state;
+  const { ttft, rate, qualifier, failure } = performance(state);
+  const fresh = context?.pending;
+  const estimates = context?.basis === "estimated";
   return [
-    "Translator reported usage · whole session (all branches) · separate from native totals",
-    ...(attempts
-      ? [
-          `Recorded attempts: ${attempts} · reported ${count} · unreported ${unreported}`,
-          `Reported subtotal only: ${reported(summary)}`,
-          ...groups.map(translatorLine),
-        ]
-      : [
-          "Unavailable — no valid receipts in this session. Reporting starts after a receipt-capable Translator upgrade; earlier usage is not backfilled.",
-        ]),
-    ...(invalid || duplicates || conflicts
-      ? [
-          `Ignored receipts: ${invalid} malformed · ${duplicates} duplicate · ${conflicts} conflicting request IDs (excluded).`,
-        ]
-      : []),
-    "Only receipts present in this session are counted; child translation may not reach the parent. No combined total is shown.",
-    "Unreported or missing usage is not free; reported zero costs are not proof of free requests. Legacy Translator outcome aggregates are ignored.",
-  ];
-}
-
-/** What `/metrics details` shows: everything of the footer, also what did not fit. */
-export function footerDetails(state: FooterState, theme: Theme, session: SessionMetrics): string {
-  const { cwd, branch, name, unresolvedOverlap } = state;
-  return [
+    {
+      title: "Performance",
+      facts: [
+        figure("TTFT", ttft),
+        figure("EFF TPS", formatRate(rate)),
+        ...(request?.liveTps ? [figure("OBS TPS", "≈" + formatRate(request.liveTps))] : []),
+      ],
+    },
+    ...(failure ? [failure] : []),
+    ...(qualifier ? [qualifier === "last" ? "Last measured rate." : "Rate so far."] : []),
+    "Model: " + modelName(state),
+    "",
+    {
+      title: "Context",
+      facts: [
+        figure("CTX", contextShare(state, 1)),
+        figure("Used", context?.tokens == null ? "?" : (estimates ? "≈" : "") + context.tokens),
+        ...(fresh ? [figure("Pending", "≈" + fresh)] : []),
+        figure("Window", context?.contextWindow ?? "?"),
+        figure("Cache HIT", formatHit(state.cacheHit)),
+      ],
+    },
+    ...(estimates || fresh ? ["≈ marks Pi’s estimate of text the provider has not counted yet."] : []),
+    "",
+    {
+      title: "Native usage",
+      facts: [
+        figure("↗ IN", totals.input),
+        figure("↙ OUT", totals.output),
+        figure("CACHE R", totals.cacheRead),
+        figure("CACHE W", totals.cacheWrite),
+        figure("COST", formatCost(totals)),
+        ...(agentTotals.cost ? [figure("Other agents", formatCost(agentTotals))] : []),
+      ],
+    },
+    "Whole session, all branches.",
+    ...(unresolvedOverlap ? [OVERLAP_NOTE] : []),
+    NATIVE_NOTE,
+    "",
     "Location",
     clean(cwd),
     `Branch: ${branch ? clean(branch) : "unavailable"}`,
     ...(name ? [`Session: ${clean(name)}`] : []),
-    "",
-    "Model",
-    modelName(state),
-    "",
-    "Performance · current activity",
-    ...performanceChips(state, theme).map(clean),
-    "",
-    "Native usage · whole session (all branches)",
-    ...tokenChips(state, theme).map(clean),
-    ...usageChips(state, theme).map(clean),
-    ...(unresolvedOverlap ? [OVERLAP_NOTE] : []),
-    "CTX and cache HIT follow the current branch; usage/cost are stored reported totals, not live stream estimates.",
-    "CTX counts what the provider reported: the last response's usage, or the running request's as it streams. +≈N is Pi's characters/4 estimate of messages the provider has not counted yet; ≈ marks a CTX that no response has counted.",
-    NATIVE_NOTE,
-    "",
-    ...quotaDetails(session.quota),
-    "",
-    ...translatorDetails(session.translator),
+    ...(session.quota.views.length ? ["", ...quotaDetails(session.quota)] : []),
     "",
     ...agentDetails(session.agents),
     "",
-    "Extension statuses · includes known idle states",
+    "Extension statuses",
     ...statuses(state).map(({ text, idle }) => text + (idle ? " (hidden when idle)" : "")),
-  ].join("\n");
+  ];
+}
+
+export function reportText(report: Report): string {
+  return report
+    .flatMap((section) =>
+      typeof section === "string"
+        ? [section]
+        : [section.title, ...section.facts.map(({ name, value }) => name + " " + value)],
+    )
+    .join("\n");
+}
+
+export async function showDetails(
+  engine: MetricsEngine,
+  ctx: ExtensionContext,
+  host: HostState | undefined,
+): Promise<void> {
+  engine.sync(ctx);
+  const state = footerState(engine, ctx, host ?? { branch: null, statuses: new Map(), collapsed: false });
+  const report = [
+    ...footerDetails(state, engine.session),
+    ...(host ? [] : ["Footer is disabled or replaced; Git branch and extension statuses are unavailable."]),
+  ];
+  if (ctx.mode !== "tui") return ctx.ui.notify(reportText(report), "info");
+  await (await display()).readReport(ctx.ui, report);
 }

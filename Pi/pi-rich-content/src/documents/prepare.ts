@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ownedFolder } from "../files/temporary.ts";
 import type { DocumentType } from "../files/types.ts";
+import { nodeProgram } from "../kit/programs.ts";
 import { formatBytes, plural } from "../kit/text.ts";
 import { MAX_COLORED } from "./color-limit.mjs";
 
@@ -59,7 +60,7 @@ async function picture(file: string) {
 
 /** A thread shares V8's fatal allocation failures with Pi. The parser gets its own process and no terminal. */
 async function parsed(file: string, task: string) {
-  const node = "bun" in process.versions ? "node" : process.execPath;
+  const node = nodeProgram();
   const program = fileURLToPath(new URL("./parse-worker.mjs", import.meta.url));
   let result: unknown;
   try {

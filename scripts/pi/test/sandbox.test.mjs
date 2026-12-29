@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
 import { readJson, setEnv, tempDir, writeFiles } from "../testkit/files.mjs";
+import { LoopbackModel } from "../testkit/model.mjs";
 import { PiSandbox } from "../testkit/sandbox.mjs";
 import { Terminal, TERMINAL_PLATFORM } from "../testkit/terminal.mjs";
 
@@ -27,6 +28,20 @@ function guarded(pi) {
   assert.match(options, /^--import=file:.*guard\.mjs$/);
   assert.doesNotMatch(options, /trace-warnings/);
 }
+
+test("the model receives a long Unicode prompt intact across HTTP chunks", async (t) => {
+  const model = await LoopbackModel.start(t);
+  // Shift the four-byte characters by a byte so a read boundary cannot always fall between them.
+  for (const prefix of ["", " "]) {
+    const prompt = prefix + "🌙".repeat(32 * 1024);
+    const response = await fetch(model.provider.baseUrl + "/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    });
+    await response.text();
+    assert.ok(model.requests.at(-1).prompt === prompt, "a character can straddle two chunks of the request");
+  }
+});
 
 test("the real JSON process stays guarded while the model receives its request", async (t) => {
   const pi = await probe(t);

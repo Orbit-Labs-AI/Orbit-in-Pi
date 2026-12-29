@@ -70,7 +70,9 @@ test("installed as a package it is set in the panel and removes itself without a
   ui.send("/notify");
   await ui.see(/Pi Notify settings[^]*Alert · When Pi waits[^]*on[^]*Alert · Kind[^]*banner[^]*Alert · Sound[^]*Glass/);
   ui.key("Down", "Enter");
-  await ui.see(/Alert · Kind[^\n]*dialog/, "the next kind");
+  await ui.see(/─ Kind ─[^]*›1 banner +now[^]*2 dialog/, "the kinds there are");
+  ui.key("2");
+  await ui.see(/› Alert · Kind +dialog/, "the chosen kind");
   ui.key("Escape");
   await ui.see((view) => !view.includes("Pi Notify settings"), "the panel closed");
   const data = join(sandbox.agentDir, "pi-notify");

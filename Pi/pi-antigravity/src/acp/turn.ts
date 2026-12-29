@@ -6,14 +6,23 @@ import { Timer, within } from "../system/timer.ts";
 import { redactSecrets } from "../text/redact.ts";
 import { ActivityQueue } from "./activity-queue.ts";
 import { isActiveStatus } from "./tool-calls.ts";
-import type { BridgeToolCall, SteerDeliveryResult, TurnActivity, TurnHandle, TurnOutcome } from "./turn-types.ts";
-import type { AcpContentBlock, AcpPromptUsage, AcpUpdateEvent } from "./types.ts";
+import type {
+  BridgeToolCall,
+  SteerDeliveryResult,
+  TurnActivity,
+  TurnHandle,
+  TurnOutcome,
+  TurnUpdate,
+} from "./turn-types.ts";
+import type { AcpContentBlock, AcpPromptUsage, Quiet } from "./types.ts";
 import { addAcpPromptUsage, endingOf } from "./usage.ts";
 
 const MINUTE_MS = 60_000;
 /** How long AGY may take to end a prompt that was called off: for a steer that replaces it, and for good. */
 const REPLACE_MS = 5_000;
 const CANCEL_MS = 1_500;
+/** A silence is counted in parts: after a sleep of the machine one long timer would be over at once. */
+const PARTS = 20;
 
 export interface TurnOptions {
   readonly id: string;
@@ -25,11 +34,16 @@ export interface TurnOptions {
   readonly inactivityMin: number;
   readonly steerMode: SteerMode;
   onDone?(): void;
+  /** When an agent AGY started last did something: while they work, AGY itself can be silent for long. */
+  agentsSeenAt?(): number;
+  /** The second half of the time that silence may last has begun; undefined once somebody is heard again. */
+  onQuiet?(quiet: Quiet | undefined): void;
 }
 
 interface TurnConnection {
   prompt(sessionId: string, blocks: AcpContentBlock[]): Promise<{ stopReason: string; usage?: AcpPromptUsage }>;
   cancel(sessionId: string): void;
+  check(): void;
 }
 
 const refused = (reason: string): SteerDeliveryResult => ({ delivered: false, via: "none", reason });
@@ -53,6 +67,7 @@ export class ActiveTurn implements TurnHandle {
   #settled = false;
   #cancelled = false;
   #replacing = false;
+  #isQuiet = false;
   #parked = 0;
   #pauses = 0;
   #prompts = 0;
@@ -100,7 +115,7 @@ export class ActiveTurn implements TurnHandle {
     return this.#queue.next(Math.max(0, ms));
   }
 
-  pushUpdate(event: AcpUpdateEvent): void {
+  pushUpdate(event: TurnUpdate): void {
     if (this.#settled) return;
     if (event.type === "tool_call" || event.type === "tool_call_update") this.#noteTool(event);
     this.#watch();
@@ -149,7 +164,9 @@ export class ActiveTurn implements TurnHandle {
       this.#replacing = false;
       this.#callOff();
     }
-    if (!(await within(CANCEL_MS, this.outcome))) this.#end("aborted", "cancelled");
+    if ((await within(CANCEL_MS, this.outcome)) || this.#settled) return;
+    this.#connection.check();
+    this.#end("aborted", "cancelled");
   }
 
   forceFail(reason: string): void {
@@ -196,7 +213,9 @@ export class ActiveTurn implements TurnHandle {
   }
 
   /** A tool of AGY's own that runs, such as a long build, is no stall; a call of Pi's tools parks instead. */
-  #noteTool({ toolCallId: id, status, isBridgeCall }: Extract<AcpUpdateEvent, { toolCallId: string }>): void {
+  #noteTool({ toolCallId: id, status, isBridgeCall, agentId }: Extract<TurnUpdate, { toolCallId: string }>): void {
+    // An agent's steps tell when its tool is done; not every end of one is handed on.
+    if (agentId) return;
     const isBridge = isBridgeCall || this.#bridgeCalls.has(id);
     const calls = isBridge ? this.#bridgeCalls : this.#runningTools;
     if (isActiveStatus(status)) calls.add(id);
@@ -206,16 +225,35 @@ export class ActiveTurn implements TurnHandle {
 
   #watch(): void {
     this.#stall.stop();
+    this.#tellQuiet(undefined);
     const { inactivityMin } = this.#options;
     const busy = this.#parked > 0 || this.#pauses > 0 || this.#runningTools.size > 0;
-    if (inactivityMin <= 0 || this.#settled || busy) return;
-    this.#stall.after(inactivityMin * MINUTE_MS, () =>
-      this.#giveUp("inactivity_timeout", `ACP turn timed out after ${Math.round(inactivityMin)}m of inactivity`),
-    );
+    if (inactivityMin > 0 && !this.#settled && !busy) this.#listen(inactivityMin * MINUTE_MS);
+  }
+
+  #listen(limitMs: number): void {
+    const since = Date.now();
+    let parts = 0;
+    this.#stall.every(limitMs / PARTS, () => {
+      if (++parts < PARTS / 2) return;
+      if ((this.#options.agentsSeenAt?.() ?? 0) > since) this.#watch();
+      else if (parts < PARTS) this.#tellQuiet({ quietMs: (parts / PARTS) * limitMs, limitMs });
+      else
+        this.#giveUp(
+          "inactivity_timeout",
+          `ACP turn timed out after ${Math.round(limitMs / MINUTE_MS)}m of inactivity`,
+        );
+    });
+  }
+
+  #tellQuiet(quiet: Quiet | undefined): void {
+    if (quiet || this.#isQuiet) this.#options.onQuiet?.(quiet);
+    this.#isQuiet = quiet !== undefined;
   }
 
   #giveUp(stopReason: string, error: string): void {
     this.#callOff();
+    this.#connection.check();
     this.#end("error", stopReason, error);
   }
 
@@ -227,6 +265,7 @@ export class ActiveTurn implements TurnHandle {
   #end(status: TurnOutcome["status"], stopReason: string, error?: string): void {
     if (this.#settled) return;
     this.#settled = true;
+    this.#tellQuiet(undefined);
     this.#stall.stop();
     this.#cap.stop();
     this.#options.signal?.removeEventListener("abort", this.#abort);

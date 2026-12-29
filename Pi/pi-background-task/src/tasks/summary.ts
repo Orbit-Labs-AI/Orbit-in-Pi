@@ -26,7 +26,13 @@ export interface TaskSummary {
   readonly reason?: string;
 }
 
-export function isTaskLine(value: unknown): value is Pick<TaskSummary, "taskId" | "name" | "status"> {
+/** A task in a saved transcript. Older ones say neither how it ended nor how long it took. */
+export type TaskLine = Pick<TaskSummary, "taskId" | "name" | "status"> & {
+  readonly exitCode?: unknown;
+  readonly durationMs?: unknown;
+};
+
+export function isTaskLine(value: unknown): value is TaskLine {
   return (
     isRecord(value) &&
     typeof value.taskId === "string" &&

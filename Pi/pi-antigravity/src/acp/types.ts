@@ -1,4 +1,5 @@
 import type { AcpProfile } from "../agy/types.ts";
+import type { Form, FormAnswer } from "./forms.ts";
 
 /** An AGY conversation, and the account and profile whose process has it. */
 export interface ConversationRef {
@@ -70,7 +71,9 @@ export interface AcpPermissionToolCall {
   kind?: string;
   args?: Record<string, unknown>;
   rawInput?: unknown;
+  hasAlternateInput?: true;
   content?: unknown[];
+  locations?: unknown[];
 }
 
 export interface AcpPermissionRequest {
@@ -81,6 +84,9 @@ export interface AcpPermissionRequest {
 }
 
 export interface AskQuestionItem {
+  source?: string;
+  /** The user has answered it in the turn already. */
+  handled?: true;
   question: string;
   options: string[];
   isMultiSelect?: boolean;
@@ -100,16 +106,19 @@ export interface AcpToolCall {
   status: string;
   title?: string;
   args: Record<string, unknown>;
+  output?: string;
   diffs?: AcpEditDiff[];
   mcpServer?: string;
   isBridgeCall?: true;
+  /** The conversation of the agent that makes the call, when it is not the one the news came for. */
+  agentId?: string;
+  askQuestions?: AskQuestionItem[];
 }
 
 export interface AcpToolCallUpdate extends Omit<Partial<AcpToolCall>, "type"> {
   type: "tool_call_update";
   toolCallId: string;
   status: string;
-  output?: string;
 }
 
 export type AcpUpdateEvent =
@@ -133,13 +142,31 @@ export interface AcpCapabilitiesSummary {
   autoReview?: boolean;
 }
 
+/** Nothing has come from AGY or its agents for so long that the turn will be ended. */
+export interface Quiet {
+  readonly quietMs: number;
+  readonly limitMs: number;
+}
+
+export interface DialogContext {
+  readonly source: string;
+  readonly signal: AbortSignal;
+}
+
 /** What AGY tells or asks outside of a turn's own stream. */
 export interface ConversationListener {
-  permission(request: AcpPermissionRequest): Promise<string | undefined>;
-  commands(conversation: ConversationRef, commands: AcpAvailableCommand[]): void;
+  readonly supportsForms: boolean;
+  owns(conversation: ConversationRef): boolean;
+  workerName(conversation: ConversationRef, workerId: string): string | undefined;
+  permission(request: AcpPermissionRequest, context: DialogContext): Promise<string | undefined>;
+  elicit(form: Form, context: DialogContext): Promise<FormAnswer>;
   /** AGY names a conversation after its first turn. */
   title(conversation: ConversationRef, title: string): void;
   contextWindow(conversation: ConversationRef, size: number): void;
   /** An update while no turn runs, such as a Swarm coordinator woken by its workers. */
   betweenTurns(conversation: ConversationRef, event: AcpUpdateEvent): void;
+  /** When an agent the conversation started last did something; 0 without any. */
+  agentsSeenAt(conversation: ConversationRef): number;
+  /** Its turn ends soon unless somebody is heard; undefined once that has happened. */
+  quiet(conversation: ConversationRef, quiet: Quiet | undefined): void;
 }

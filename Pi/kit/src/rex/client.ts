@@ -2,18 +2,21 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "../json.ts";
+import { isRecord, type JsonRecord } from "../json.ts";
 import {
   isSessionView,
   presentBlocks,
+  type PaneRole,
   type PaneSize,
   type Placement,
   type Resize,
   type SessionView,
 } from "./layout.ts";
-import { registry } from "./registry.ts";
+import { registry, type PaneMark } from "./registry.ts";
 
 const TIMEOUT_MS = 10_000;
+/** Pi closes its panes while Rex stops. A call without this would start a second server, which takes over the sessions. */
+const NO_SERVER = "--autostart=false";
 const TERMINAL = "com.superlogical.terminal.shell";
 /** On case-insensitive disks Rex.app/Contents/MacOS/rex is the GUI, not the CLI. */
 const MAC_CLI = join(
@@ -27,6 +30,8 @@ type Environment = Readonly<Record<string, string | undefined>>;
 /** A program in a pane of its own; the pane goes when the program ends. */
 export interface PaneProgram {
   readonly label: string;
+  readonly role?: PaneRole;
+  readonly mark?: PaneMark | undefined;
   readonly command: readonly string[];
   readonly cwd?: string;
   readonly env?: Readonly<Record<string, string | null>>;
@@ -51,6 +56,8 @@ function parsed(output: string, what: string): unknown {
 }
 
 const notInstalled = (text: string): boolean => /\bENOENT\b|command not found/i.test(text);
+const isGone = (error: unknown): boolean =>
+  error instanceof Error && /block target "[^"]*" not found/.test(error.message);
 
 export class RexClient {
   readonly block: string;
@@ -82,12 +89,13 @@ export class RexClient {
 
   /** Does Rex still recognize the block named by the environment? */
   async current(): Promise<boolean> {
-    try {
-      const who = parsed(await this.run(["whoami", "--json"]), "whoami");
-      return isRecord(who) && who.block_id === this.block;
-    } catch {
-      return false;
-    }
+    return (await this.#whoami())?.block_id === this.block;
+  }
+
+  /** Whether the server this Pi was started in has ended: none answers, or one that began after this Pi. */
+  async hasEnded(): Promise<boolean> {
+    const who = await this.#whoami();
+    return !who || Date.parse(String(who.started_at)) > performance.timeOrigin;
   }
 
   async run(args: readonly string[]): Promise<string> {
@@ -129,7 +137,8 @@ export class RexClient {
           flavor: TERMINAL,
           label,
           options: {
-            ...(inShell ? { interactive: true } : { shell: "none" }),
+            // Rex would start even a bare program through /usr/bin/login and a shell of its own.
+            ...(inShell ? { interactive: true } : { shell: "none", login: false }),
             command,
             ...(cwd ? { cwd } : {}),
             env,
@@ -156,8 +165,22 @@ export class RexClient {
     return this.#touch("focus", block);
   }
 
-  exists(block: string | undefined): Promise<boolean> {
-    return this.#touch("inspect", block);
+  /** A Rex that does not answer says nothing about the pane: only its word makes this false for one of ours. */
+  async exists(block: string | undefined): Promise<boolean> {
+    if (!this.owns(block)) return false;
+    return this.run(["block", "inspect", block]).then(
+      () => true,
+      (error: unknown) => !isGone(error),
+    );
+  }
+
+  async #whoami(): Promise<JsonRecord | undefined> {
+    try {
+      const who = parsed(await this.run(["whoami", "--json"]), "whoami");
+      return isRecord(who) ? who : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   async #touch(verb: string, block: string | undefined): Promise<boolean> {
@@ -170,7 +193,8 @@ export class RexClient {
 
   async #attempt(args: readonly string[]): Promise<{ output: string; error?: string; missing?: boolean }> {
     try {
-      const { code, stdout, stderr, killed } = await this.#exec(this.#binary, [...args], { timeout: this.#timeoutMs });
+      const options = { timeout: this.#timeoutMs };
+      const { code, stdout, stderr, killed } = await this.#exec(this.#binary, [NO_SERVER, ...args], options);
       if (code === 0 && !killed) return { output: stdout };
       const said = (stderr || stdout).trim();
       const error = killed ? "it did not answer" : said || `exit ${code}`;

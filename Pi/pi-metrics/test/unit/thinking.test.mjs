@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { cellWidth } from "../../src/kit/layout/cells.ts";
 import { ThinkingIndicator } from "../../src/thinking/thinking-indicator.ts";
 
 /** A clock and a Pi working indicator that records what it is told; `shown()` is its text, undefined for Pi's own. */
@@ -288,4 +289,21 @@ test("it hands the indicator back when stopped, switched off or left with a repl
     assert.equal(other.timers.size, 0, mode);
     t.mock.restoreAll();
   }
+});
+
+test("a word fits beside Pi's spinner and keeps its graphemes when a phone turns", (t) => {
+  const word = "推敲👩‍💻".repeat(11);
+  const original = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+  Object.defineProperty(process.stdout, "columns", { value: 32, writable: true, configurable: true });
+  t.after(() => {
+    if (original) Object.defineProperty(process.stdout, "columns", original);
+    else delete process.stdout.columns;
+  });
+  const s = stage(t, { words: [word] });
+  s.indicator.requestStarted(s.ctx);
+  assert.ok(cellWidth(s.shown()) <= 28);
+  assert.match(s.shown(), /^(?:推敲👩‍💻)*(?:推敲?)?…$/u);
+  process.stdout.columns = 112;
+  s.at(180);
+  assert.equal(s.shown(), word + "…");
 });

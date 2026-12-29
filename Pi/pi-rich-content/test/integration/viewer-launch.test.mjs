@@ -1,19 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { FakeRex } from "../../../../scripts/pi/testkit/rex.mjs";
 import { Terminal } from "../../../../scripts/pi/testkit/terminal.mjs";
-import { until } from "../../../../scripts/pi/testkit/wait.mjs";
-import { launch } from "../../src/pane/launch.ts";
+import { split } from "../../src/pane/launch.ts";
 import { REX } from "../support/pi.mjs";
 
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** A window of Rex with this many columns. As in the real one, the chat hears of its new width some time after a move. */
-async function inRex(t, columns, delay = 40) {
+async function inRex(t, columns) {
   const folder = tempDir(t);
   const state = join(folder, "rex.json");
   writeFileSync(join(folder, "rex"), `#!/bin/sh\nexec '${process.execPath}' '${REX}' "$@"\n`, { mode: 0o755 });
@@ -33,21 +28,11 @@ async function inRex(t, columns, delay = 40) {
     process.stdout.emit("resize");
   };
   resize();
-  const program = await launch({ driver: "Rex", focus: false }, join(folder, "v"));
+  const open = (stand, focus = false) =>
+    split({ driver: "Rex", focus, agentDir: folder, stand }, [process.execPath, "-e", "process.stdin.resume()"]);
+  let program = await open();
   resize();
-  const move = async (job) => {
-    const { picture } = rex();
-    void until(() => rex().picture !== picture, "the pane moves")
-      .then(() => pause(delay))
-      .then(() => resize())
-      .catch(() => undefined);
-    let seen;
-    await job(() => {
-      seen = rex().picture;
-    });
-    return seen;
-  };
-
+  let last;
   return {
     rex,
     resize,
@@ -66,9 +51,15 @@ async function inRex(t, columns, delay = 40) {
       writeFileSync(state, JSON.stringify({ ...rex().state, layout: { split }, focused: focused || viewer }));
       resize();
     },
-    /** What the layout was when the viewer heard of it. */
-    hide: () => move((tell) => program.hide(tell)),
-    show: (keyboard = true) => move((tell) => program.show(tell, keyboard)),
+    async hide() {
+      last = await program.position(true);
+      await program.close();
+      resize();
+    },
+    async show(keyboard = true, stand = { place: "pane", ...last.place }) {
+      program = await open(stand, keyboard && last.keyboard);
+      resize();
+    },
   };
 }
 
@@ -88,43 +79,33 @@ test("a Rex pane comes back at the side and with the width the user gave it", as
   }
   await f.hide();
   f.resize(80);
-  const { now } = performance;
-  t.mock.method(performance, "now", () => now.call(performance) + 1000);
   await f.show();
   assert.equal(f.rex().picture, "pi / Viewer", "a window that is narrow by now has no room beside the chat");
 });
 
-test("a Rex pane keeps its place when the presses are quicker than the chat learns of its size", async (t) => {
-  const f = await inRex(t, 160, 400);
-  assert.equal(f.rex().picture, "pi | Viewer");
-  const { shares } = f.rex();
-  for (let press = 0; press < 4; press++) {
-    await f.hide();
-    assert.equal(f.rex().picture, "pi");
-    await f.show();
-    assert.equal(f.rex().picture, "pi | Viewer");
-    assert.deepEqual(f.rex().shares, shares);
-  }
-});
-
-test("a Rex pane draws before it is seen, and learns that it is hidden only when it is", async (t) => {
+test("a page out of the dock is as wide as it was there, and leaves the chat its columns", async (t) => {
   const f = await inRex(t, 160);
-  assert.equal(await f.hide(), "pi", "it empties itself out of sight");
-  assert.equal(await f.show(), "pi", "it is asked for its picture before it is back");
+  for (const [share, expected] of [
+    [0.3, 0.3],
+    [0.8, 0.65],
+  ]) {
+    await f.hide();
+    await f.show(true, { place: "dock", full: false, share });
+    assert.deepEqual([f.rex().picture, f.rex().shares.Viewer], ["pi | Viewer", expected]);
+  }
 });
 
 test("a Rex pane that comes back has the keyboard only if it had it before and nobody is writing", async (t) => {
   const f = await inRex(t, 160);
-  const [viewer] = f.rex().panes;
   for (const [had, free, has] of [
-    [viewer, true, viewer],
-    [viewer, false, FakeRex.PI],
-    [FakeRex.PI, true, FakeRex.PI],
+    [true, true, true],
+    [true, false, false],
+    [false, true, false],
   ]) {
-    f.place("right", 0.4, had);
+    f.place("right", 0.4, had ? f.rex().panes[0] : FakeRex.PI);
     await f.hide();
     await f.show(free);
-    assert.equal(f.rex().state.focused, has);
+    assert.equal(f.rex().state.focused, has ? f.rex().panes[0] : FakeRex.PI);
   }
 });
 
@@ -136,16 +117,15 @@ test("tmux puts a pane back at its side, with its size and the keyboard it had, 
   tmux("set-option", "-g", "allow-passthrough", "on");
   const chat = tmux("display-message", "-p", "#{pane_id}");
   setEnv(t, { TMUX: tmux("display-message", "-p", "#{socket_path},#{pid},0"), TMUX_PANE: chat });
-  const server = createServer(() => {}).listen(join(folder, "v"));
-  t.after(() => server.close());
-  const program = await launch({ driver: "tmux", focus: false }, join(folder, "v"));
+  const open = (stand, focus = false) => split({ driver: "tmux", focus, stand, agentDir: folder }, command);
+  let program = await open();
   const panes = () =>
     Object.fromEntries(
       tmux("list-panes", "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active}")
         .split("\n")
         .map((line) => [line.split(" ")[0] === chat ? "chat" : "viewer", line.split(" ").slice(1).join(" ")]),
     );
-  const viewer = tmux("list-panes", "-F", "#{pane_id}").split("\n").at(-1);
+  let viewer = tmux("list-panes", "-F", "#{pane_id}").split("\n").at(-1);
   assert.deepEqual(panes(), { chat: "0 0 99 50 1", viewer: "100 0 100 50 0" });
   const windows = () => tmux("display-message", "-p", "#{session_windows}");
   /** The user moves the viewer. */
@@ -154,11 +134,14 @@ test("tmux puts a pane back at its side, with its size and the keyboard it had, 
     tmux("join-pane", ...more, where, "-l", size, "-s", viewer, "-t", chat);
   };
   const again = async (free = true) => {
-    const seen = [];
-    await program.hide(() => seen.push(windows()));
+    const last = await program.position(true);
+    await program.close();
     assert.deepEqual(Object.keys(panes()), ["chat"]);
-    await program.show(() => seen.push(windows()), free);
-    assert.deepEqual(seen, ["2", "1"], "tmux drops the pictures of a hidden pane, so it draws when it is back");
+    assert.equal(windows(), "1");
+    program = await open(last.place, last.keyboard && free);
+    viewer = tmux("list-panes", "-F", "#{pane_id}")
+      .split("\n")
+      .find((id) => id !== chat);
   };
   for (const [where, size, is] of [
     ["-h", "70", { chat: "0 0 129 50 1", viewer: "130 0 70 50 0" }],

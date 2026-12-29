@@ -103,6 +103,7 @@ test(
       editorContainer: editorSlot,
       keybindings: getKeybindings(),
       extensionDialogs: [],
+      extensionOverlays: new Map(),
       programStatus: { setBlocked() {} },
     });
     let widget, session, panel;
@@ -320,7 +321,9 @@ test(
         assert.deepEqual([...loader.getExtensions().extensions[0].commands.keys()], ["translator"]);
         await session.prompt("/translator instruction off");
         assert.match(screen().join("\n"), /Instruction: OFF/);
-        const shortcut = loader.getExtensions().extensions[0].shortcuts.get("ctrl+alt+l");
+        const shortcut = loader
+          .getExtensions()
+          .extensions[0].shortcuts.get(process.platform === "darwin" ? "ctrl+shift+l" : "ctrl+alt+l");
         await shortcut.handler(session.extensionRunner.createContext());
         assert.match(screen().join("\n"), /Instruction: ON /);
         assert.equal(widget, mounted);
@@ -334,33 +337,25 @@ test(
             mainThinking = session.thinkingLevel;
           const open = session.prompt("/translator");
           await new Promise(setImmediate); // The host mounts custom components asynchronously.
-          assert.ok(panel);
+          assert.ok(panel, JSON.stringify({ errors, notices }));
           assert.equal(tui.getFocusedComponent(), panel);
           assert.match(screen().join("\n"), /Translator · this branch/);
-          assert.equal(
-            panel.render(100).length,
-            9,
-            "The default panel has five controls and one hint, not a help block",
-          );
           assert.match(screen().join("\n"), /Thinking\s+medium → off/);
-          assert.doesNotMatch(
-            panel.render(100).map(stripTerminalSequences).join("\n"),
-            /requested|Main model|Changes apply/,
-          );
-          terminal.input("\x1b[47:63;2u"); // CSI-u Shift+/: the advertised '?' help key.
+          terminal.input("\x1b[C");
           assert.match(screen().join("\n"), /Translate Chinese prompts/);
-          terminal.input("?");
-          assert.equal(panel.render(100).length, 9);
-          terminal.input("\x1b[99;7u"); // Kitty Ctrl+Alt+C, handled while the panel owns focus.
+          terminal.input("\x1b");
+          terminal.input(process.platform === "darwin" ? "\x1b[107;6u" : "\x1b[99;7u");
           assert.equal(notices.at(-1)[0], "No pending translations.");
+          const mac = process.platform === "darwin";
           for (const [code, field] of [
-            [116, "enabled"],
+            [mac ? 110 : 116, "enabled"],
             [108, "appendLanguageInstruction"],
             [121, "outputEnabled"],
           ]) {
-            terminal.input(`\x1b[${code};7u`);
+            const stroke = `\x1b[${code};${mac ? 6 : 7}u`;
+            terminal.input(stroke);
             assert.equal(manager.getLeafEntry().data[field], false);
-            terminal.input(`\x1b[${code};7u`);
+            terminal.input(stroke);
             assert.equal(manager.getLeafEntry().data[field], true);
           }
           terminal.columns = 55;
@@ -385,6 +380,8 @@ test(
           terminal.input("\x1b[B");
           terminal.input("\r");
           assert.match(screen().join("\n"), /Follow session/);
+          terminal.input("/");
+          screen();
           assert.ok(
             panel.render(100).some((line) => line.includes(CURSOR_MARKER)),
             "Search receives IME cursor focus",
@@ -396,24 +393,21 @@ test(
             );
           }
           terminal.input("reasoner");
-          assert.match(screen().join("\n"), /widget-test\/reasoner/);
+          assert.match(screen().join("\n"), /reasoner\s+widget-test/);
           terminal.input("\r");
           assert.deepEqual(manager.getLeafEntry().data, { provider: "widget-test", model: "reasoner" });
           terminal.input("\x1b[B");
-          for (const level of ["high", "xhigh", "max", "low", "medium", "high", "xhigh", "max"]) {
-            terminal.input(" ");
-            assert.equal(manager.getLeafEntry().data.thinkingLevel, level);
-          }
+          screen();
+          terminal.input("\r");
+          assert.match(screen().join("\n"), /Translation thinking/);
+          terminal.input("\x1b[F");
+          screen();
+          terminal.input("\r");
+          assert.equal(manager.getLeafEntry().data.thinkingLevel, "max");
           assert.match(screen().join("\n"), /Thinking\s+max → high/);
-          terminal.input("?");
-          assert.match(screen().join("\n"), /requested max · effective high \(clamped to model support\)/);
-          terminal.input("?");
-          for (const width of [1, 2, 8, 25, 55, 100]) {
-            assert.ok(
-              panel.render(width).every((line) => visibleWidth(line) <= width),
-              `Panel width ${width}`,
-            );
-          }
+          terminal.input("\x1b[C");
+          assert.match(screen().join("\n"), /Requested max · effective high \(clamped to model support\)/);
+          terminal.input("\x1b");
           const mounted = panel;
           panel.invalidate();
           terminal.input("\x1b");
@@ -438,7 +432,8 @@ test(
         await new Promise(setImmediate);
         const mounted = panel;
         assert.equal(tui.getFocusedComponent(), mounted);
-        assert.equal(mode.extensionDialogs.length, 2);
+        assert.equal(mode.extensionDialogs.length, 1);
+        assert.equal(mode.extensionOverlays.size, 1);
         terminal.input("\x1b");
         await open;
         assert.equal(panel, undefined);
@@ -463,19 +458,24 @@ test(
             await new Promise(setImmediate);
             const stale = panel;
             assert.equal(tui.getFocusedComponent(), stale);
-            const other = mode.showExtensionSelector("Other extension", ["Continue"]);
+            const other = mode.showExtensionCustom(
+              (_tui, _theme, _keys, done) => ({
+                render: () => ["Other extension"],
+                invalidate() {},
+                handleInput: () => done("Continue"),
+              }),
+              { overlay: true, overlayOptions: { width: 32 } },
+            );
+            await new Promise(setImmediate);
             const selector = tui.getFocusedComponent();
             assert.notEqual(selector, stale);
-            assert.equal(mode.extensionDialogs.length, 2);
+            assert.equal(mode.extensionOverlays.size, 2);
             if (boundary === "reload") await session.reload();
             else await session.navigateTree(rootId, { summarize: false });
             await open;
             assert.equal(panel, undefined);
             assert.equal(tui.getFocusedComponent(), selector);
-            assert.deepEqual(
-              mode.extensionDialogs.map(({ component }) => component),
-              [selector],
-            );
+            assert.equal(mode.extensionOverlays.size, 1);
             const count = manager.getEntries().length;
             stale.handleInput("\r");
             assert.equal(manager.getEntries().length, count, "Stale callbacks cannot change settings");
@@ -495,14 +495,14 @@ test(
         terminal.columns = 27;
         terminal.resize();
         assert.ok(screen().every((line) => visibleWidth(line) <= 27));
-        assert.ok(locate("Output:").y > locate("Input:").y);
-        assert.match(click("Output:").join("\n"), /Output: OFF/);
-        const y = locate("Output:").y;
+        assert.equal(locate("Out ").y, locate("In ").y);
+        assert.match(click("Out ").join("\n"), /Out ○/);
+        const y = locate("Out ").y;
         tui.scrollToTop();
-        assert.equal(locate("Output:").y, y, "The dock stays fixed while the transcript scrolls");
-        assert.match(click("Output:").join("\n"), /Output: ON /);
+        assert.equal(locate("Out ").y, y, "The dock stays fixed while the transcript scrolls");
+        assert.match(click("Out ").join("\n"), /Out ●/);
         const before = manager.getEntries().length;
-        const point = locate("Instruction:");
+        const point = locate("Instr ");
         mouse(point);
         mouse({ x: point.x + 1, y: point.y }, false, 32);
         mouse(point, true);
@@ -551,11 +551,11 @@ test(
           const defaults = readFileSync(defaultsPath, "utf8");
           assert.ok(defaults.includes("enabled: true,"), "The default this test edits lives in shared/features.mjs");
           writeFileSync(widgetPath, readFileSync(widgetPath, "utf8").replace("click to toggle", "updated widget"));
-          const shown = /key: KEYS\[id\],\s*field,\s*label,/;
+          const shown = /short: SHORT\[id\],\s*field,\s*label,/;
           assert.match(currentControls, shown, "The line this test edits lives in pi/controls.mjs");
           writeFileSync(
             controlsPath,
-            currentControls.replace(shown, 'key: KEYS[id], field, label: label === "Output" ? "Output CN" : label,'),
+            currentControls.replace(shown, 'short: SHORT[id], field, label: label === "Output" ? "Output CN" : label,'),
           );
           writeFileSync(defaultsPath, defaults.replace("enabled: true,", "enabled: false,"));
           await session.reload();

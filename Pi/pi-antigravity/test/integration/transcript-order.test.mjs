@@ -13,7 +13,7 @@ async function beside(pi, sessionId = pi.sessionId) {
   assert.equal(reply.stopReason, "stop", reply.errorMessage);
 }
 
-test("a one-off request keeps its newest cards for its own session, not the one on screen", async (t) => {
+test("a one-off request keeps its newest cards for its own session, not the one on screen, and says how many it left out", async (t) => {
   const updates = Array.from({ length: 210 }, (_, index) => ({ sessionUpdate: "note-" + index }));
   const pi = await PiWithAgy.start(t, {
     scenario: { prompts: [{ match: "summary", updates: [...updates, says("Done.")] }] },
@@ -27,8 +27,10 @@ test("a one-off request keeps its newest cards for its own session, not the one 
   assert.deepEqual(pi.events, []);
   await pi.runtime.switchSession(file);
   await pi.ask("back again");
+  const [left, ...kept] = pi.events;
+  assert.match(left.text, /^The first 10 steps of this turn/);
   assert.deepEqual(
-    pi.events.map(({ name }) => name),
+    kept.map(({ name }) => name),
     updates.slice(-200).map(({ sessionUpdate }) => sessionUpdate),
   );
 });
@@ -57,6 +59,24 @@ test("a compaction includes pending edits in their original order, once per call
     ["tool_call", "plan"],
   );
   assert.equal(pi.events[0].status, "completed");
+});
+
+test("a call AGY announced and then never made leaves no card, and nothing above the editor", async (t) => {
+  const edit = { type: "diff", path: "/work/plan.md", newText: "done" };
+  const never = { rawOutput: { error: "Tool was approved but never executed" } };
+  const updates = [
+    callsOwnTool("edit", "pending", { name: "edit_file", content: [edit] }),
+    callsOwnTool("run", "completed"),
+    toolUpdate("edit", "failed", never),
+    says("Done."),
+  ];
+  const pi = await PiWithAgy.start(t, { scenario: { prompts: [{ updates }] } });
+  await pi.ask("go");
+  assert.deepEqual(
+    pi.events.map(({ name }) => name),
+    ["run_command"],
+  );
+  assert.deepEqual(pi.widget, []);
 });
 
 test("a side question reports only the new steps of its fork, once, to the session that asked", async (t) => {
@@ -89,9 +109,9 @@ test("a side question reports only the new steps of its fork, once, to the sessi
 test("opening an older transcript draws the Swarm call without an empty roster beside it", () => {
   const host = recordingPi();
   registerRenderers(host.pi);
-  const draw = (data) =>
-    host.renderers.get("orbit-agy-event")({ data }, { expanded: false }, plainTheme).render(80).join("").trim();
+  const card = (data) => host.renderers.get("orbit-agy-event")({ data }, { expanded: false }, plainTheme);
   const tool = { name: "swarm", args: { action: "add", name: "reader" } };
-  assert.equal(draw({ kind: "swarm_activity", ...tool }), "");
-  assert.equal(draw({ kind: "tool_call", ...tool, status: "completed" }), "✓ 🐝 swarm add reader");
+  assert.equal(card({ kind: "swarm_activity", ...tool }), undefined, "not even a blank row");
+  const [row] = card({ kind: "tool_call", ...tool, status: "completed" }).render(80);
+  assert.equal(row.trim(), "✓ AGY  swarm add reader");
 });

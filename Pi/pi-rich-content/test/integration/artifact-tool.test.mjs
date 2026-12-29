@@ -10,10 +10,11 @@ import { richSession } from "../support/session.mjs";
 
 const { theme } = await import(sdkFile("modes/interactive/theme/theme.js").href);
 
-/** The tool with a viewer that reports what the test sets. */
+/** The tool with a viewer that reports what the test sets, in a session that keeps its results as Pi does. */
 function fixture(t, report = {}) {
   const agentDir = folder(t),
-    shown = [];
+    shown = [],
+    branch = [];
   const tool = artifactTool({
     agentDir,
     pictures: () => true,
@@ -35,13 +36,19 @@ function fixture(t, report = {}) {
   const context = (input = ["text", "image"]) => ({
     cwd: agentDir,
     model: { input },
-    sessionManager: { getSessionId: () => "session-1" },
+    sessionManager: { getSessionId: () => "session-1", getBranch: () => branch },
   });
   return {
     agentDir,
     tool,
     shown,
-    run: (params, ctx = context()) => tool.execute("call", params, undefined, undefined, ctx),
+    branch,
+    async run(params, ctx = context()) {
+      const result = await tool.execute("call", params, undefined, undefined, ctx);
+      const message = { role: "toolResult", toolCallId: "call", toolName: "artifact", ...result };
+      branch.push({ type: "message", id: String(branch.length), message });
+      return result;
+    },
     context,
   };
 }
@@ -122,6 +129,40 @@ test("a page without a title is named after its own, and one that has none repla
   assert.match(readFileSync(f.shown[3].file, "utf8"), /<canvas id=a>/, "the first is still there");
 });
 
+test("titles that share a file name keep pages of their own, and each still replaces its own", async (t) => {
+  const f = fixture(t);
+  const page = async (title, html) => (await f.run({ title, html })).details.path;
+  const long = "The same sixty letters in front ".repeat(3);
+  const titles = ["Q1?", "Q1!", "q1", `${long}one`, `${long}two`, "???", "!!!", "Artifact"];
+  const files = new Map();
+  for (const title of titles) files.set(title, await page(title, `<p>${title} first`));
+  assert.equal(new Set(files.values()).size, titles.length);
+  assert.deepEqual(
+    ["Q1?", "Q1!", "q1"].map((title) => basename(files.get(title))),
+    ["q1.html", "q1-2.html", "q1-3.html"],
+  );
+  for (const title of titles) {
+    assert.ok(readFileSync(files.get(title), "utf8").includes(`<p>${title} first`), title);
+    assert.equal(await page(title, `<p>${title} again`), files.get(title));
+  }
+});
+
+test("a page of another branch, or one the user knows from a fork, is not written over", async (t) => {
+  const f = fixture(t);
+  const { details: first } = await f.run({ title: "Plans", html: "<p>Branch A" });
+  const [entry] = f.branch.splice(0);
+  const { details: second } = await f.run({ title: "Plans", html: "<p>Branch B" });
+  assert.match(readFileSync(first.path, "utf8"), /Branch A/);
+  assert.match(readFileSync(second.path, "utf8"), /Branch B/);
+  // What a session says of a file is no permission to write there.
+  const outside = join(f.agentDir, "plans.html");
+  writeFileSync(outside, "<p>Not ours");
+  entry.message.details = { ...first, path: outside };
+  f.branch.splice(0, 1, entry);
+  await f.run({ title: "Plans", html: "<p>Branch C" });
+  assert.equal(readFileSync(outside, "utf8"), "<p>Not ours");
+});
+
 test("a cancelled tool call neither replaces an existing artifact nor opens it", async (t) => {
   const f = fixture(t);
   const { details } = await f.run({ title: "Board", html: "<p>Original</p>" });
@@ -142,7 +183,8 @@ test("stopping the turn does not wait for a page that is still loading", async (
     opening: () => "",
     present: () => new Promise(() => {}),
   });
-  const context = { cwd: agentDir, model: { input: ["text"] }, sessionManager: { getSessionId: () => "s" } };
+  const sessionManager = { getSessionId: () => "s", getBranch: () => [] };
+  const context = { cwd: agentDir, model: { input: ["text"] }, sessionManager };
   const run = tool.execute("call", { title: "Page", html: "<p>" }, stop.signal, undefined, context);
   setTimeout(() => stop.abort(), 20);
   await assert.rejects(run, /aborted/);
@@ -180,7 +222,8 @@ test("the transcript shows progress while the page is written, then its file or 
   sdk.initTheme("dark", false);
   const f = fixture(t);
   const draw = (component, width = 100) => component.render(width).map(strip).join("\n");
-  const call = (args) => draw(f.tool.renderCall(args, theme, { argsComplete: false }));
+  const call = (args, isPartial = true) => draw(f.tool.renderCall(args, theme, { argsComplete: false, isPartial }));
+  assert.match(call({ title: "Board", html: "complete" }, false), /^artifact Board\s*$/, "a resumed tool result");
   assert.match(call({ title: "Board", html: "x".repeat(4096) }), /^artifact Board writing… 4 KB/);
   assert.match(
     draw(f.tool.renderCall({ title: "Board", html: "x" }, theme, { argsComplete: true })),
@@ -195,6 +238,15 @@ test("the transcript shows progress while the page is written, then its file or 
     result({ ...details, problems: ["TypeError: a", "TypeError: b"] }),
     /2 problems in the page: TypeError: a/,
   );
+  const missing = fixture(t, {
+    place: { unavailable: "The viewer needs Node.js on PATH." },
+    size: undefined,
+    picture: undefined,
+  });
+  const saved = await missing.run({ title: "Report", html: "ready" });
+  assert.match(saved.content[0].text, /Node\.js on PATH.*outside Pi/);
+  assert.match(result(saved.details), /report\.html.*\nThe viewer needs Node\.js on PATH/);
+  assert.doesNotMatch(result(saved.details), /toggles/);
   assert.match(result(details, { expanded: true }), /the whole report/);
   assert.match(result(undefined), /the whole report/, "an error is shown as it is");
   // Sessions of 0.0.30 hold what a page said unfiltered, and a model or a cloned folder may choose any name.
@@ -206,6 +258,7 @@ test("the transcript shows progress while the page is written, then its file or 
         .replace(/\x1b\[[\d;]*m|\x1b\]8;[^\x1b]*\x1b\\/g, "");
   const stored = { title: "Board", path: `/tmp/a${evil}.html`, bytes: 1, problems: [`TypeError${evil}: a`] };
   for (const drawn of [
+    f.tool.renderResult({ content: [], details: { ...details, unavailable: evil } }, {}, theme, {}),
     f.tool.renderCall({ title: `Board${evil}` }, theme, {}),
     f.tool.renderCall({ path: stored.path }, theme, {}),
     ...[false, true].map((expanded) =>

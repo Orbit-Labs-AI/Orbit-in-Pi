@@ -1,16 +1,6 @@
-/** A finite number that is not negative. */
-export function isAmount(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
+import { isAmount } from "./kit/shape.ts";
 
-/** An amount that sums still hold exactly. */
-export function isMeasure(value: unknown): value is number {
-  return isAmount(value) && value <= Number.MAX_SAFE_INTEGER;
-}
-
-export function isCount(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
+export { isAmount, isCount, isMeasure } from "./kit/shape.ts";
 
 /** What a provider, a file or another package gave as an amount; 0 when it is none. */
 export function amount(value: unknown): number {

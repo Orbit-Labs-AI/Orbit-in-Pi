@@ -11,15 +11,12 @@ export function displayName(path: string): string {
   if (!name) return "file";
   const pasted = CLIPBOARD.exec(name)?.[1];
   if (pasted) return `clipboard${pasted.toLowerCase()}`;
-  return name.length > 80 ? `${name.slice(0, 77)}…` : name;
+  return name;
 }
 
-/** The whole path (~ for the home folder), shortened in the middle: the reader sees what the model was given. */
-export function displayPath(path: string, max = 100): string {
+/** The viewer and the chat shorten only what they draw, not the path someone can open in full. */
+export function displayPath(path: string): string {
   const home = homedir();
   const plain = path.replace(CONTROL, "");
-  const shown = plain === home || plain.startsWith(`${home}/`) ? `~${plain.slice(home.length)}` : plain;
-  if (shown.length <= max) return shown;
-  const tail = Math.floor((max - 1) * 0.6);
-  return `${shown.slice(0, max - 1 - tail)}…${shown.slice(-tail)}`;
+  return plain === home || plain.startsWith(`${home}/`) ? `~${plain.slice(home.length)}` : plain;
 }

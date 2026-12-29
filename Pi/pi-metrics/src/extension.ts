@@ -67,10 +67,7 @@ class MetricsExtension {
     const context = (): ExtensionContext | undefined => this.#ctx;
     const store = new SettingsStore(SETTINGS, { agentDir, identity: IDENTITY }).load();
     const engine = new MetricsEngine(pi, agentDir);
-    const writer = new SessionWriter(pi, engine, () => {
-      this.#recorder.markIncomplete();
-      this.#repaint();
-    });
+    const writer = new SessionWriter(pi, engine, () => this.#repaint());
     this.#pi = pi;
     this.#store = store;
     this.#engine = engine;
@@ -104,7 +101,6 @@ class MetricsExtension {
 
   register(): void {
     const pi = this.#pi;
-    this.#lifecycle.register(pi);
     this.#bus.attach();
     pi.registerFlag("metrics-no-footer", {
       description: "Record Pi Metrics without replacing the footer",
@@ -208,11 +204,11 @@ class MetricsExtension {
       this.#engine.compactionStarted();
     });
     on("session_compact", (_event, ctx) => {
-      this.#engine.compactionEnded();
+      this.#engine.compactionEnded(this.#saving(ctx));
       this.#engine.sync(ctx);
       this.#repaint();
     });
-    on("session_compact_failed", () => this.#engine.compactionEnded());
+    on("session_compact_failed", (_event, ctx) => this.#engine.compactionEnded(this.#saving(ctx)));
     on("session_info_changed", (_event, ctx) => {
       this.#engine.refreshName(ctx);
       this.#repaint();
@@ -253,7 +249,10 @@ class MetricsExtension {
       this.#terminal?.thinking.requestStarted(ctx);
       this.#repaint();
     });
-    on("after_provider_response", ({ status }, ctx) => this.#recorder.providerAnswered(status, ctx));
+    on("after_provider_response", ({ status, headers }, ctx) => {
+      this.#engine.providerAnswered(status, headers, ctx);
+      this.#recorder.providerAnswered(status, ctx);
+    });
     on("message_update", (event, ctx) => {
       this.#terminal?.thinking.replyUpdated(event.assistantMessageEvent, ctx);
       this.#recorder.replyUpdated(event);
@@ -308,14 +307,17 @@ class MetricsExtension {
   #toolEnded(event: ToolExecutionEndEvent, ctx: ExtensionContext): void {
     const { toolCallId, toolName, parentToolCallId, result, isError } = event;
     this.#bus.takeDetails(result, toolCallId, ctx);
-    this.#recorder.toolEnded(event, ctx);
+    this.#recorder.toolEnded(event);
     if (parentToolCallId) {
       this.#engine.sync(ctx);
-      const save = (type: string, data: unknown): boolean => this.#writer.save(type, data, ctx);
-      this.#engine.nestedToolEnded(toolCallId, toolName, result, isError, save);
+      this.#engine.nestedToolEnded(toolCallId, toolName, result, isError, this.#saving(ctx));
       this.#repaint();
       // A run the tool started has written its record by now.
     } else this.#agents.readRuns();
+  }
+
+  #saving(ctx: ExtensionContext): (type: string, data: unknown) => boolean {
+    return (type, data) => this.#writer.save(type, data, ctx);
   }
 
   #restore(ctx: ExtensionContext): void {
@@ -332,7 +334,6 @@ class MetricsExtension {
     const engine = this.#engine;
     engine.sync(ctx);
     for (const { message } of turn.results) this.#bus.takeDetails(message, message.toolCallId, ctx);
-    engine.keepDelegations(turn.results, (type, data) => this.#writer.save(type, data, ctx));
     void engine.readChildSessions();
     this.#recorder.turnStored(turn, ctx);
   }
@@ -375,7 +376,7 @@ class MetricsExtension {
     this.#bus.detach();
     const stopped = this.#stopBackground();
     try {
-      this.#recorder.shutdown(ctx);
+      this.#recorder.shutdown(ctx, this.#turns.take(ctx));
       await this.#parent?.end(ctx);
       if (this.#printsSummary(ctx)) process.stderr.write((await summaries()).runSummary(this.#engine, ctx));
     } finally {

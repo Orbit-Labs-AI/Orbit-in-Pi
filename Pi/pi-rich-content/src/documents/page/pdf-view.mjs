@@ -1,4 +1,9 @@
 import * as pdfjs from "../pdfjs-dist/build/pdf.min.mjs";
+import { PageBlocks } from "./page-blocks.mjs";
+import { letters } from "./pdf-lines.mjs";
+import { PdfPages } from "./pdf-pages.mjs";
+import { letterSize, PdfText } from "./pdf-text.mjs";
+import { goToPlace, partOnTop, placeIn } from "./view.mjs";
 
 // The viewer's parts read the library from here instead of importing it.
 globalThis.pdfjsLib = pdfjs;
@@ -13,16 +18,25 @@ const CHUNK_BYTES = 1 << 18;
 const TEXT_PAGES = 5;
 
 class PdfView {
+  /** What is copied and quoted has the letters somebody typed. */
+  letters = letters;
   matches;
   #pdf;
   #viewer;
   #bus;
   #query = "";
+  #blocks;
 
-  constructor(pdf, viewer, bus, changed) {
+  /** `letters` is the size of most of them in CSS pixels at 100 %, if it has any. */
+  constructor(pdf, viewer, bus, { changed, letters }) {
     this.#pdf = pdf;
     this.#viewer = viewer;
     this.#bus = bus;
+    if (letters)
+      this.words = {
+        size: () => letters * this.scale,
+        open: (stage, options) => new PdfText(stage, options, pdf, letters),
+      };
     bus.on("pagechanging", changed);
     bus.on("scalechanging", changed);
     const count = ({ matchesCount: { current, total } }) => {
@@ -37,7 +51,7 @@ class PdfView {
     const pages = [];
     for (let page = 1; page <= Math.min(TEXT_PAGES, this.#pdf.numPages); page++) {
       const { items } = await (await this.#pdf.getPage(page)).getTextContent();
-      pages.push(items.map(({ hasEOL, str }) => str + (hasEOL ? "\n" : "")).join(""));
+      pages.push(letters(items.map(({ hasEOL, str }) => str + (hasEOL ? "\n" : "")).join("")));
     }
     return pages.join("\n\n");
   }
@@ -57,6 +71,31 @@ class PdfView {
 
   goTo(page) {
     this.#viewer.scrollPageIntoView({ pageNumber: page });
+  }
+
+  /** What one can choose here as a whole, see block-set.d.mts. */
+  get blocks() {
+    return (this.#blocks ??= new PageBlocks(new PdfPages(this.#viewer, this.#viewer.container)));
+  }
+
+  rects({ at }) {
+    return this.blocks.rects(at);
+  }
+
+  choose({ at }) {
+    this.blocks.reveal(at);
+  }
+
+  get spot() {
+    const { container, currentScaleValue: scale, viewer } = this.#viewer;
+    const page = partOnTop(container, [...viewer.children]);
+    return { page, ...placeIn(container, viewer.children[page]), scale };
+  }
+
+  async goBack(spot) {
+    const { container, viewer } = this.#viewer;
+    if (spot.scale !== this.#viewer.currentScaleValue) this.#viewer.currentScaleValue = spot.scale;
+    await goToPlace(container, () => viewer.children[spot.page], spot);
   }
 
   find(query, findPrevious) {
@@ -158,6 +197,6 @@ export async function openView(stage, options) {
     const { currentScaleValue } = viewer;
     if (Number.isNaN(Number(currentScaleValue))) viewer.currentScaleValue = currentScaleValue;
   }).observe(container);
-  await drawn;
-  return new PdfView(pdf, viewer, eventBus, changed);
+  const [letters] = await Promise.all([letterSize(pdf), drawn]);
+  return new PdfView(pdf, viewer, eventBus, { changed, letters });
 }

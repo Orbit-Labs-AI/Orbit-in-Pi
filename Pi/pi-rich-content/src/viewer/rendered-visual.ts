@@ -3,6 +3,7 @@ import type { VisualPainter } from "../pictures/visual-painter.ts";
 import type { VisualFrame, VisualRequest, VisualSource, VisualState, VisualView } from "../pictures/visual-types.ts";
 import type { Area, Camera } from "./camera.ts";
 import { cellPixels } from "./cells.ts";
+import type { DrawingScreen } from "./display.ts";
 import type { StageHost } from "./stage.ts";
 import type { StillSource } from "./still-source.ts";
 
@@ -141,6 +142,13 @@ export class RenderedVisual implements StillSource {
 
   describe(): string {
     return this.#label;
+  }
+
+  attach(screen: DrawingScreen | undefined): void {
+    this.#painted = undefined;
+    this.#painter.clear();
+    this.#painter.detach();
+    if (screen) this.#painter.attach(screen.terminal);
   }
 
   dispose(): void {

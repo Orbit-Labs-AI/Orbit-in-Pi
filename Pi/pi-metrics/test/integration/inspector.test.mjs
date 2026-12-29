@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { display } from "../support/dashboard-host.mjs";
 import { openEngine } from "../support/engine.mjs";
 import { close, FREE, NO_COST } from "../support/pricing.mjs";
 
@@ -122,4 +123,23 @@ test("a long session keeps every turn, step and event, and hands them out in pag
     [size("points", 1199, 5), size("events", 0, 5000), size("turns", -5, NaN), size("turns", 9999, 5)],
     [1, 1000, 0, 0],
   );
+});
+
+test("a tool result joins an open reply once, without refreshing every other turn", (t) => {
+  const s = openEngine(t);
+  s.user("question");
+  const entryId = s.reply([{ type: "toolCall", id: "t", name: "read", arguments: { path: "notes" } }]);
+  const dashboard = display(s.view, { ask: (question, receive) => receive(s.feed.answer(question)) });
+  t.after(s.feed.subscribe((delta) => dashboard.view.receive(delta)));
+  dashboard.keys("4", "enter");
+  assert.match(dashboard.screen(96, 27), /notes/);
+  s.result("t", "read", { content: [{ type: "text", text: "result arrived" }] });
+  s.feed.getSnapshot();
+  assert.match(dashboard.screen(), /result arrived/);
+  dashboard.screen();
+  assert.deepEqual(
+    dashboard.questions.map((q) => q.entryId),
+    [entryId, entryId],
+  );
+  assert.equal(s.view.agents.nodes[0].turns, 1, "neither prompt nor tool output is another reply");
 });

@@ -13,6 +13,12 @@ type Seen = Map<string, { readonly slot: string; readonly standalone: boolean }>
 
 const isHistory = (value: unknown): value is Map<string, Seen> => value instanceof Map;
 
+/** A secret as it is and as JSON and URLs write it. */
+function spellings(secret: string): Set<string> {
+  const json = JSON.stringify(secret).slice(1, -1);
+  return new Set([secret, json, json.replaceAll("/", "\\/"), encodeURIComponent(secret.toWellFormed())]);
+}
+
 /**
  * Keeps the credentials in auth.json out of tool results, which Pi stores in the session and sends to the model with
  * every later request. A codemode script's own calls are tool results, too.
@@ -23,14 +29,19 @@ export class CredentialGuard {
   /** Every secret since Pi started, since one that was signed out may still be valid. It only grows. */
   readonly #seen: Seen;
   #indexed = 0;
-  #learned: unknown;
 
   constructor(auth: AuthFile) {
     this.#auth = auth;
     const history = processState("orbit.pi-models.credential-history.v2", () => new Map<string, Seen>(), isHistory);
     this.#seen = history.get(auth.path) ?? new Map();
     history.set(auth.path, this.#seen);
-    this.#learn();
+    auth.observeSnapshots((content) => {
+      for (const [secret, slot] of storedSecrets(content)) {
+        const standalone = !isLong(secret);
+        for (const form of spellings(secret)) if (!this.#seen.has(form)) this.#seen.set(form, { slot, standalone });
+      }
+    });
+    this.#syncIndex();
   }
 
   /** What Pi records instead, if the result holds a secret. One that cannot be checked is withheld. */
@@ -38,8 +49,12 @@ export class CredentialGuard {
     try {
       return this.#redact(result);
     } catch {
+      // The error itself could quote a credential.
+      const reason = this.#auth.blocked
+        ? `${this.#auth.path} cannot be read, so its credentials could stand here unmasked. Ask the user to repair the file.`
+        : "it could not be checked for credentials.";
       return {
-        content: [{ type: "text", text: "Pi Models withheld this tool result: credential checking failed." }],
+        content: [{ type: "text", text: `Pi Models withheld this tool result: ${reason}` }],
         details: {},
         isError: true,
       };
@@ -47,8 +62,9 @@ export class CredentialGuard {
   }
 
   #redact(result: ToolResult): ToolResultEventResult | undefined {
-    this.#learn();
+    this.#auth.read();
     if (this.#auth.blocked) throw new Error("Credential store is unavailable");
+    this.#syncIndex();
     if (this.#index.empty) return undefined;
     const redactor = new Redactor(this.#index);
     const content: ToolResult["content"] = result.content.map((block) => {
@@ -76,16 +92,7 @@ export class CredentialGuard {
     };
   }
 
-  #learn(): void {
-    const content = this.#auth.read();
-    if (content !== this.#learned) {
-      for (const [secret, slot] of storedSecrets(content)) {
-        const standalone = !isLong(secret);
-        for (const form of [secret, JSON.stringify(secret).slice(1, -1)])
-          if (!this.#seen.has(form)) this.#seen.set(form, { slot, standalone });
-      }
-      this.#learned = content;
-    }
+  #syncIndex(): void {
     // Another session of this process may have added some.
     if (this.#indexed === this.#seen.size) return;
     for (const [secret, { slot, standalone }] of [...this.#seen].slice(this.#indexed))

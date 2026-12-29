@@ -3,11 +3,11 @@ import { PageSession } from "../../src/browser/page-session.ts";
 import { at, cell, fixture } from "./pages.mjs";
 
 // Inspect the same DOM the user acts on. There is no second browser or copy of the reader in the tests.
-export function documents(t, options) {
-  const f = fixture(t, { scale: () => 1, ...options });
-  const open = PageSession.open;
+export function documents(t, options, { Browser, Session = PageSession } = {}) {
+  const f = fixture(t, { scale: () => 1, ...options }, Browser);
+  const open = Session.open;
   let tab;
-  t.mock.method(PageSession, "open", async (...args) => (tab = await open(...args)));
+  t.mock.method(Session, "open", async (...args) => (tab = await open(...args)));
   const inspect = (expression) => tab.inspect(expression);
   /** In the world of the page's own scripts. */
   const evaluate = (expression) => tab.evaluate(expression);
@@ -16,6 +16,8 @@ export function documents(t, options) {
     const shot = { format: "png", captureBeyondViewport: true, clip: { ...clip, scale: 1 } };
     return (await tab.ask("Page.captureScreenshot", shot)).data;
   };
+  /** The page in front as Chrome prints it, with its fonts. */
+  const print = async () => Buffer.from((await tab.ask("Page.printToPDF", { preferCSSPageSize: true })).data, "base64");
   const element = (selector, what) =>
     inspect(`(() => {const e=document.querySelector(${JSON.stringify(selector)});return e && (${what});})()`);
   const waitFor = (selector, what = "e.textContent") =>
@@ -32,7 +34,7 @@ export function documents(t, options) {
   };
 
   /** Drags from the beginning of one text of the page to the end of the next other one, once both are drawn and in view. */
-  const dragText = async (page, from, to = from) => {
+  const dragText = async (page, from, to = from, within = "body") => {
     const find = `(async () => {
       const frames = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
       const boxOf = ({ index, node }, more = 0) => {
@@ -42,7 +44,7 @@ export function documents(t, options) {
         return range.getBoundingClientRect();
       };
       const both = () => {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const walker = document.createTreeWalker(document.querySelector(${JSON.stringify(within)}), NodeFilter.SHOW_TEXT);
         const next = (text, start) => {
           for (let node = start ?? walker.nextNode(); node; node = walker.nextNode()) {
             const place = { node, index: node.data.indexOf(text) };
@@ -73,13 +75,22 @@ export function documents(t, options) {
   /** What the page shows of answers, which neither its scripts nor these can reach: only Chrome itself looks inside. */
   const shown = async () => {
     const { root } = await tab.call("DOM.getDocument", { depth: -1, pierce: true });
-    const all = (node) => [node, ...[...(node.children ?? []), ...(node.shadowRoots ?? [])].flatMap(all)];
+    const all = (node) => [
+      node,
+      ...[
+        ...(node.children ?? []),
+        ...(node.shadowRoots ?? []),
+        ...(node.contentDocument ? [node.contentDocument] : []),
+      ].flatMap(all),
+    ];
     const host = all(root).find(({ localName }) => localName === "pi-replies");
     const textOf = (node) =>
       all(node)
         .map(({ nodeValue }) => nodeValue)
         .join("");
-    const nodes = (host ? all(host) : []).map((node) => {
+    const everything = host ? all(host) : [];
+    const hidden = new Set(everything.filter(({ attributes }) => attributes?.includes("hidden")).flatMap(all));
+    const nodes = everything.map((node) => {
       const attributes = Object.fromEntries(
         (node.attributes ?? []).flatMap((name, i, list) => (i % 2 ? [] : [[name, list[i + 1]]])),
       );
@@ -88,7 +99,7 @@ export function documents(t, options) {
         backendNodeId: node.backendNodeId,
         name: node.localName,
         text: textOf(node),
-        visible: !("hidden" in attributes),
+        visible: !hidden.has(node),
       };
     });
     return nodes;
@@ -98,27 +109,49 @@ export function documents(t, options) {
     const named = (name) => nodes.filter((node) => node.class?.split(" ").includes(name));
     const [box] = named("box");
     const open = box?.visible === true && !/visibility: hidden/.test(box.style ?? "");
+    const isWriting = open && nodes.find(({ name }) => name === "form").visible;
+    const textIn = (name) => named(name).flatMap(({ text, visible }) => (isWriting && visible ? [text] : []))[0] ?? "";
     return {
-      open: !open ? "" : nodes.find(({ name }) => name === "form").visible ? "field" : "bar",
-      buttons: nodes.filter(({ name }) => name === "button").map(({ text }) => text),
+      open: !open ? "" : isWriting ? "field" : "bar",
+      /** Which reply is being changed, and what the box says before it throws words away. */
+      title: textIn("title"),
+      note: textIn("note"),
+      buttons: nodes.flatMap((node) =>
+        node.name === "button" && node.class !== "number" && node.visible ? [node.text] : [],
+      ),
       numbers: named("number").map(({ text }) => text),
       cells: named("mark").length,
     };
   };
-  /** Presses a button of the bar with the mouse. */
+  /** Presses a place of the page with the mouse, once. */
+  const pressAt = async (page, [x, y]) => {
+    await page.controls.release(await page.controls.press(at(x, y), cell, 1), 1);
+    await page.responds();
+  };
+  /** Presses a button of the bar, or the number of a mark, with the mouse. */
   const pressButton = async (page, label) => {
     const { backendNodeId } = (await shown()).find(({ name, text }) => name === "button" && text.startsWith(label));
     const { model } = await tab.call("DOM.getBoxModel", { backendNodeId });
     const [left, top, right, , , bottom] = model.border;
-    const middle = at((left + right) / 2, (top + bottom) / 2);
-    await page.controls.release(await page.controls.press(middle, cell, 1), 1);
+    await pressAt(page, [(left + right) / 2, (top + bottom) / 2]);
+  };
+  /** Presses what is marked: its words, or the frame around its cells. */
+  const pressMark = async (page, index = 0) => {
+    const middle = `(boxes) => {
+      const box = [...boxes].find(({ height, top, width }) => width > 3 && height > 3 && top >= 0 && top < innerHeight);
+      return box && [box.left + Math.min(box.width / 2, 40), box.top + box.height / 2];
+    }`;
+    const words = `(${middle})([...(CSS.highlights.get("pi-reply") ?? [])][${index}]?.getClientRects() ?? [])`;
+    const { anchor = "0" } = f.waiting.marks[index];
+    const cells = `(${middle})(globalThis.documentView?.()?.rects?.(${anchor}) ?? [])`;
+    await pressAt(page, await until(async () => (await inspect(words)) ?? evaluate(cells), "the passage is marked"));
   };
   const type = (page, text) => page.controls.input({ kind: "text", text });
   /** What an input method shows while a word is being chosen. */
   const compose = (text) =>
     tab.call("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
-  const key = async (page, name, code = { Enter: 13, Escape: 27 }[name]) => {
-    const press = { kind: "key", key: name, code: name, keyCode: code, modifiers: 0 };
+  const key = async (page, name, code = { Enter: 13, Escape: 27, Tab: 9 }[name], modifiers = 0) => {
+    const press = { kind: "key", key: name, code: name, keyCode: code, modifiers };
     await page.controls.input({ ...press, event: "down", ...(name === "Enter" ? { text: "\r" } : {}) });
     await page.controls.input({ ...press, event: "up" });
   };
@@ -135,6 +168,7 @@ export function documents(t, options) {
   return {
     ...f,
     capture,
+    print,
     inspect,
     evaluate,
     element,
@@ -142,7 +176,10 @@ export function documents(t, options) {
     click,
     dragText,
     replies,
+    shown,
+    pressAt,
     pressButton,
+    pressMark,
     type,
     compose,
     key,

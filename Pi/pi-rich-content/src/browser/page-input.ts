@@ -15,8 +15,15 @@ interface PointerMove {
   readonly buttons: number;
 }
 
+/** What the user has in hand in a page: text, or whole blocks while they choose some. */
+interface Chosen {
+  readonly selecting: boolean;
+  selection(): Promise<string>;
+}
+
 /** A press waits this long for a look at what it is on. */
 const AIM_MS = 500;
+const ALT = 1;
 const SHIFT = 8;
 
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms).unref());
@@ -26,7 +33,7 @@ export class PageControls {
   readonly #session: PageSession;
   readonly #gestures: UserGestures;
   readonly #activity: () => void;
-  readonly #selection: () => Promise<string>;
+  readonly #chosen: Chosen;
   #next: PointerMove | undefined;
   #moving: Promise<void> | undefined;
   #turn: { readonly pointer: Pointer; readonly x: number; readonly y: number } | undefined;
@@ -37,12 +44,17 @@ export class PageControls {
     session: PageSession,
     gestures: UserGestures,
     activity: () => void = () => {},
-    selection: () => Promise<string>,
+    chosen: Chosen = { selecting: false, selection: async () => "" },
   ) {
-    this.#selection = selection;
+    this.#chosen = chosen;
     this.#session = session;
     this.#gestures = gestures;
     this.#activity = activity;
+  }
+
+  /** Clicks and keys choose blocks of the page, which hears nothing of them. */
+  get choosing(): boolean {
+    return this.#chosen.selecting;
   }
 
   async bringToFront(): Promise<void> {
@@ -51,6 +63,12 @@ export class PageControls {
 
   /** Presses the primary button in the cell around the pointer; returns the point used, which the release needs too. */
   async press(pointer: Pointer, cell: { width: number; height: number }, count: number): Promise<Pointer> {
+    if (this.choosing || pointer.modifiers === ALT) {
+      // What lies there is meant, and not what one could operate beside it.
+      this.#gestures.apart();
+      await this.#mouse("mousePressed", pointer, { button: "left", buttons: 1, clickCount: 1 });
+      return pointer;
+    }
     // Looked up before the page hears of the press, so what it puts there in answer does not count.
     const hit = this.#session.inspect<Hit>(`(() => {
       const hit = ${AIM}(${pointer.x}, ${pointer.y}, ${cell.width}, ${cell.height});
@@ -66,7 +84,8 @@ export class PageControls {
 
   /** Lets go, after every move that is under way. What was dragged is moved over the target twice more: a drop needs that. */
   async release(pointer: Pointer, count: number, dragged = false): Promise<void> {
-    this.#gestures.goOn();
+    if (this.choosing) this.#gestures.apart();
+    else this.#gestures.goOn();
     this.#next = undefined;
     await this.#moving;
     if (dragged)
@@ -99,7 +118,9 @@ export class PageControls {
 
   async input(value: PageInput): Promise<void> {
     this.#activity();
-    if (value.kind === "text" || value.event === "down") this.#gestures.begin(Promise.resolve({ filled: this.field }));
+    if (this.choosing) this.#gestures.apart();
+    else if (value.kind === "text" || value.event === "down")
+      this.#gestures.begin(Promise.resolve({ filled: this.field }));
     else this.#gestures.touch();
     if (value.kind === "text") await this.#session.call("Input.insertText", { text: value.text });
     else await this.#session.call("Input.dispatchKeyEvent", keyEvent(value));
@@ -107,7 +128,7 @@ export class PageControls {
 
   /** What is selected: in a document as its reader knows it, with lines and cells, or else the text of the page. */
   async selection(): Promise<string> {
-    return this.#selection();
+    return this.#chosen.selection();
   }
 
   async #follow(): Promise<void> {

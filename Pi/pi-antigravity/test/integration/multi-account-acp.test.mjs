@@ -79,8 +79,8 @@ test("account commands show each sign-in by label and keep shared files when pur
   await pi.ask("/agy accounts");
   assert.match(pi.ui.text, /Sign in to antigravity-1 with \/login: .*Personal/);
   assert.match(pi.ui.text, /Sign out of antigravity-2 with \/logout .*Work/);
-  assert.match(pi.ui.text, /antigravity-1 +Personal +signed in \(Personal@example.com\)/i);
-  assert.match(pi.ui.text, /antigravity-2 +Work +signed in \(Work@example.com\)/i);
+  assert.match(pi.ui.text, /antigravity-1 · Personal\n +sign-in +signed in \(Personal@example.com\)/i);
+  assert.match(pi.ui.text, /antigravity-2 · Work\n +sign-in +signed in \(Work@example.com\)/i);
   await pi.ask("/agy accounts remove " + WORK + " --purge");
   assert.match(pi.ui.text, /Its sign-in stays in Pi until \/logout removes it/);
   await until(() => !runtime.getProvider(WORK), "the unused provider to leave Pi");

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { rmSync, writeFileSync } from "node:fs";
 import test from "node:test";
-import { QUEUE_KEY } from "../pi/input.mjs";
+import { createInputHandler, QUEUE_KEY } from "../pi/input.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
 import { harness } from "./fixtures/pi-input.mjs";
 
 test("delivery is staged at message_end and published before the next row, never inside either user hook", async () => {
@@ -137,6 +138,22 @@ for (const order of ["before", "after"])
     assert.equal(h.entries.length, 0);
   });
 
+test("a message of another extension does not wait for the user's prompt, which a new session would then drop with it", async () => {
+  const h = harness(),
+    started = Promise.withResolvers();
+  h.ctx.modelRegistry.streamSimple = () => {
+    started.resolve();
+    return { result: () => new Promise(() => {}) };
+  };
+  const prompt = h.handler({ text: "请检查", source: "interactive" }, h.ctx);
+  await started.promise;
+  const waited = new Promise((resolve) => setImmediate(resolve, "still waiting"));
+  const message = h.handler({ text: "Task 7 ended", source: "extension" }, h.ctx);
+  assert.deepEqual(await Promise.race([message, waited]), { action: "continue" });
+  h.handler.cancel();
+  assert.deepEqual(await prompt, { action: "handled" });
+});
+
 test("input disabled cannot attach an earlier original to a bypassed Chinese echo", async () => {
   const h = harness();
   h.ctx.modelRegistry.streamSimple = () => ({
@@ -188,21 +205,32 @@ test("a delayed flush never publishes an original out of transcript sequence", a
   assert.equal(h.entries.length, 0);
 });
 
-test("skill and template lines Pi expands, and runs another Pi started, go out as typed; other slash and '!' lines translate", async () => {
+test("Pi command names stay literal, arguments translate, and runs another Pi started go out as typed", async () => {
   const h = harness();
   h.pi.getCommands = () => [
     { source: "skill", name: "skill:review" },
     { source: "prompt", name: "模板" },
     { source: "extension", name: "translator" },
   ];
-  for (const text of ["/skill:review 请检查", "/模板 中文参数"]) {
+  for (const text of ["/模板", "/模板 plain English", "/skill:review already English"]) {
     assert.deepEqual(await h.handler({ text, source: "interactive" }, h.ctx), { action: "continue" }, text);
   }
   h.handler.nested = () => true;
   assert.deepEqual(await h.handler({ text: "请检查", source: "interactive" }, h.ctx), { action: "continue" });
   assert.equal(h.calls.length, 0);
-  // Pi sends these to the model: a path, a typo, an unknown skill, a '!' line sent with Alt+Enter.
   h.handler.nested = undefined;
+  for (const [text, expected] of [
+    ["/skill:review 请检查", "/skill:review Please check."],
+    ["/模板 中文参数", '/模板 "Please check."'],
+  ]) {
+    const result = await h.handler({ text, source: "interactive" }, h.ctx);
+    assert.equal(result.text, expected);
+    assert.equal(h.calls.at(-1).context.messages[0].content[0].text, text.split(" ")[1]);
+    const calls = h.calls.length;
+    assert.deepEqual(await h.handler({ text, source: "interactive" }, h.ctx), result);
+    assert.equal(h.calls.length, calls, "the same invocation reuses the English, not the expansion");
+  }
+  // Pi sends these to the model: a path, a typo, an unknown skill, a '!' line sent with Alt+Enter.
   for (const text of ["/tmp 下面有什么文件？", "/skill:fxier 请修复", "/translator 中文", "!请检查第三个问题"]) {
     const before = h.calls.length;
     await h.handler({ text, source: "interactive", streamingBehavior: "followUp" }, h.ctx);
@@ -235,18 +263,120 @@ test("a prompt translated for Pi's queue shows its original above the editor unt
   const widgets = [];
   h.ctx.ui.setWidget = (...args) => widgets.push(args);
   const result = await h.handler({ text: "请检查\n第二行", source: "interactive", streamingBehavior: "steer" }, h.ctx);
-  assert.equal(widgets.length, 1);
   assert.equal(widgets[0][0], QUEUE_KEY);
-  assert.deepEqual(widgets[0][1], ["Translator · Input · original · display only: 请检查"]);
+  assert.deepEqual(widgets[0][1], ["Translating: 请检查"]);
+  assert.deepEqual(widgets.at(-1)[1], ["Queued: 请检查"]);
   assert.deepEqual(widgets[0][2], { placement: "aboveEditor" });
   h.deliver(result);
   assert.deepEqual(widgets.at(-1).slice(0, 2), [QUEUE_KEY, undefined], "Delivered: its card follows the row instead");
-  // An idle prompt never waits in a queue.
+  // An idle prompt is visible before Pi has a run to queue it in.
   const idle = harness();
   idle.ctx.ui.setWidget = (...args) => widgets.push(args);
   const before = widgets.length;
   await idle.handler({ text: "请检查", source: "interactive" }, idle.ctx);
-  assert.equal(widgets.length, before);
+  assert.deepEqual(widgets[before][1], ["Translating · esc to edit: 请检查"]);
+  assert.equal(widgets.at(-1)[1], undefined);
+});
+
+test("interrupting a run also returns English waiting behind a translation, in input order", async () => {
+  const h = harness();
+  const stopped = new AbortController(),
+    started = Promise.withResolvers();
+  let draft = "a newer draft";
+  Object.assign(h.ctx.ui, {
+    getEditorText: () => draft,
+    setEditorText: (text) => {
+      draft = text;
+    },
+  });
+  h.ctx.signal = stopped.signal;
+  h.ctx.modelRegistry.streamSimple = () => {
+    started.resolve();
+    return { result: () => new Promise(() => {}) };
+  };
+  const submit = (text) => h.handler({ text, source: "interactive", streamingBehavior: "steer" }, h.ctx);
+  const first = submit("第一条");
+  await started.promise;
+  const second = submit("Second");
+  const third = submit("第三条");
+  stopped.abort();
+  assert.deepEqual(
+    (await Promise.all([first, second, third])).map((r) => r.action),
+    ["handled", "handled", "handled"],
+  );
+  assert.equal(draft, "第一条\n\nSecond\n\n第三条\n\na newer draft");
+});
+
+for (const stopped of [true, false])
+  test(`what Pi still holds ${stopped ? "comes back with a prompt the user stops" : "stays when a steered prompt fails"}`, async () => {
+    const h = harness({ failure: !stopped }),
+      run = new AbortController(),
+      holding = ["Held"],
+      started = Promise.withResolvers();
+    let draft = "draft";
+    Object.assign(h.ctx.ui, {
+      getEditorText: () => draft,
+      setEditorText: (text) => {
+        draft = text;
+      },
+    });
+    h.ctx.signal = run.signal;
+    if (stopped)
+      h.ctx.modelRegistry.streamSimple = () => {
+        started.resolve();
+        return { result: () => new Promise(() => {}) };
+      };
+    const handler = createInputHandler(h.pi, { calls: modelCalls(h.pi), composer: { held: () => holding } });
+    const pending = handler({ text: "请检查", source: "interactive", streamingBehavior: "steer" }, h.ctx);
+    if (stopped) {
+      await started.promise;
+      run.abort();
+    }
+    assert.deepEqual(await pending, { action: "handled" });
+    assert.equal(draft, stopped ? "请检查\n\nHeld\n\ndraft" : "请检查\n\ndraft");
+    assert.deepEqual(holding, stopped ? [] : ["Held"]);
+  });
+
+test("interrupting a translation restores it after prompts already in Pi's queue and before a newer draft", async () => {
+  const h = harness();
+  const stopped = new AbortController(),
+    started = Promise.withResolvers();
+  const queued = await h.handler({ text: "请先检查", source: "interactive", streamingBehavior: "steer" }, h.ctx);
+  let draft = "a new draft";
+  Object.assign(h.ctx.ui, {
+    getEditorText: () => draft,
+    setEditorText: (text) => {
+      draft = text;
+    },
+  });
+  h.ctx.signal = stopped.signal;
+  h.ctx.modelRegistry.streamSimple = () => {
+    started.resolve();
+    return { result: () => new Promise(() => {}) };
+  };
+  const later = h.handler({ text: "然后说明", source: "interactive", streamingBehavior: "steer" }, h.ctx);
+  await started.promise;
+  h.queued = false;
+  draft = queued.text + "\n\n" + draft;
+  stopped.abort();
+  await later;
+  assert.equal(draft, "请先检查\n\n然后说明\n\na new draft");
+});
+
+test("an unrelated draft containing a translation is not a dequeued message", async () => {
+  const h = harness();
+  let draft = "I wrote Please check. already";
+  Object.assign(h.ctx.ui, {
+    getEditorText: () => draft,
+    setEditorText: (text) => {
+      draft = text;
+    },
+  });
+  await h.handler({ text: "请检查", source: "interactive", streamingBehavior: "steer" }, h.ctx);
+  h.queued = false;
+  h.handler.afterKey(h.ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(draft, "I wrote Please check. already");
 });
 
 test("a run that stops while a queued prompt is translated gives the prompt back to the TUI editor", async () => {
@@ -272,9 +402,9 @@ test("a run that stops while a queued prompt is translated gives the prompt back
   await started.promise;
   controller.abort();
   assert.deepEqual(await pending, { action: "handled" });
-  assert.equal(editor, "draft typed meanwhile\n\n请检查");
-  assert.match(h.notifications.at(-1)[0], /the run stopped while it was being translated; it is back in the editor/);
-  // Ctrl+Alt+C cancels without giving anything back: the person chose to drop it.
+  assert.equal(editor, "请检查\n\ndraft typed meanwhile");
+  assert.match(h.entries.at(-1)[1].error, /the run stopped while it was being translated.*back in the editor/);
+  assert.deepEqual(h.notifications, []);
   const own = harness();
   let edited = false;
   Object.assign(own.ctx.ui, {
@@ -296,5 +426,5 @@ test("a run that stops while a queued prompt is translated gives the prompt back
   await ownStarted.promise;
   own.handler.cancel();
   assert.deepEqual(await cancelled, { action: "handled" });
-  assert.equal(edited, false);
+  assert.equal(edited, true);
 });

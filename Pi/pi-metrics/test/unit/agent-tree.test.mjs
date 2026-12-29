@@ -34,17 +34,7 @@ const withSessions = (fixture, ...sessions) =>
   Object.defineProperty(fixture.agents.sessions, "agents", { value: sessions });
 
 test("every way of working has its row, and only what Pi's totals miss is added to them", () => {
-  const {
-    agents: known,
-    tool,
-    usage,
-    view,
-  } = agentsFixture({
-    translator: {
-      version: 1,
-      summary: { attempts: 2, reported: 2, unreported: 0, totals: { ...FREE, input: 300, output: 100, cost: 9 } },
-    },
-  });
+  const { agents: known, tool, usage, view } = agentsFixture();
   // The subagent tool of Pi reports the usage of its agents in its details alone.
   tool("subagent", "call-sub", {
     mode: "parallel",
@@ -70,6 +60,8 @@ test("every way of working has its row, and only what Pi's totals miss is added 
   known.tools.beginReply("reply-2");
   for (const kind of ["workflow", "ultra", "swarm", "boost", "teamwork"])
     usage(kind, { input: 400, cost: { ...FREE, total: 0.004 } });
+  for (const note of ["input", "output", "output"])
+    usage("translator", { input: 100, output: 30, cost: { ...FREE, total: 3 } }, { note });
 
   const shown = view();
   assert.deepEqual(shown.modes, [
@@ -86,11 +78,12 @@ test("every way of working has its row, and only what Pi's totals miss is added 
   const { input, output, cacheRead, cost } = shown.unattributed;
   assert.deepEqual([input, output, cacheRead], [1500, 300, 4000]);
   close(cost, 0.07);
-  const { agents, completed, failed, turns, nativeIncluded, cacheHitPct } = shown.mode("subagent");
-  assert.deepEqual([agents, completed, failed, turns, nativeIncluded], [2, 1, 1, 3, false]);
-  close(cacheHitPct, (4000 / 5500) * 100);
+  const { agents, active, failed, turns, nativeIncluded } = shown.mode("subagent");
+  assert.deepEqual([agents, active, failed, turns, nativeIncluded], [2, 0, 1, 3, false]);
   assert.deepEqual([shown.mode("orchestrator").nativeIncluded, shown.mode("orchestrator").costUsd], [true, 0.12]);
-  assert.equal(shown.mode("translator").costUsd, 9, "beside all others");
+  const translator = shown.mode("translator");
+  assert.deepEqual([translator.agents, translator.turns, translator.costUsd], [2, 3, 9]);
+  assert.equal(translator.nativeIncluded, true);
 });
 
 test("a reused call id cannot take another reply's report, file or parent", () => {
@@ -361,7 +354,8 @@ test("even long legacy worker names give distinct, stable keys that fit a dashbo
       .nodes.slice(1)
       .map(({ agentKey, agentId }) => {
         assert.ok(agentKey.length <= 16 * 1024);
-        assert.equal(agents.inspect(agentKey, {}).node.agentId, agentId);
+        assert.ok(agentId.startsWith(prefix));
+        assert.deepEqual(agents.inspect(agentKey), { requests: [] });
         return agentKey;
       });
   };

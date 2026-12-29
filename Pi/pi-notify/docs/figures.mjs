@@ -65,6 +65,7 @@ function surfaces({ arrow, banner, pal, text, windowFrame }) {
 export const figures = [
   {
     id: "flow",
+    preview: true,
     height: 308,
     title: { en: "Alerts only when Pi really waits for you", zh: "只在 Pi 真正停下来等你时才提醒" },
     subtitle: {
@@ -75,7 +76,6 @@ export const figures = [
   },
   {
     id: "surfaces",
-    preview: true,
     height: 364,
     title: {
       en: "One macOS banner across terminal, Pi and desktop apps",

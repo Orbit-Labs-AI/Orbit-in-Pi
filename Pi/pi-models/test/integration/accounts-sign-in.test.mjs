@@ -45,6 +45,17 @@ test("a sign-in runs the base's own login and is reported once it succeeds", asy
   assert.equal(provider.auth.oauth.isSubscription, true);
 });
 
+test("of two Pis that add an account at the same moment the second is told, and the first one's sign-in stays", async (t) => {
+  const { provider, signIn } = await openAccounts(t, { auth: { deepseek: apiKey("one") } });
+  const { login } = provider("deepseek-api-2").auth.apiKey;
+  const meanwhile = {
+    signal: new AbortController().signal,
+    prompt: async () => (signIn({ deepseek: apiKey("one"), "deepseek-api-2": apiKey("of the other Pi") }), "mine"),
+  };
+  await assert.rejects(login(meanwhile), /another Pi.*\/login/i);
+  assert.deepEqual(await login(entering("instead")), apiKey("instead"), "whoever sees it signed in may replace it");
+});
+
 test("a base without a login of its own takes a single key, and only that one", async (t) => {
   const { provider, signedIn } = await mirrorOf(t, fakeBase());
   await assert.rejects(provider.auth.apiKey.login(entering("  ")), /API key is empty/);

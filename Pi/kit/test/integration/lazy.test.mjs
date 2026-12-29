@@ -19,7 +19,8 @@ test("print, JSON and RPC sessions record startup without loading terminal rende
     },
   });
   t.after(() => hooks.deregister());
-  const { PackageLifecycle } = await import("../../src/lifecycle/lifecycle.ts");
+  const { pluginEntry } = await import("../../src/entry.ts");
+  await import("../../src/lifecycle/lifecycle.ts");
   await import("../../src/settings/commands.ts");
   const { lazy } = await import("../../src/lazy.ts");
   let loaded = false;
@@ -29,8 +30,7 @@ test("print, JSON and RPC sessions record startup without loading terminal rende
   const dir = tempDir(t);
   for (const mode of ["print", "json", "rpc", "tui"]) {
     const api = recordingPi();
-    const lifecycle = new PackageLifecycle(api.pi, dir, sample(dir));
-    lifecycle.register(api.pi);
+    pluginEntry(sample(dir), () => {})(api.pi);
     await api.emit("session_start", { reason: "startup" }, recordingContext(dir, { mode }).ctx);
     if (mode === "rpc")
       await until(() => loaded, "the non-UI modules after a long-running RPC startup", { timeoutMs: 3000 });

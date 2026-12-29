@@ -114,6 +114,106 @@ test("a refresh that another one replaces before it can store the list leaves th
   assert.deepEqual(stored, [DEEPSEEK[1]]);
 });
 
+test("only a host-approved publication can replace a shared catalog", async (t) => {
+  const { provider, has } = await setup(t, DEEPSEEK, "deepseek");
+  const [first, second] = DEEPSEEK;
+  const next = { ...NEW, id: "accepted" };
+  const requests = network(t, (_url, _init, count) => published([count === 1 ? NEW : next]));
+  const rejected = [];
+  await provider(first).refreshModels({
+    allowNetwork: true,
+    signal: new AbortController().signal,
+    publish: async ({ persist }) => {
+      if (persist) rejected.push(persist);
+      return false;
+    },
+  });
+  assert.equal(rejected.length, 1);
+  assert.equal(has(second), false);
+  await provider(second).refreshModels({
+    allowNetwork: true,
+    signal: new AbortController().signal,
+    publish: async ({ persist, update }) => {
+      assert.equal(has(first), false);
+      assert.equal(persist.models[0].id, next.id);
+      update();
+      return true;
+    },
+  });
+  assert.equal(requests.length, 2, "no live sibling was waiting to save the rejected request");
+  assert.equal(has(first, next.id), true);
+  assert.equal(has(second), false);
+});
+
+test("a cache-only refresh that Pi rejects can be restored by the next live account", async (t) => {
+  const { provider, has } = await setup(t, DEEPSEEK, "deepseek");
+  const stored = copy("deepseek", Date.now());
+  for (const [index, id] of DEEPSEEK.entries()) {
+    await provider(id).refreshModels({
+      stored,
+      allowNetwork: false,
+      signal: new AbortController().signal,
+      publish: async ({ update }) => {
+        if (index) update();
+        return index === 1;
+      },
+    });
+    assert.equal(has(DEEPSEEK[0]), index === 1);
+  }
+});
+
+test("one account's storage error is reported without losing the publication for a waiting sibling", async (t) => {
+  const { provider, has } = await setup(t, DEEPSEEK, "deepseek");
+  const requests = network(t, () => published());
+  const results = await Promise.allSettled(
+    DEEPSEEK.map((id, index) =>
+      provider(id).refreshModels({
+        allowNetwork: true,
+        signal: new AbortController().signal,
+        publish: async ({ persist, update }) => {
+          if (!persist) return true;
+          if (!index) throw new Error("storage error");
+          update();
+          return true;
+        },
+      }),
+    ),
+  );
+  assert.deepEqual(
+    results.map(({ status }) => status),
+    ["rejected", "fulfilled"],
+  );
+  assert.match(results[0].reason.message, /storage error/);
+  assert.deepEqual([requests.length, has(DEEPSEEK[1])], [1, true]);
+});
+
+test("a cancellation during publication leaves the shared request to a waiting account", async (t) => {
+  const { provider, has } = await setup(t, DEEPSEEK, "deepseek");
+  const requests = network(t, () => published());
+  const first = new AbortController();
+  const attempts = [];
+  await Promise.all(
+    DEEPSEEK.map((id, index) =>
+      provider(id).refreshModels({
+        allowNetwork: true,
+        signal: index ? new AbortController().signal : first.signal,
+        publish: async ({ persist, update }) => {
+          if (!persist) return true;
+          attempts.push(id);
+          if (!index) {
+            first.abort();
+            throw first.signal.reason;
+          }
+          update();
+          return true;
+        },
+      }),
+    ),
+  );
+  assert.deepEqual(attempts, DEEPSEEK);
+  assert.deepEqual([requests.length, has(DEEPSEEK[1])], [1, true]);
+});
+
 test("an account that gives up leaves the request to the others; without any it is cancelled", async (t) => {
   const { models, has, saved } = await setup(t, DEEPSEEK, "deepseek");
   const answers = [];
@@ -191,6 +291,28 @@ test("each OpenRouter key has its own models, limits and prices, also offline la
   check(later.models);
 });
 
+test("old OpenRouter image catalogs use chat completions; modern mixed catalogs keep both APIs per account", async (t) => {
+  const ids = ["openrouter-api-2", "openrouter-api-3"];
+  const old = { ...NEW, type: "image", id: "old", api: "openrouter-images", output: ["image"] };
+  const current = { ...old, id: "current", api: "openrouter-chat-images" };
+  const stored = Object.fromEntries(
+    ids.map((provider, index) => [
+      provider,
+      { models: (index ? [old, current] : [old]).map((model) => ({ ...model, provider })) },
+    ]),
+  );
+  const { models, provider } = await setup(t, ids, "openrouter", stored);
+  await models.refresh({ allowNetwork: false });
+  assert.deepEqual(
+    ids.map((id) =>
+      provider(id)
+        .getAllModels()
+        .map(({ api }) => api),
+    ),
+    [["openrouter-chat-images"], ["openrouter-images", "openrouter-chat-images"]],
+  );
+});
+
 test("after the last waiter cancels, a fresh account never joins the abandoned request", async (t) => {
   const { provider } = await setup(t, DEEPSEEK, "deepseek");
   const first = Promise.withResolvers();
@@ -201,8 +323,8 @@ test("after the last waiter cancels, a fresh account never joins the abandoned r
   const abandoned = ask(DEEPSEEK[0], controller.signal);
   await until(() => calls === 1, "the first request");
   controller.abort();
-  await abandoned;
   const second = ask(DEEPSEEK[1], new AbortController().signal);
+  await abandoned;
   await new Promise((resolve) => setImmediate(resolve));
   first.resolve(published());
   await second;
@@ -218,20 +340,22 @@ test("a corrupt cached model never replaces a usable model or enters its account
   assert.ok(model(first, NEW.id));
 });
 test("a rejected publication passes the shared catalog to another account already waiting", async (t) => {
-  const { provider } = await setup(t, DEEPSEEK, "deepseek");
-  network(t, () => published());
+  const { provider, has } = await setup(t, DEEPSEEK, "deepseek");
+  const requests = network(t, () => published());
   let attempts = 0;
   const refresh = (id) =>
     provider(id).refreshModels({
       allowNetwork: true,
       signal: new AbortController().signal,
-      publish: async ({ persist }) => {
+      publish: async ({ persist, update }) => {
         if (!persist) return true;
         attempts++;
         await Promise.resolve();
+        assert.equal(has(id), false, "not visible before the winning update runs");
+        if (attempts > 1) update();
         return attempts > 1;
       },
     });
   await Promise.all(DEEPSEEK.map(refresh));
-  assert.equal(attempts, 2);
+  assert.deepEqual([attempts, requests.length, has(DEEPSEEK[0])], [2, 1, true]);
 });

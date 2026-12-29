@@ -1,5 +1,12 @@
 import { calculated, notCalculated } from "./calculation.mjs";
-import { around, cellsText, cornersOf, rangeName } from "./office-selection.mjs";
+import { CellBlocks } from "./cell-blocks.mjs";
+import { OfficePages } from "./office-pages.mjs";
+import { around, rangeName, selectionOf } from "./office-selection.mjs";
+import { textOf, wordsOf } from "./office-text.mjs";
+import { PageBlocks } from "./page-blocks.mjs";
+import { SheetGrid } from "./sheet-grid.mjs";
+import { goToPlace, placeIn } from "./view.mjs";
+import { WholeValue } from "./whole-value.mjs";
 import { ZipReader } from "./zip-reader.mjs";
 
 const OOXML = "../@silurus/ooxml/dist";
@@ -25,6 +32,7 @@ const KINDS = {
     from: "fromDocument",
     count: "pageCount",
     top: "topVisiblePage",
+    index: "data-page-index",
     go: "scrollToPage",
   },
   slides: {
@@ -34,6 +42,7 @@ const KINDS = {
     from: "fromPresentation",
     count: "slideCount",
     top: "topVisibleSlide",
+    index: "data-slide-index",
     go: "scrollToSlide",
   },
   sheet: { module: "xlsx", engine: "XlsxWorkbook", viewer: "XlsxViewer", from: "fromWorkbook" },
@@ -68,26 +77,31 @@ class OfficeView {
   #changed;
   #query = "";
   #initial;
+  #activate;
+  #opening = false;
+  #whole;
+  #blocks;
 
-  constructor(viewer, book, { changed, kind, activate }, stage) {
+  constructor(viewer, book, { changed, format, kind, activate }, stage) {
     this.#viewer = viewer;
     this.#kind = kind;
     this.#initial = viewer.getScale();
     this.#changed = changed;
+    this.#activate = activate;
     this.#stage = stage;
     this.text = book.text;
     this.#book = book;
     this.unit = kind === KINDS.slides ? "Slide" : "Page";
+    if (kind.count) this.words = wordsOf(format, book, this);
     if (kind === KINDS.sheet) {
+      this.#whole = new WholeValue(stage.firstElementChild);
+      book.chose = () => this.#showWhole();
       this.cell = (ref) => {
         this.#viewer.setSelection(ref);
         this.#viewer.scrollToCell(ref, { align: "center" }).catch((error) => this.#problem(error));
       };
       this.parts = () => [
-        {
-          title: "Sort and filter this sheet",
-          go: () => this.#table(stage, activate).catch((error) => this.#problem(error)),
-        },
+        { title: "Sort and filter this sheet", go: () => this.#showTable(this.#viewer.sheetIndex) },
         ...this.#viewer.sheetNames.map((title, i) => ({
           title,
           go: () => this.#viewer.goToSheet(i).catch((error) => this.#problem(error)),
@@ -100,12 +114,23 @@ class OfficeView {
     this.explain({ note: { text: error.message, title: error.message }, problems: [error.message] });
   }
 
-  async #table(stage, activate) {
+  /** Brings the table a passage is from to the front. */
+  other({ table }) {
+    const index = this.#viewer.sheetNames?.indexOf(table) ?? -1;
+    if (index >= 0) this.#showTable(index);
+  }
+
+  #showTable(index) {
+    if (this.#opening) return;
+    this.#opening = true;
+    this.#table(index)
+      .catch((error) => this.#problem(error))
+      .finally(() => (this.#opening = false));
+  }
+
+  async #table(index) {
     await this.settled;
-    const [{ Table }, data] = await Promise.all([
-      import("./table-view.mjs"),
-      this.#book.table(this.#viewer.sheetIndex),
-    ]);
+    const [{ Table }, data] = await Promise.all([import("./table-view.mjs"), this.#book.table(index)]);
     const layer = document.createElement("div");
     layer.className = "layer sheet-data";
     const table = new Table(layer, { changed: this.#changed }, [data]);
@@ -114,11 +139,28 @@ class OfficeView {
     back.onclick = () => {
       table.dispose();
       layer.remove();
-      activate(this);
+      this.#activate(this);
     };
+    Object.assign(table, { layer: `table ${data.name}`, other: () => back.click() });
     layer.querySelector(".tools").prepend(back);
-    stage.append(layer);
-    activate(table);
+    this.#stage.append(layer);
+    this.#activate(table);
+  }
+
+  /** A cell shows as much of its text as it has room for; what does not fit is said below the sheet. */
+  #showWhole() {
+    const { areas: [area, ...more] = [], range } = this.#selected(1) ?? {};
+    const isOne = area && !more.length && area.top === area.bottom && area.left === area.right;
+    const [cell] = isOne ? range.cells : [];
+    const box = cell?.displayText && this.#viewer.getCellViewportRect(cell.address);
+    if (!box) return this.#whole.hide();
+    this.#whole.showCell(rangeName(area), cell, box, this.scale);
+  }
+
+  #selected(maxCells = MAX_CELLS) {
+    const range = this.#viewer.getSelectionContext?.({ maxCells });
+    const selected = range?.kind === "range" ? selectionOf(range) : undefined;
+    return selected && { ...selected, range };
   }
 
   explain({ note, problems }) {
@@ -143,7 +185,9 @@ class OfficeView {
     this.#book = book;
     layer.className = "layer";
     old.destroy();
-    for (const node of before) node.remove();
+    book.chose = () => this.#showWhole();
+    this.#whole.follow(layer);
+    for (const node of before) if (node.isConnected && node !== layer.nextSibling) node.remove();
     this.#query = "";
     if (query) await this.find(query);
     this.#changed();
@@ -154,49 +198,94 @@ class OfficeView {
     return count && { at: this.#viewer[top] + 1, of: this.#viewer[count] };
   }
 
+  #part(page) {
+    return this.#stage.querySelector(`[${this.#kind.index}="${page}"]`);
+  }
+
+  #scroller(part) {
+    return this.#kind === KINDS.word ? part.parentElement.parentElement : part.parentElement;
+  }
+
+  get spot() {
+    const { scale } = this;
+    const viewer = this.#viewer;
+    if (this.#kind === KINDS.sheet) return { sheet: viewer.sheetIndex, offset: viewer.getViewportOffset(), scale };
+    const page = viewer[this.#kind.top];
+    const part = this.#part(page);
+    return part && { page, ...placeIn(this.#scroller(part), part), scale };
+  }
+
+  async goBack(spot) {
+    const viewer = this.#viewer;
+    if (this.#kind === KINDS.sheet) {
+      if (!(spot.sheet < viewer.sheetNames.length)) return;
+      if (spot.sheet !== viewer.sheetIndex) await viewer.goToSheet(spot.sheet);
+      viewer.setScale(spot.scale);
+      await viewer.setViewportOffset(spot.offset);
+      return;
+    }
+    if (!(spot.page < viewer[this.#kind.count])) return;
+    viewer.setScale(spot.scale);
+    viewer[this.#kind.go](spot.page, { behavior: "auto" });
+    // The engine draws the page only after it has come into view.
+    const end = performance.now() + DRAWN_MS;
+    do {
+      await nextFrame();
+      const part = this.#part(spot.page);
+      if (part) return goToPlace(this.#scroller(part), () => this.#part(spot.page), spot);
+    } while (performance.now() < end);
+  }
+
   get scale() {
     return this.#viewer.getScale();
   }
 
-  selection() {
-    const range = this.#range();
-    return range && cellsText(range.cells);
-  }
-
-  #range() {
-    const chosen = this.#viewer.getSelectionContext?.({ maxCells: MAX_CELLS });
-    return chosen?.kind === "range" ? chosen : undefined;
-  }
-
   /** The cells an answer is about: a sheet is a picture without any text to select. */
   chosen() {
-    const { cells = [], sheetIndex: sheet, sheetName } = this.#range() ?? {};
-    const text = cellsText(cells);
-    if (!text.trim()) return undefined;
-    const corners = cornersOf(cells);
-    return { text, place: `${sheetName}!${rangeName(corners)}`, anchor: JSON.stringify({ sheet, ...corners }) };
+    const selected = this.#selected();
+    if (!selected) return undefined;
+    const { areas, range, text } = selected;
+    const [first, ...more] = areas;
+    const place = `${range.sheetName}!${areas.map(rangeName).join(",")}`;
+    return { text, place, anchor: JSON.stringify({ sheet: range.sheetIndex, ...first, more }) };
+  }
+
+  /** What one can choose here as a whole, see block-set.d.mts. */
+  get blocks() {
+    if (this.#blocks) return this.#blocks;
+    const now = () => ({ viewer: this.#viewer, book: this.#book });
+    this.#blocks = this.#kind.count
+      ? new PageBlocks(new OfficePages(now, this.#stage, this.unit.toLowerCase()))
+      : new CellBlocks(new SheetGrid(now, this.#stage));
+    return this.#blocks;
   }
 
   /** The way back from an answer to its cells. */
-  async choose({ sheet, ...corners }) {
+  async choose({ at, sheet, top, left, bottom, right, more = [], element }) {
+    if (at) this.blocks.reveal(at);
     if (sheet === undefined) return;
     if (sheet !== this.#viewer.sheetIndex) await this.#viewer.goToSheet(sheet);
-    this.#viewer.setSelection(rangeName(corners));
-    await this.#viewer.scrollToCell(rangeName({ ...corners, bottom: corners.top, right: corners.left }), {
-      align: "center",
-    });
+    if (element) return;
+    const areas = [{ top, left, bottom, right }, ...more].map((area) => ({ kind: "cells", ...area }));
+    const first = { row: top, col: left };
+    this.#viewer.setSelection({ areas, activeAreaIndex: 0, activeCell: first, extensionAnchor: first });
+    await this.#viewer.scrollToCell(rangeName({ top, left, bottom: top, right: left }), { align: "center" });
   }
 
-  rects({ sheet, top, left, bottom, right }) {
+  rects({ at, sheet, top, left, bottom, right, more = [], ...block }) {
+    if (at) return this.blocks.rects(at);
     if (sheet !== this.#viewer.sheetIndex) return [];
+    if (block.element) return this.blocks.rects({ state: sheet, ...block });
     // The viewer counts from its own corner, and says where a cell is also when it is out of view.
     const { x, y } = this.#stage.getBoundingClientRect();
     const boxOf = (row, col) => {
       const cell = this.#viewer.getCellViewportRect({ row, col });
       return cell && new DOMRect(x + cell.x, y + cell.y, cell.width, cell.height);
     };
-    const [first, last] = [boxOf(top, left), boxOf(bottom, right)];
-    return first && last ? [around(first, last)] : [];
+    return [{ top, left, bottom, right }, ...more].flatMap((area) => {
+      const [first, last] = [boxOf(area.top, area.left), boxOf(area.bottom, area.right)];
+      return first && last ? [around(first, last)] : [];
+    });
   }
 
   zoom(steps) {
@@ -261,25 +350,50 @@ async function readOffice(bytes, { format, kind, options, password, module, math
     reading[name] = (await import(source))[name];
   }
   const opened = await openDocument(module[kind.engine], bytes, reading, password);
-  return {
+  const book = {
+    /** The user chose other cells of a sheet. */
+    chose: undefined,
     /** `drawn` settles when there is something to see. */
     mount(container) {
       const first = Promise.withResolvers();
-      const viewer = module[kind.viewer][kind.from](container, opened, { ...options, onSheetChange: first.resolve });
+      const viewer = module[kind.viewer][kind.from](container, opened, {
+        ...options,
+        onSheetChange() {
+          first.resolve();
+          options.onSheetChange();
+        },
+        ...(kind.count ? {} : { onSelectionStateChange: () => book.chose?.() }),
+      });
       if (kind.count) return { viewer, settled: opened.waitUntilLayoutComplete() };
       return { viewer, drawn: Promise.race([first.promise, after(DRAWN_MS)]) };
     },
-    // Several companion readers can draw and search the document but cannot export it as Markdown.
-    async text() {
-      try {
-        return await opened.toMarkdown();
-      } catch {
-        return "Only a picture is available for this document; its text could not be extracted.";
+    markdown: () => opened.toMarkdown(),
+    text: () => textOf(book),
+    /** What lies on a page or slide besides its words, each with its place in parts of that. */
+    async elementsOf(page) {
+      if (opened.collectSlideElements) {
+        const { slideHeight, slideWidth } = opened;
+        const elements = await opened.collectSlideElements(page);
+        return elements.map((element) => {
+          const { height, width, x, y } = element.bounds;
+          return {
+            ...element,
+            box: [x / slideWidth, y / slideHeight, (x + width) / slideWidth, (y + height) / slideHeight],
+          };
+        });
       }
+      const { heightPt, widthPt } = opened.pageSize(page);
+      const elements = await opened.collectPageElements(page);
+      return elements.map((element) => {
+        const { heightPt: high, widthPt: wide, xPt, yPt } = element.bounds;
+        return { ...element, box: [xPt / widthPt, yPt / heightPt, (xPt + wide) / widthPt, (yPt + high) / heightPt] };
+      });
     },
+    sheet: (index) => opened.getWorksheet(index),
+    cellText: (sheet, cell) => opened.cellText(sheet, cell),
     async table(index) {
       const sheet = await opened.getWorksheet(index);
-      const rows = [];
+      const [rows, lines] = [[], []];
       let width = 0;
       for (const source of sheet.rows) {
         if (source.hidden || !source.cells.length) continue;
@@ -291,20 +405,26 @@ async function readOffice(bytes, { format, kind, options, password, module, math
         }
         width = Math.max(width, row.length);
         rows.push(row);
+        lines.push(source.index);
       }
       if (!width || width * rows.length > 1_000_000) throw new Error("Expected a sheet with 1 to 1,000,000 cells.");
-      const head = rows.shift();
-      const columns = Array.from({ length: width }, (_, i) => head[i] ?? "");
-      return { columns, rows, name: sheet.name };
+      const [names, head] = [rows.shift(), lines.shift()];
+      const columns = Array.from({ length: width }, (_, i) => names[i] ?? "");
+      return { columns, rows, name: sheet.name, head, lines };
     },
     close: () => opened.destroy(),
   };
+  return book;
 }
 
 async function showOffice(stage, office, how) {
   const { kind } = how;
   stage.replaceChildren();
-  const { drawn, viewer, settled } = office.mount(stage);
+  // What a sheet says below itself takes its room from this one.
+  const container = kind.count
+    ? stage
+    : stage.appendChild(Object.assign(document.createElement("div"), { className: "layer" }));
+  const { drawn, viewer, settled } = office.mount(container);
   await drawn;
   if (kind.count && viewer.getScale() > MAX_FIT) viewer.setScale(1.25);
   const view = new OfficeView(viewer, office, how, stage);
@@ -367,6 +487,8 @@ export async function openView(stage, { reader, format, source, changed, passwor
     onVisiblePageChange: changed,
     onVisibleSlideChange: changed,
     onScaleChange: changed,
+    onSheetChange: changed,
+    onViewportChange: changed,
   };
   const how = { changed, format, kind, options, password, module, math, activate };
   if (calculation) return openWorkbook(stage, bytes, how, calculation);

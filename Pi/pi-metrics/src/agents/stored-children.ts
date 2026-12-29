@@ -1,9 +1,10 @@
-import { AGENT_MODES, isIdentifier, isSessionPath, isToolCallId } from "../contract/observation.ts";
-import { holds, isString, matching, oneOf, orNull, type Check } from "../contract/shape.ts";
 import { isRecord } from "../kit/json.ts";
+import { AGENT_MODES } from "../kit/metrics/contract.ts";
+import { isIdentifier, isSessionPath, isToolCallId } from "../kit/metrics/observation.ts";
+import { holds, isString, matching, oneOf, orNull, type Check } from "../kit/shape.ts";
 import { isCount, isMeasure } from "../numbers.ts";
-import { emptyTotals, promptTokens, type Totals } from "../usage/totals.ts";
-import { costOf, exitCodeOf, isShellTask, modelRef, type ToolChild } from "./tool-children.ts";
+import { emptyTotals } from "../usage/totals.ts";
+import { childrenIn, exitCodeOf, isShellTask, type ToolChild } from "./tool-children.ts";
 
 const PLAIN = /^[^\x00-\x1f\x7f-\x9f]*$/;
 const plain = matching(PLAIN);
@@ -55,120 +56,43 @@ export function readChildren(data: unknown): StoredChildren | undefined {
   return children.length ? { version: 1, toolCallId, toolName, children } : undefined;
 }
 
-interface DelegatedUsage {
-  slot: number;
-  agent: string;
-  model: string | null;
-  exitCode: number | null;
-  input: number | null;
-  output: number | null;
-  cacheRead: number | null;
-  cacheWrite: number | null;
-  cost: number | null;
-  costFromProvider?: boolean;
-  turns: number | null;
-}
-
-/** The numbers of a result of the `subagent` tool, kept in case its details are pruned. */
-export interface Delegation {
-  version: 1;
-  toolResultEntryId: string;
-  toolCallId: string;
-  mode: "single" | "parallel" | "chain";
-  results: DelegatedUsage[];
-}
-
-const count = (value: unknown): number | null => (isCount(value) ? value : null);
-
-function delegatedUsage(raw: unknown, slot: unknown, usage: unknown): DelegatedUsage[] {
-  if (!isRecord(raw) || !isRecord(usage) || !isIdentifier(raw.agent) || !isCount(slot) || !slot) return [];
-  const exitCode = exitCodeOf(raw.exitCode);
-  if (exitCode === undefined) return [];
-  const { cost } = usage;
-  const priced = usage.costFromProvider === true || (isRecord(cost) && cost.totalFromProvider === true);
-  return [
-    {
-      slot,
-      agent: raw.agent,
-      model: isIdentifier(raw.model) ? raw.model : null,
-      exitCode,
-      input: count(usage.input),
-      output: count(usage.output),
-      cacheRead: count(usage.cacheRead),
-      cacheWrite: count(usage.cacheWrite),
-      cost: costOf(cost),
-      ...(priced ? { costFromProvider: true } : {}),
-      turns: count(usage.turns),
-    },
-  ];
-}
-
-function delegation(
-  mode: unknown,
-  toolCallId: unknown,
-  toolResultEntryId: unknown,
-  results: DelegatedUsage[],
-): Delegation | undefined {
-  if (mode !== "single" && mode !== "parallel" && mode !== "chain") return undefined;
-  if (!isToolCallId(toolCallId) || !isIdentifier(toolResultEntryId) || !results.length) return undefined;
-  return { version: 1, toolResultEntryId, toolCallId, mode, results };
-}
-
-export function delegationOf(details: unknown, toolCallId: string, toolResultEntryId: string): Delegation | undefined {
-  if (!isRecord(details) || !Array.isArray(details.results)) return undefined;
-  const results = details.results.flatMap((raw, index) =>
-    delegatedUsage(raw, index + 1, isRecord(raw) ? raw.usage : undefined),
-  );
-  return delegation(details.mode, toolCallId, toolResultEntryId, results);
-}
-
-/** The same numbers read back; they lie flat in the stored results. */
-export function readDelegation(data: unknown): Delegation | undefined {
-  if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.results)) return undefined;
-  const results = data.results.flatMap((raw) => delegatedUsage(raw, isRecord(raw) ? raw.slot : undefined, raw));
-  return delegation(data.mode, data.toolCallId, data.toolResultEntryId, results);
-}
-
-/** The agents of a delegation, as they would be read from the details that are gone. */
-export function delegatedChildren(
-  { toolCallId, toolResultEntryId, results }: Delegation,
-  nativeIncluded: boolean,
-): ToolChild[] {
-  return results.map((result) => {
-    const { slot, agent, model, exitCode, turns, cost, costFromProvider } = result;
-    const prompt = {
-      input: result.input ?? 0,
-      cacheRead: result.cacheRead ?? 0,
-      cacheWrite: result.cacheWrite ?? 0,
-    };
-    const output = result.output ?? 0;
-    const tokens: Totals = {
-      ...emptyTotals(),
-      ...prompt,
-      output,
-      totalTokens: promptTokens(prompt) + output,
-      cost: cost ?? 0,
-    };
-    return {
-      key: `${toolCallId}\0${slot}\0${agent}`,
-      mode: "subagent",
-      toolName: "subagent",
-      toolCallId,
-      toolResultEntryId,
-      slot,
-      agentId: agent,
-      label: agent,
-      parentAgentId: null,
-      ...modelRef(undefined, model),
-      status: exitCode === null ? "interrupted" : exitCode === 0 ? "complete" : "error",
-      exitCode,
-      turns: turns ?? 0,
-      durationMs: null,
-      tokens,
-      ...(costFromProvider ? { costFromProvider } : {}),
-      nativeIncluded,
-      sessionId: null,
-      sessionFile: null,
-    };
+/** Before v3 the numbers of a subagent result were copied in case a session lost its details. */
+export function legacyChildren(data: unknown, native: boolean): ToolChild[] {
+  if (!isRecord(data) || data.version !== 1 || !Array.isArray(data.results)) return [];
+  const { toolCallId, toolResultEntryId: entryId, mode } = data;
+  if (
+    !isToolCallId(toolCallId) ||
+    !isIdentifier(entryId) ||
+    (mode !== "single" && mode !== "parallel" && mode !== "chain")
+  )
+    return [];
+  const results = data.results.flatMap((item) => {
+    if (
+      !isRecord(item) ||
+      !isIdentifier(item.agent) ||
+      !isCount(item.slot) ||
+      !item.slot ||
+      exitCodeOf(item.exitCode) === undefined
+    )
+      return [];
+    const { agent, slot, model, exitCode, turns, input, output, cacheRead, cacheWrite, cost, costFromProvider } = item;
+    return [
+      {
+        agent,
+        slot,
+        model,
+        exitCode,
+        status: exitCode === null ? "interrupted" : undefined,
+        usage: {
+          turns,
+          input,
+          output,
+          cacheRead,
+          cacheWrite,
+          cost: { total: cost, totalFromProvider: costFromProvider },
+        },
+      },
+    ];
   });
+  return childrenIn({ results }, { toolCallId, toolName: "subagent", entryId, native, status: "complete" });
 }

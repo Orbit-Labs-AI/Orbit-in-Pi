@@ -31,7 +31,7 @@ function lifecycle({ arrow, card, dot, pal, rule, text }) {
     ]),
     message(0.5, 7.5, "well", { value: "task_start ×2", size: 13 }),
     message(8.5, 25.5, "well", { en: "Pi edits code and answers you", zh: "Pi 继续改代码、回答你的问题" }),
-    message(26.5, 39.5, "well", [{ value: "completed ", color: pal.good }, "unit-tests"]),
+    message(26.5, 39.5, "well", [{ value: "completed ", color: pal.good }, "unit-tests · 22s"]),
     card({ x: tests, y: 204, width: second(26) - tests, height: 32, radius: 8, tone: "good" }),
     task(220, tests, second(26), "unit-tests", "42 passed", pal.good),
     `<path d="M${edge} 252H${server + 8}a8 8 0 0 0-8 8v16a8 8 0 0 0 8 8H${edge}z" fill="${pal.soft}"/>`,
@@ -43,8 +43,11 @@ function lifecycle({ arrow, card, dot, pal, rule, text }) {
 }
 
 const STRIP = { x: 440, text: 456, right: 792 };
+/** The bottom of the chat: the input field, and the tasks in the row below it. */
+const INPUT = { y: 344, height: 36 };
+const ROW = 404;
 
-function panes({ card, dot, meter, pal, rule, text, textBox, windowFrame }) {
+function panes({ card, dot, meter, pal, pointer, rule, text, textBox, windowFrame }) {
   const mono = (cy, value, look) => text({ x: STRIP.text, cy, value, size: 13, mono: true, ...look });
   const pane = (y, name) => [
     mono(y + 20, name, { bold: true, color: pal.ink }),
@@ -70,14 +73,18 @@ function panes({ card, dot, meter, pal, rule, text, textBox, windowFrame }) {
       mono: true,
     }),
   ];
+  const listed = (x, name) => [
+    dot({ cx: x, cy: ROW }),
+    text({ x: x + 12, cy: ROW, value: name, size: 13, mono: true, color: pal.ink }),
+  ];
   const command = (x, name, about) => [
-    text({ x, cy: 392, value: name, size: 13, mono: true, bold: true, color: pal.accent }),
-    text({ x, cy: 414, value: about, size: 13, color: pal.muted }),
+    text({ x, cy: 458, value: name, size: 13, mono: true, bold: true, color: pal.accent }),
+    text({ x, cy: 480, value: about, size: 13, color: pal.muted }),
   ];
   return [
-    windowFrame({ x: FULL.x, y: 104, width: FULL.width, height: 256, title: "Rex" }),
-    rule({ from: [STRIP.x, 140], to: [STRIP.x, 360] }),
-    rule({ from: [STRIP.x, 250], to: [FULL.right, 250] }),
+    windowFrame({ x: FULL.x, y: 104, width: FULL.width, height: 322, title: "Rex" }),
+    rule({ from: [STRIP.x, 140], to: [STRIP.x, 426] }),
+    rule({ from: [STRIP.x, 283], to: [FULL.right, 283] }),
     card({ x: 44, y: 152, width: 384, height: 40, radius: 8, tone: "well" }),
     text({
       x: 58,
@@ -89,7 +96,7 @@ function panes({ card, dot, meter, pal, rule, text, textBox, windowFrame }) {
     started(244, "unit-tests"),
     textBox({
       x: 58,
-      y: 272,
+      y: 268,
       width: 340,
       height: 60,
       leading: 22,
@@ -98,15 +105,22 @@ function panes({ card, dot, meter, pal, rule, text, textBox, windowFrame }) {
         zh: "两个任务都在旁边运行。\n我先看解析器，需要时再读输出。",
       },
     }),
+    card({ x: 44, y: INPUT.y, width: 384, height: INPUT.height, radius: 8 }),
+    rule({ from: [58, INPUT.y + 10], to: [58, INPUT.y + 26], color: pal.ink, width: 1.5 }),
+    card({ x: 320, y: ROW - 13, width: 108, height: 26, radius: 6, tone: "soft" }),
+    listed(222, "unit-tests"),
+    listed(334, "dev-server"),
+    pointer({ x: 398, y: ROW + 3 }),
+    card({ x: STRIP.x + 8, y: 146, width: FULL.right - STRIP.x - 16, height: 28, radius: 6, tone: "soft" }),
     pane(140, "bg: dev-server"),
-    mono(192, "VITE v6.1.0  ready in 240 ms"),
-    mono(216, "→ Local: localhost:5173"),
-    pane(250, "bg: unit-tests"),
-    mono(302, "test_parser.py ........."),
-    meter({ x: STRIP.text, cy: 328, width: 264, share: 48 / 62 }),
-    text({ x: STRIP.right, cy: 328, value: "48 / 62", size: 13, color: pal.ink, anchor: "end" }),
-    command(FULL.x, "/bg panes close", { en: "hides the panes; the tasks go on", zh: "收起面板，任务继续运行" }),
-    command(STRIP.x, "/bg panes rw", { en: "lets you type into new panes", zh: "让新面板接受你的输入" }),
+    mono(196, "VITE v6.1.0  ready in 240 ms"),
+    mono(222, "→ Local: localhost:5173"),
+    pane(283, "bg: unit-tests"),
+    mono(339, "test_parser.py ........."),
+    meter({ x: STRIP.text, cy: 368, width: 264, share: 48 / 62 }),
+    text({ x: STRIP.right, cy: 368, value: "48 / 62", size: 13, color: pal.ink, anchor: "end" }),
+    command(FULL.x, "/bg panes close", { en: "closes the panes; the tasks go on", zh: "关闭窗格，任务继续运行" }),
+    command(STRIP.x, "/bg panes rw", { en: "lets you type into new panes", zh: "让新窗格接受你的输入" }),
   ];
 }
 
@@ -123,11 +137,14 @@ export const figures = [
   },
   {
     id: "panes",
-    height: 444,
-    title: { en: "Live Rex panes beside Pi", zh: "在 Rex 中并排查看任务输出" },
+    height: 510,
+    title: {
+      en: "In Rex, a click below the input field opens or closes a task's pane",
+      zh: "在 Rex 里，点输入框下方的任务，就能打开或关闭它的窗格",
+    },
     subtitle: {
       en: "Up to 8 task panes share one strip at the side and close when their task ends",
-      zh: "最多 8 个任务面板共用侧边一栏，任务结束后自动关闭",
+      zh: "最多 8 个任务窗格共用侧边一栏，任务结束后自动关闭",
     },
     render: panes,
   },

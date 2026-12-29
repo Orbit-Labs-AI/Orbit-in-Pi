@@ -8,9 +8,6 @@ const MAX_LENGTH = 300;
 
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
-export const oneLine = (value: string, limit = MAX_LENGTH): string =>
-  plainLine(value).replace(/\s+/g, " ").trim().slice(0, limit);
-
 /** `page.html:12:5` for a place in one of the page's own files. */
 function place(url: unknown, line: unknown, column: unknown): string {
   const name = decoded(basename(URL.parse(text(url))?.pathname ?? ""));
@@ -35,7 +32,8 @@ export class PageProblems {
   }
 
   add(message: string): void {
-    if (message && this.#found.size < MAX_PROBLEMS) this.#found.add(oneLine(message));
+    if (message && this.#found.size < MAX_PROBLEMS)
+      this.#found.add(plainLine(message).replace(/\s+/g, " ").trim().slice(0, MAX_LENGTH));
   }
 
   exception(details: ExceptionDetails): void {

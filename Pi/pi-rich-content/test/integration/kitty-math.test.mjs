@@ -185,10 +185,12 @@ for (const layout of [true, false])
       "| a | b |\n|---|---|\n| $\\begin{equation}t\\end{equation}$ | $\\begin{equation}u\\end{equation}$ |",
       "```math\n\\begin{gather}f\\\\g\\end{gather}\n```",
       `<div>\n${equation("h")}\n</div>`,
+      `<p>${equation("p")}</p><p>${equation("p")}</p>`,
+      `- <div>${equation("p")}</div>`,
       equation("z"),
     ].join("\n\n");
     for (const width of [80, 60])
-      assert.deepEqual(numbersOf(await show(answer, width)), [1, undefined, 3, 4, 5, 6, 7, 8, 10, 11]);
+      assert.deepEqual(numbersOf(await show(answer, width)), [1, undefined, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14]);
   });
 
 test("a tag or a number stands at the edge of its line, however large the cells are", async (t) => {

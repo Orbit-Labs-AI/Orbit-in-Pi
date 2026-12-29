@@ -9,6 +9,7 @@ import { maintenanceCommands, type PackageLifecycle } from "./kit/lifecycle/life
 import { settingsCommands } from "./kit/settings/commands.ts";
 import { orchestratorChoices } from "./models/orchestrator.ts";
 import type { Plugin } from "./plugin.ts";
+import { field } from "./values.ts";
 
 const bodiesModule = lazy(() => import("./commands/bodies.ts"));
 const uninstallModule = lazy(() => import("./commands/uninstall.ts"));
@@ -21,7 +22,8 @@ const words = (...names: readonly string[]): Candidate[] => names.map((word) => 
 const choicesIn = (takes = ""): Candidate[] =>
   words(...takes.replace(/^\[|\]$/g, "").split("|")).filter(({ word }) => /^[\w-]+$/.test(word));
 
-function subcommands({ accounts, catalog }: Plugin): Declared[] {
+function subcommands(plugin: Plugin): Declared[] {
+  const { accounts, catalog } = plugin;
   const ids = (): Candidate[] => words(...accounts.ids);
   return [
     { name: "status", about: "Accounts, processes, bridge, panes and the main settings" },
@@ -64,6 +66,25 @@ function subcommands({ accounts, catalog }: Plugin): Declared[] {
       about: "Run an AGY Swarm of agents, and watch its board",
     },
     {
+      name: "activity",
+      takes: "[@<agent>|#<message>]",
+      about: "What AGY's agents say and do: all of them, one, or a message in full",
+      complete: ([about]) =>
+        about === undefined ? words(...(plugin.runtime?.swarms.agents ?? []).map((name) => `@${name}`)) : undefined,
+    },
+    {
+      name: "run",
+      takes: "<command> [<task>]",
+      about: "Run any command AGY offers here, also of your skills and plugins",
+      complete: async ([command]) => {
+        if (command !== undefined) return undefined;
+        const { commands, host } = await plugin.load();
+        const ctx = host.session.context;
+        const offered = ctx ? await commands.offered(ctx) : [];
+        return offered.map(({ name, description }) => ({ word: name, ...field("about", description) }));
+      },
+    },
+    {
       name: "btw",
       takes: "<question>",
       about: "Ask AGY something beside the conversation, which stays as it is",
@@ -86,10 +107,9 @@ function subcommands({ accounts, catalog }: Plugin): Declared[] {
     { name: "plugins", about: "AGY's plugins" },
     { name: "hooks", about: "AGY's hooks" },
     { name: "permissions", about: "AGY's tool permissions" },
-    { name: "skills", about: "AGY's skills, built in and yours" },
     { name: "agents", about: "AGY's custom agents" },
     { name: "changelog", about: "What is new in agy" },
-    { name: "commands", about: "The commands AGY offers right now" },
+    { name: "commands", about: "What /agy run can start here, with AGY's descriptions" },
   ];
 }
 
@@ -100,6 +120,7 @@ export const NATIVE = ["swarm", ...AGY_COMMANDS.map(({ name }) => name), "btw", 
 const FORMER: Readonly<Record<string, string>> = {
   login: "accounts login",
   logout: "accounts logout",
+  skills: "commands",
   "close-panes": "panes close",
   profile: "set acp.profile",
   mode: "set acp.mode",
@@ -128,13 +149,14 @@ export function commandHub(plugin: Plugin, lifecycle: PackageLifecycle): Command
       notes: () => [
         "",
         `/agy set commands.native on also makes these commands of their own: ${NATIVE.map((name) => `/${name}`).join(" ")}`,
+        "Screens of AGY's own, such as /config or /theme, are in its terminal: run agy in a shell.",
       ],
     },
     [
       ...subcommands(plugin).map((subcommand): Subcommand => ({
         ...subcommand,
-        complete: (before) =>
-          subcommand.complete?.(before) ?? (before.length ? undefined : choicesIn(subcommand.takes)),
+        complete: async (before) =>
+          (await subcommand.complete?.(before)) ?? (before.length ? undefined : choicesIn(subcommand.takes)),
         run: runs(subcommand.name),
       })),
       ...AGY_COMMANDS.map(({ name, takes, about }) => ({ name, takes, about, run: sends(name) })),

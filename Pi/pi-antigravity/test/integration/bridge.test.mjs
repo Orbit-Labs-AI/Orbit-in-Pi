@@ -204,7 +204,9 @@ test("files with long results are swept when the bridge starts and when it ends"
   await bridge.close();
   assert.deepEqual(readdirSync(savedTextsDir), []);
   old();
-  await bridge.start();
+  const next = new McpBridge({ savedTextsDir });
+  t.after(() => next.close());
+  await next.start();
   assert.deepEqual(readdirSync(savedTextsDir), []);
 });
 
@@ -295,7 +297,7 @@ test("a tool that outlasts the limit fails its call, and the turn goes with it",
   assert.deepEqual(bridge.pendingCallIds(), []);
 });
 
-test("whoever starts the bridge at the same time gets the same one, and one closed meanwhile is none", async (t) => {
+test("whoever starts the bridge at the same time gets the same one, and one that is closed stays closed", async (t) => {
   const bridge = new McpBridge({ savedTextsDir: tempDir(t) });
   t.after(() => bridge.close());
   const [a, b, c] = await Promise.all([bridge.start(), bridge.start(), bridge.ready()]);
@@ -306,6 +308,5 @@ test("whoever starts the bridge at the same time gets the same one, and one clos
   await racing.close();
   await assert.rejects(starting, /closed during startup/);
   assert.equal(racing.endpoint, undefined);
-  assert.notEqual((await racing.start()).port, a.port);
-  await racing.close();
+  assert.equal(await racing.ready(), null, "a warm-up that comes late opens no server nobody would close");
 });

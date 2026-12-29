@@ -36,8 +36,10 @@ export class ImageLayers<T extends Layer> {
     this.#terminal = undefined;
   }
 
+  /** The input field is drawn before the chat, and says itself which pictures it still shows. */
   renew() {
-    for (const layer of this.all) layer.renew();
+    this.transcript.renew();
+    this.draft.renew();
   }
 
   dispose() {

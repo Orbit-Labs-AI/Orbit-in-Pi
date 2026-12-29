@@ -1,6 +1,5 @@
-export function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
-}
+import { shellQuote } from "../kit/programs.ts";
+import { endMark } from "../protocol.mjs";
 
 /** tmux expands # formats in a working directory, and in a pipe-pane command also the % sequences of strftime. */
 export function escapeFormat(text: string): string {
@@ -17,16 +16,22 @@ export function tmuxWord(text: string): string {
 }
 
 /**
- * Appends output as it comes: `head -c` instead of `cat` would hold that of a running task back. macOS's /bin/sh counts
- * ulimit -f in blocks of 1024 bytes, dash in 512, where the limit is half as high.
+ * Saves what comes in, as it comes, up to a limit, and at the end what was too much: a failed command says why last.
+ * tee goes on past the limit, where another reader would miss what was read ahead of it. The log is cut if it does not
+ * end as the output did. A log that was deleted meanwhile is none of these, and its successor has a logger of its own.
  */
-export function cappedAppend(file: string, maxBytes: number): string {
-  const target = shellQuote(file);
-  const blocks = Math.max(1, Math.ceil(maxBytes / 1024));
-  const notice = shellQuote("\n[pi-background-task: output.log reached its size limit; later output was not saved]\n");
-  return `(ulimit -f ${blocks}; exec cat >> ${target}) 2>/dev/null; [ $? -lt 128 ] || printf '%s' ${notice} >> ${target}`;
+export function logger(log: string, maxBytes: number): string {
+  const [file, mark] = [log, endMark(log)].map(shellQuote);
+  const end = `${file}.$$`;
+  const blocks = Math.max(1, Math.ceil(maxBytes / (process.platform === "darwin" ? 1024 : 512)));
+  const notice = shellQuote(
+    "\n[pi-background-task: output.log reached its size limit; the last 64 KiB of the output follow]\n",
+  );
+  const save = `(trap '' XFSZ; ulimit -f ${blocks}; exec tee -a ${file}) 2>/dev/null | tail -c 65536 > ${end}`;
+  const compare = `tail -c 65536 ${file} | cmp -s - ${end}`;
+  return `${save}; ${compare}; [ $? != 1 ] || { printf '%s' ${notice}; cat ${end}; } >> ${file}; mv ${end} ${mark}`;
 }
 
-export function saveOutput(file: string, maxBytes: number): string {
-  return escapePipe(cappedAppend(file, maxBytes));
+export function saveOutput(log: string, maxBytes: number): string {
+  return escapePipe(logger(log, maxBytes));
 }

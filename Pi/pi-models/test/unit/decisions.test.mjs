@@ -92,6 +92,16 @@ test("each request starts with the next key, and keys that rest come last, the o
   assert.deepEqual(starts, ["k3", "new"], "a key put in place of a rejected one does not rest");
 });
 
+test("a removed key loses its cooldown even if the same value is added again", (t) => {
+  const slots = { "google-api-1": apiKey("first"), "google-api-2": apiKey("second") };
+  const { pool, store, keys } = setup(t, slots);
+  pool.rest(pool.keys[0], 60_000);
+  store({ "google-api-2": slots["google-api-2"] });
+  assert.deepEqual(keys(), ["second"]);
+  store(slots);
+  assert.equal(pool.inTurn()[0].key, "first");
+});
+
 test("a slot that holds a command gives the key Pi got from that command, and the command itself is never a key", async (t) => {
   const { pool, store } = setup(t, {
     "google-api-1": apiKey("!op read op://vault/gemini"),
@@ -176,14 +186,50 @@ test("a command reconfigured under the same name cannot keep an old resolved val
   store(slot("second"));
   assert.deepEqual(keys(), []);
 });
-test("a late command resolution cannot undo a newer lookup", async (t) => {
-  const { pool, keys } = setup(t, { "google-api-1": apiKey("!one") });
+test("simultaneous requests share a command and both get the only key, even if an unrelated slot changes", async (t) => {
+  const slots = { "google-api-1": apiKey("!one") };
+  const { pool, keys, store } = setup(t, slots);
+  const ready = [Promise.withResolvers(), Promise.withResolvers()];
+  let calls = 0;
+  const lookup = async () => ready[calls++].promise;
+  const ask = async () => {
+    await pool.resolveCommands(lookup);
+    return keys();
+  };
+  const first = ask();
+  store({ ...slots, unrelated: apiKey("other") });
+  const second = ask();
+  ready[0].resolve("resolved");
+  const received = await first;
+  ready[1].resolve("resolved");
+  assert.deepEqual([received, await second], [["resolved"], ["resolved"]]);
+  assert.equal(calls, 1);
+  await pool.resolveCommands(async () => "next");
+  assert.deepEqual(keys(), ["next"], "a later request resolves the command again");
+});
+
+test("a late command resolution cannot undo a newer lookup for a replaced slot", async (t) => {
+  const { pool, keys, store } = setup(t, { "google-api-1": apiKey("!one") });
   const late = Promise.withResolvers();
   const older = pool.resolveCommands(() => late.promise);
+  store({ "google-api-1": apiKey("!two") });
   await pool.resolveCommands(async () => "new");
   late.resolve("old");
   await older;
   assert.deepEqual(keys(), ["new"]);
+});
+
+test("a pending command cannot restore a removed slot, even if it is added again", async (t) => {
+  const slots = { "google-api-1": apiKey("!one") };
+  const { pool, keys, store } = setup(t, slots);
+  const late = Promise.withResolvers();
+  const command = pool.resolveCommands(() => late.promise);
+  store({});
+  assert.deepEqual(keys(), []);
+  store(slots);
+  late.resolve("obsolete");
+  await command;
+  assert.deepEqual(keys(), []);
 });
 
 test("a stale registry that throws before returning a promise still withdraws its old key", async (t) => {

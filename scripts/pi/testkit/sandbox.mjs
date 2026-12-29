@@ -22,7 +22,7 @@ const SETTINGS = {
 };
 const BARE = ["--offline", "--no-mcp", "--no-skills", "--no-context-files", "--no-prompt-templates"];
 
-export function sandboxEnvironment(root, env = {}) {
+function sandboxEnvironment(root, env = {}) {
   for (const name of ["home", "agent", "project", "bin", "tmp", "mcp"]) mkdirSync(join(root, name));
   return {
     PATH: `${join(root, "bin")}:${process.env.PATH}`,
@@ -63,12 +63,23 @@ export class PiSandbox {
   #extensions = [];
 
   /**
-   * `tools` are tool folders, loaded as npm installs them; `extensions` further files. `respond` is what the model
+   * `tools` are tool folders, loaded as npm installs them; `extensions` further files, and `first` those that Pi loads
+   * before the tools, which is also the order it stops them in. `respond` is what the model
    * says (see LoopbackModel), `files` go into the agent folder, `programs` are scripts put first on PATH.
    */
   static async create(
     t,
-    { tools = [], extensions = [], respond, model, settings = {}, files = {}, programs = {}, env = {} } = {},
+    {
+      first = [],
+      tools = [],
+      extensions = [],
+      respond,
+      model,
+      settings = {},
+      files = {},
+      programs = {},
+      env = {},
+    } = {},
   ) {
     const pi = new PiSandbox();
     pi.root = tempDir(t, "orbit-pi-");
@@ -81,7 +92,7 @@ export class PiSandbox {
       ...files,
     });
     for (const [name, script] of Object.entries(programs)) pi.program(name, script);
-    pi.#extensions = [...tools.map((tool) => join(packedTool(tool), "index.ts")), ...extensions];
+    pi.#extensions = [...first, ...tools.map((tool) => join(packedTool(tool), "index.ts")), ...extensions];
     return pi;
   }
 

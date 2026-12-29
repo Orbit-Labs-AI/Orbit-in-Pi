@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,13 +17,15 @@ const data = (pi, type) =>
     .session("work")
     .filter((entry) => entry.customType === type)
     .map((entry) => entry.data);
-const runs = (pi) => data(pi, "orbit.pi-metrics.run.v2").filter((run) => run.state === "settled");
-const records = (pi) => data(pi, "orbit.pi-metrics.v2");
+const runs = (pi) => data(pi, "orbit.pi-metrics.activity.v3").filter((run) => run.aborted === false);
+const records = (pi) => data(pi, "orbit.pi-metrics.v3");
 const quiet = (view) => !view.includes("Working") && !view.includes("Compacting");
-const footerOnce = (ui) => {
-  const visible = ui.rows.join("\n");
-  for (const text of ["◷ TTFT", "◫ CTX"]) assert.equal(visible.split(text).length, 2, visible);
-  assert.doesNotMatch(visible, errors);
+/** The regular mode draws from the changed row down: one look can fall between two frames, before the footer is back. */
+const footerOnce = async (ui) => {
+  const visible = () => ui.rows.join("\n");
+  const once = (view) => ["◷ TTFT", "◫ CTX"].every((text) => view.split(text).length === 2);
+  await ui.see(() => once(visible()), "each line of the footer once", 5000);
+  assert.doesNotMatch(visible(), errors);
 };
 const paste = (ui, text) => ui.type("\x1b[200~" + text + "\x1b[201~");
 
@@ -34,6 +36,8 @@ test("the seven bundled plugins start quietly and offer help, native accounts an
   const ui = open({ rows: 84 });
   const start = await ui.see(hasFooter, "the three-line footer");
   assert.doesNotMatch(start, errors);
+  const entries = readJson(join(bundle(), "package.json")).pi.extensions;
+  assert.equal(readdirSync(join(pi.leftovers, "jiti")).length, entries.length, "Pi translates only the entries");
   const controls = /^\[Input: ON +\] +\[Instruction: OFF\] +\[Output: OFF\] +click to toggle$/;
   const unexpected = start
     .split("\n")
@@ -81,7 +85,7 @@ test("the seven bundled plugins start quietly and offer help, native accounts an
   assert.equal(new Set(names).size, names.length);
   assert.ok(names.includes("artifact") && names.includes("codemode"));
   assert.ok(!names.some((name) => name.startsWith("task_")), "task tools are deferred to codemode");
-  footerOnce(ui);
+  await footerOnce(ui);
   await ui.exit();
 });
 
@@ -99,7 +103,7 @@ test("three bundled copies of the kit share the Rex strip; nested task and MCP c
   await ui.see(hasFooter);
   ui.send("Build");
   await ui.see(
-    (view) => quiet(view) && view.includes("Build accepted.") && view.includes("1 bg task"),
+    (view) => quiet(view) && view.includes("Build accepted.") && view.includes("● build"),
     "one live task",
     12000,
   );
@@ -107,7 +111,12 @@ test("three bundled copies of the kit share the Rex strip; nested task and MCP c
   assert.match(textOf(pi.model.requests[1].messages.at(-1)), /\["running",1,"Local match: together"\]/);
   await until(() => runs(pi).length, "persisted metrics");
   assert.deepEqual(
-    runs(pi).flatMap((run) => run.tools.map((tool) => tool.toolName)),
+    records(pi).flatMap((record) =>
+      (record.scripts ?? []).flatMap(({ id }) => {
+        const result = pi.session("work").find(({ message }) => message?.toolCallId === id)?.message;
+        return [result.toolName, ...result.details.calls.map((call) => call.name)];
+      }),
+    ),
     ["codemode", "task_start", "task_status", "mcp__fixture__search"],
   );
   const commands = {
@@ -143,10 +152,10 @@ test("three bundled copies of the kit share the Rex strip; nested task and MCP c
     }
     for (const name of close) await change(name, false);
   }
-  footerOnce(ui);
+  await footerOnce(ui);
   ui.send("/reload");
   await ui.see(
-    (view) => view.includes("Reloaded") && view.includes("1 bg task") && hasFooter(view),
+    (view) => view.includes("Reloaded") && view.includes("● build") && hasFooter(view),
     "the same task after reload",
   );
   ui.send("/metrics pane");
@@ -157,14 +166,14 @@ test("three bundled copies of the kit share the Rex strip; nested task and MCP c
   await layout("pi");
   ui.send("/new");
   await ui.see(
-    (view) => !view.includes("Build accepted.") && !view.includes("1 bg task") && hasFooter(view),
+    (view) => !view.includes("Build accepted.") && view.includes("● build") && hasFooter(view),
     "a new branch",
   );
   ui.send("/bg tasks all");
   await ui.see(/all project history[^]*● build/);
   ui.key("Escape");
   await ui.see((view) => !view.includes("Background Tasks"), "the panel closes");
-  footerOnce(ui);
+  await footerOnce(ui);
   await ui.exit();
   await layout("pi");
 });
@@ -195,12 +204,14 @@ test("Antigravity's local ACP turn reaches the metrics footer and its request re
   await ui.see(/Local AGY reply\.[^]*IN 51\s+↙ OUT 9/);
   await until(() => records(pi).length, "Antigravity usage");
   assert.deepEqual(
-    records(pi).map((r) => [r.provider, r.usage.input, r.usage.output]),
+    records(pi)
+      .map(({ reply }) => pi.session("work").find(({ id }) => id === reply).message)
+      .map((r) => [r.provider, r.usage.input, r.usage.output]),
     [["antigravity-1", 51, 9]],
   );
   assert.equal(agy.prompts.length, 1);
   assert.equal(pi.model.requests.length, 0);
-  footerOnce(ui);
+  await footerOnce(ui);
   await ui.exit();
 });
 
@@ -227,8 +238,8 @@ for (const mode of ["fullscreen", "regular"])
       paste(ui, file);
       const label = index === 1 ? "[Image #2]" : "[Image #1]";
       await ui.see((view) => view.includes(title) && view.includes(label + " diagram.png"), "draft " + label);
-      footerOnce(ui);
-      if (width === 200) assert.match(ui.rows.join("\n"), /1 bg task/);
+      await footerOnce(ui);
+      if (width === 200) assert.match(ui.rows.join("\n"), /● live/);
       ui.key("Enter");
       await ui.see(
         (view) => view.includes("Rendered " + (index + 1)) && view.includes("\u{10eeee}") && quiet(view),
@@ -237,10 +248,16 @@ for (const mode of ["fullscreen", "regular"])
       const sent = pi.model.requests.findLast((request) => request.messages.at(-1).role === "user").messages.at(-1);
       assert.ok(textOf(sent).includes(label), "the model sees the same number across /reload and /new");
       assert.equal(sent.content.filter((part) => part.type === "image_url").length, 1);
-      footerOnce(ui);
+      await footerOnce(ui);
       if (index === 1) {
         ui.send("/new");
-        await ui.see((view) => hasFooter(view) && !ui.rows.some((line) => line.includes("Rendered 2")), "new session");
+        await ui.see(
+          (view) =>
+            hasFooter(view) &&
+            view.includes("New session started") &&
+            !ui.rows.some((line) => line.includes("Rendered 2")),
+          "new session ready",
+        );
       }
     }
     assert.equal(pi.model.requests.length, 4);
@@ -288,7 +305,7 @@ test(
       ),
       "no synthetic account value escaped the guard",
     );
-    footerOnce(ui);
+    await footerOnce(ui);
     ui.clickOn("Close");
     await ui.exit();
   },
@@ -296,7 +313,7 @@ test(
 
 test("uninstalling Metrics restores Pi's own footer without removing another command or renderer", e2e, async (t) => {
   const { pi, open } = await together(t);
-  const ui = open();
+  const ui = open({ rows: 84 });
   await ui.see(hasFooter);
   ui.send("/metrics uninstall");
   await ui.see("Disable Pi Metrics in");
@@ -316,6 +333,18 @@ test("uninstalling Metrics restores Pi's own footer without removing another com
   await ui.see("Done.");
   assert.ok(pi.model.requests.at(-1).tools.some((tool) => tool.function.name === "artifact"));
   await ui.exit();
+});
+
+test("a Pi with all seven plugins ends soon after Ctrl+D, also when Rex no longer answers", e2e, async (t) => {
+  const { pi, open, layout } = await together(t);
+  const ui = open();
+  await ui.see(hasFooter);
+  ui.send("/metrics pane");
+  await layout("pi | pi-metrics");
+  ui.send("/agy swarm board conv-together");
+  await layout("pi | (pi-metrics / agy: swarm)");
+  pi.program("rex", "#!/bin/sh\nexec sleep 30\n");
+  await ui.exit(5000);
 });
 
 test("a rejected extension and a failing hook leave the bundle usable", e2e, async (t) => {
@@ -374,14 +403,14 @@ test(
     for (const [index, cmd] of ["", "/reload", "/reload", "/new"].entries()) {
       if (cmd) ui.send(cmd);
       await ui.see((view) => hasFooter(view) && starts() === index + 1, "the next session starts", 10000);
-      footerOnce(ui);
+      await footerOnce(ui);
     }
     ui.send("/bg status");
     await ui.see("0 running tasks");
     ui.send("/translator help");
     await ui.see("/translator status|help");
     ui.send("Inspect the status line");
-    await ui.see((view) => view.includes("Observing.") && view.includes("1 bg task"), "the active status");
+    await ui.see((view) => view.includes("Observing.") && view.includes("● observer"), "the active task");
     const seen = new Map();
     const each = new Set();
     let released = 0;
@@ -405,7 +434,7 @@ test(
             assert.ok(each.has(claim), claim + " missing after " + name);
           each.clear();
         }
-        if (kind === "installed") assert.equal(name, true, "the new session owns all four hooks");
+        if (kind === "installed") assert.equal(name, true, "the new session owns each class hook");
         continue;
       }
       const label = kind + ":" + name;

@@ -1,6 +1,6 @@
 import type { Socket } from "node:net";
-import { oneOf, Shape, type Check } from "../contract/shape.ts";
 import { isRecord } from "../kit/json.ts";
+import { oneOf, Shape, type Check } from "../kit/shape.ts";
 import { isCount } from "../numbers.ts";
 import type { DashboardDelta } from "../protocol/delta.ts";
 import { createNdjsonParser, encodeFrame, type ClientMessage, type ServerMessage } from "../protocol/messages.ts";

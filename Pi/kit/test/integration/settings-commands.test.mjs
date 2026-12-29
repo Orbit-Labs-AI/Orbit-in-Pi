@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { initTheme } from "@earendil-works/pi-coding-agent";
-import { plainTheme, recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
+import { recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { readJson, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { CommandHub } from "../../src/command/hub.ts";
 import { settingsCommands } from "../../src/settings/commands.ts";
@@ -58,27 +57,6 @@ test("set and reset change the file, name what is allowed, and complete keys and
     ["all"],
   );
   assert.equal(await hub.complete("set keys.pane "), null, "a free value has no candidates");
-});
-
-test("the panel cycles values in Pi's settings list and shows a failed write instead of ending Pi", async (t) => {
-  initTheme("dark", false);
-  const { store, hub, ctx, record } = app(t);
-  const ready = Promise.withResolvers();
-  ctx.ui.custom = (create) =>
-    new Promise((resolve) => {
-      ready.resolve(create({ terminal: { rows: 30 }, requestRender() {} }, plainTheme, undefined, resolve));
-    });
-  const closed = hub.run("settings", ctx);
-  const panel = await ready.promise;
-  const lines = () => panel.render(100).join("\n");
-  assert.match(lines(), /Pi Sample settings[^]*Pane · Open[^]*on[^]*Pane · Side[^]*right/);
-  panel.handleInput("\r");
-  assert.equal(store.get("pane.open"), false);
-  store.freeze();
-  panel.handleInput("\r");
-  assert.match(record.notices.at(-1).message, /was uninstalled/);
-  panel.handleInput("\u001b");
-  await closed;
 });
 
 test("without a terminal interface the settings are listed as text", async (t) => {

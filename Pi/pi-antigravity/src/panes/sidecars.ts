@@ -8,6 +8,7 @@ import {
   agySwarmSidecarScript,
 } from "../agy/files.ts";
 import { JobQueue } from "../kit/process-state.ts";
+import { nodeProgram } from "../kit/programs.ts";
 import { endChild } from "../system/processes.ts";
 import { within } from "../system/timer.ts";
 
@@ -53,7 +54,7 @@ class Page {
     // A token of its own: without one, any page or program that finds the port could write into conversations.
     this.#token = randomBytes(24).toString("base64url");
     const { ANTIGRAVITY_CONVERSATION_ID: _pinned, ...inherited } = process.env;
-    this.#child = spawn(process.execPath, ["--import", loader, script], {
+    this.#child = spawn(nodeProgram(), ["--import", loader, script], {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...inherited,

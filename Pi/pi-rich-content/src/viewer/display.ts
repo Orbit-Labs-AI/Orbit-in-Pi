@@ -1,15 +1,46 @@
-import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
 import type { ArtifactReport } from "../artifacts/report.ts";
 import type { PassagePlace } from "../browser/page-replies.ts";
 import type { Surface } from "../host/surface.ts";
-import type { WaitingQuote } from "../replies/quote.ts";
+import type { WaitingReply } from "../replies/reply.ts";
+import type { KittyFeedback } from "../terminal/kitty-file.ts";
 import type { MediaItem, PageItem } from "./media.ts";
+import type { Stand } from "./saved-view.ts";
+
+export type Placement = "side" | "full";
+
+export interface Frame extends Component {
+  focused: boolean;
+  readonly holdsEscape?: boolean;
+  /** Whether what is typed goes into something, such as a field of a page, its search or a comment. */
+  takesText?(): Promise<boolean>;
+  close(dismissed?: boolean): void;
+  reconcile(): void;
+}
+
+export interface Layout {
+  readonly mounted: boolean;
+  readonly placement: Placement;
+  readonly dialogOpen: boolean;
+  canDock(): boolean;
+  width(columns: number): number;
+  toggle?(): void;
+  mount(frame: Frame, placement: Placement, focus: boolean): void;
+  focus(): void;
+  leave(): void;
+  unmount(): void;
+}
 
 export const MIN_CHAT_COLUMNS = 56;
 export const MIN_PANEL_COLUMNS = 40;
+/** Whether a chat and a viewer have room side by side in so many columns. */
+export const fitsBeside = (columns = 0): boolean => columns >= MIN_CHAT_COLUMNS + MIN_PANEL_COLUMNS;
 
 interface ViewSettings {
   "keys.viewer": string;
+  "keys.place": string;
+  "keys.select": string;
   "keys.reply": string;
   "keys.aside": string;
   "replies.bar": boolean;
@@ -24,20 +55,22 @@ interface ViewContext {
   readonly ui: { readonly theme: ViewerTheme };
 }
 
-/** Only Pi supplies an overlay. In a separate pane the terminal owns keyboard focus, and says who has it. */
-export type ViewHost = Host &
-  (
-    | { readonly pane?: never; readonly ctx: ViewContext & { readonly ui: Pick<ExtensionUIContext, "custom"> } }
-    | {
-        readonly pane: { focusChat(): void; readonly focused: boolean; readonly canHide: boolean };
-        readonly ctx: ViewContext;
-      }
-  );
+export interface DrawingScreen extends KittyFeedback {
+  readonly terminal: {
+    readonly columns: number;
+    readonly rows: number;
+    readonly kittyProtocolActive?: boolean;
+    write(text: string): void;
+  };
+}
 
-interface Host {
-  readonly surface: Pick<Surface, "screen" | "showImages" | "placeholders" | "showsPages" | "fullscreen" | "protocol">;
+export interface ViewHost {
+  readonly ctx: ViewContext;
+  readonly pane?: { readonly focused: boolean } | undefined;
+  readonly surface: Pick<Surface, "showImages" | "placeholders" | "showsPages" | "fullscreen" | "protocol"> & {
+    readonly screen: DrawingScreen | undefined;
+  };
   readonly settings: { get<K extends keyof ViewSettings>(key: K): ViewSettings[K] };
-  copy(text: string): Promise<void>;
   readonly agentDir: string;
   readonly enabled: boolean;
   readonly browser: string | undefined;
@@ -51,6 +84,7 @@ export interface View<T extends MediaItem = MediaItem> {
   readonly start: T;
   /** What to go to in the page it starts with. */
   readonly passage?: PassagePlace | undefined;
+  readonly spot?: unknown;
   count(): number;
   index(key: string): number;
   select(index: number, selected: (item: MediaItem) => void): void;
@@ -76,17 +110,22 @@ export type DisplayState = "shown" | "away" | "closed";
 
 export interface Display {
   readonly state: DisplayState;
+  /** Only a display with a single current item has a key. */
+  readonly key?: string | undefined;
   /** Puts the viewer away or brings it back as it was. With `keyboard` it gets the keyboard too, if it had it then. */
-  setVisible(shown: boolean, keyboard: boolean): void | Promise<void>;
+  setVisible(shown: boolean, keyboard: boolean, temporary?: boolean): void | Promise<void>;
   /** What is on it. One that is put away stays away. */
-  show(view: View, focus: boolean): void | Promise<void>;
+  show(view: View, focus: boolean, stand?: Stand): void | Promise<void>;
+  move?(): Promise<void>;
+  /** A hidden viewer comes back in the place that suits the window by now. */
+  reseat?(): void;
   warm(generated: boolean): void | Promise<void>;
   cancelWarm?(): void;
   settingsChanged?(): void;
   present(view: View<PageItem>, picture: boolean): Promise<ArtifactReport>;
   notice(text: string): void;
   /** Colors these passages of pages, now and in pages that open later. */
-  mark(quotes: readonly WaitingQuote[]): void;
+  mark(quotes: readonly WaitingReply[]): void;
   /** Gives the keyboard back to a chat on the same screen. */
   leave?(): void;
   reconcile(): void;

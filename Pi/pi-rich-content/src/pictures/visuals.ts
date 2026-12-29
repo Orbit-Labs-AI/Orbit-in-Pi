@@ -6,7 +6,7 @@ import { ImageLayers, type ImageScope } from "../terminal/image-layers.ts";
 import { imageIdAt } from "../terminal/kitty.ts";
 import { insideDirectory, PictureProblem, readLocalFile } from "./assets.ts";
 import { DRAFT_READ_MS } from "./draft-images.ts";
-import { PICTURE_BYTES, pictureUrl } from "./fit-picture.ts";
+import { fitPicture, PICTURE_BYTES, pictureUrl } from "./fit-picture.ts";
 import { readPictureFile, type ExactFile } from "./picture-file.ts";
 import { imageName, parseDraft } from "./references.ts";
 import { VisualCache } from "./visual-cache.ts";
@@ -114,7 +114,8 @@ class Visuals {
   readonly #drafts: Drawings;
   #disposed = false;
   #geometry = "";
-  #terminalSize = "";
+  /** The rows that the pictures of each scope could take when they were drawn last. */
+  readonly #room = new Map<ImageScope, number>();
   /** What each picture in the transcript shows, by the ID of its placeholder cells. */
   readonly #shown = new Map<number, VisualSource>();
 
@@ -229,24 +230,34 @@ class Visuals {
     this.#changed();
   }
 
+  /** Every picture is asked for again in the drawing that begins; behind it the others go. */
+  renew(): void {
+    this.#painters.renew();
+  }
+
+  /** The rows a visual can take, which follow the height of the screen. */
+  roomIn(scope: ImageScope): number {
+    return availableRows(scope, this.#options.rows());
+  }
+
   /**
-   * The pixel viewport within the available rows. A new cell size, protocol, screen or theme draws everything anew; with
-   * only another terminal size, pictures that still fit stay.
+   * The pixel viewport within the available rows. A new cell size, protocol, screen or theme draws everything anew. With
+   * other rows the pictures of this scope are all asked for again, and those that still fit stay.
    */
-  #viewport(mode: VisualPaintMode, width: number, available: number, maxRows: number | undefined): Viewport {
+  #viewport(mode: VisualPaintMode, width: number, scope: ImageScope, maxRows: number | undefined): Viewport {
     const tui = this.#tui,
       options = this.#options,
-      cell = tui.getCellDimensions();
+      cell = tui.getCellDimensions(),
+      available = this.roomIn(scope);
     const geometry = `${mode}:${cell.widthPx}:${cell.heightPx}:${tui.getCapabilities().images}:${options.fullscreen()}:${options.theme()}`;
-    const terminal = `${process.stdout.columns}:${options.rows()}`;
     if (geometry !== this.#geometry) {
       this.#geometry = geometry;
       this.#answers.clear();
       this.#drafts.clear();
       this.#shown.clear();
       for (const target of this.#painters.all) target.clear();
-    } else if (terminal !== this.#terminalSize) this.#painters.renew();
-    this.#terminalSize = terminal;
+    } else if ((this.#room.get(scope) ?? available) !== available) this.#painters[scope].renew();
+    this.#room.set(scope, available);
     const size = cellSize(mode, cell);
     return visualViewport(
       Math.max(1, Math.min(width, mode === "ansi" ? 64 : 240)),
@@ -262,24 +273,24 @@ class Visuals {
       { scope } = how,
       answer = scope === "transcript";
     const fit = (text: string) => tui.truncateToWidth(text, Math.max(1, width), "…");
-    if (!options.enabled() || !options.images() || this.#disposed)
-      return [fit("Images disabled · terminal.showImages")];
+    const painter = this.#painters[scope],
+      mode = painter.mode();
+    if (mode === "off") return [fit("Images disabled · terminal.showImages")];
     const load = source.kind === "image" && !how.authorized,
       what = source.kind === "image" ? "Picture" : "Diagram";
     if (load && !answer) return [fit("Image reference · draft previews require the exact-file loader")];
     const never = load ? unreadable(source.source) : undefined;
     if (never) return [fit(`Picture not shown · ${never}`)];
-    const painter = this.#painters[scope],
-      drawings = answer ? this.#answers : this.#drafts,
+    const drawings = answer ? this.#answers : this.#drafts,
       theme = options.theme();
-    const viewport = this.#viewport(painter.mode(), width, availableRows(scope, options.rows()), how.maxRows);
+    const viewport = this.#viewport(mode, width, scope, how.maxRows);
     const group = createHash("sha256")
       .update(scope + ":" + source.kind + ":")
       .update(source.source)
       .digest("hex");
     const key = JSON.stringify([group, viewport, theme, load ? this.#version(source.source) : ""]);
     const request = { ...source, ...viewport, theme };
-    const { bitmap, problem } = drawings.paint(key, request, painter, { load, group, visible: how.visible });
+    const { bitmap, problem } = drawings.paint(key, request, painter, { load, group, mode, visible: how.visible });
     if (problem) return [fit(`${what} not shown · ${problem}`)];
     if (!bitmap) {
       how.pending?.();
@@ -287,7 +298,7 @@ class Visuals {
     }
     const color = answer && bitmap[0] ? imageIdAt(bitmap[0]) : undefined;
     if (color !== undefined) this.#shown.set(color, { kind: source.kind, source: source.source });
-    const label = painter.mode() === "ansi" ? "ANSI preview" : "Fit";
+    const label = mode === "ansi" ? "ANSI preview" : "Fit";
     const indent = " ".repeat(
       Math.max(0, Math.floor((width - Math.max(...bitmap.map((line) => tui.visibleWidth(line)))) / 2)),
     );
@@ -338,7 +349,9 @@ export async function readPicture(href: string, request: PictureRequest): Promis
   return "bytes" in result && !signal.aborted ? result.bytes : undefined;
 }
 
-export async function loadPicture(href: string, request: PictureRequest): Promise<string | undefined> {
+export async function loadPicture(href: string, request: PictureRequest) {
   const bytes = await readPicture(href, request);
-  return bytes ? pictureUrl(bytes) : undefined;
+  if (!bytes) return;
+  const picture = await fitPicture(bytes);
+  return { mimeType: picture.mime, data: picture.bytes.toString("base64") };
 }

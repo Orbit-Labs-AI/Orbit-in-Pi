@@ -1,6 +1,6 @@
 import type { TurnOutcome } from "../acp/turn-types.ts";
 import type { AcpPromptUsage } from "../acp/types.ts";
-import { PI_METRICS_USAGE_CONTRACT } from "../metrics/contract.ts";
+import { USAGE_MARKER } from "../kit/metrics/contract.ts";
 import type { UsageReports } from "../metrics/usage-reports.ts";
 import type { ModelCatalog } from "../models/catalog.ts";
 import { computeUsageCost } from "../models/pricing.ts";
@@ -71,7 +71,7 @@ export class UsageLedger {
   }
 
   /** What AGY's own count has beyond the steps is billed too. An abort ends the wait for steps, not the bill. */
-  async bill(turn: RunningTurn, reply: Reply, reported?: AcpPromptUsage, signal?: AbortSignal): Promise<void> {
+  async bill(turn: RunningTurn, reply: Reply, reported?: AcpPromptUsage, signal?: AbortSignal): Promise<number> {
     const { session, handle } = turn;
     const { sessionId } = handle;
     const { steps, through, isComplete } = await this.#read(session, sessionId, {
@@ -84,6 +84,7 @@ export class UsageLedger {
     if (isComplete) this.#billSteps(turn, reply, steps, reported);
     else if (reported) this.#billReported(turn, reply, steps, reported);
     this.#pass(session, sessionId, through);
+    return through;
   }
 
   /** The steps of a conversation that nothing has carried yet. From now on they count as reported. */
@@ -101,10 +102,9 @@ export class UsageLedger {
       return;
     }
     const copied = this.#reader(session).lastStep(conversationId);
-    // One that cannot be read yet is looked at again before the next turn.
-    if (copied < 0 && this.#reader(session).hasConversation(conversationId)) return;
-    session.patch({ unusedFork: undefined });
+    // Without a database yet, what the fork was made with stays: the step at the branch point.
     if (copied >= 0) this.#remember(session, conversationId, copied);
+    session.patch({ unusedFork: undefined });
   }
 
   /** Reports what a side question used: the steps after those its fork began with, and what AGY counted beyond them. */
@@ -228,7 +228,7 @@ export class UsageLedger {
       usage,
       ...timingOf(steps),
       ...(answeredBy ? { responseModel: answeredBy } : {}),
-      ...(parts ? { orbitUsage: { contract: PI_METRICS_USAGE_CONTRACT, kind: "exact", parts } } : {}),
+      ...(parts ? { orbitUsage: { contract: USAGE_MARKER, kind: "exact", parts } } : {}),
     });
     turn.billed = plus(turn.billed, tokensOf(usage));
   }

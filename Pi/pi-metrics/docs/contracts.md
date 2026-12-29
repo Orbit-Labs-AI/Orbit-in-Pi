@@ -22,7 +22,7 @@ When a session starts, and whenever another extension emits `orbit.pi-metrics.ca
 }
 ```
 
-Producers should inspect this event to choose the newest supported contract rather than reading package files on disk.
+Producers should inspect this event to choose the newest supported contract rather than reading package files on disk. The plugins of this repository take the names and types from `Pi/kit/src/metrics/contract.ts`.
 
 ## Instrumenting Pi SDK children
 
@@ -46,7 +46,7 @@ const childMetrics = createAgentMetricsBridge({
 });
 ```
 
-Use `createAgentMetricsBridgeV2` and `AGENT_EVENT_V2` (`orbit.pi-metrics.agent.v2`) for orchestration mode, parent-child relationships, token breakdowns and cost. Do not load `src/agent-bridge.ts` directly with `pi -e`. Await child abort before disposal when cancelling, stop forwarding on parent navigation, and allocate a fresh `agentId` per invocation. Use the calling reply’s entry ID as `anchorId` when available. Parallel calls from that reply share an anchor.
+Use `createAgentMetricsBridgeV2` and `AGENT_EVENT_V2` (`orbit.pi-metrics.agent.v2`) for orchestration mode, parent-child relationships, token breakdowns and cost. Do not load `src/agent-bridge.ts` directly with `pi -e`. Await child abort before disposal when cancelling, stop forwarding on parent navigation, and allocate a fresh `agentId` per invocation. Use the calling reply's entry ID as `anchorId` when available. Parallel calls from that reply share an anchor.
 
 ## Numeric agent contracts (`orbit.pi-metrics.agent.v1` & `v2`)
 
@@ -75,6 +75,8 @@ Identifiers allow 1–256 UTF-16 code units: Unicode letters and digits or `._:/
 
 Adds `mode`, `parentAgentId`, `childSessionId`, `childSessionFile`, `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`, `imageOutputTokens`, `costUsd`, `contextTokens`, `contextWindow`, and optional `costFromProvider: true` (preserving provider-reported prices including `0`). Set `extendedUsage: true` on JSON bridges when targeting receivers that accept extended fields.
 
+Background and Swarm workers can report new requests under the same agent ID after a restart. The session, branch anchor, request identity and sequence checks still apply. An agent report needs at least two seconds between its first token and completion to contribute to speed.
+
 ### Usage marker (`orbit.pi-metrics.usage.v1`)
 
 An assistant message may carry `orbitUsage: { contract: "orbit.pi-metrics.usage.v1", kind: "exact" | "synthetic", parts? }`. Synthetic placeholder usage is never billed or counted. When an exact reply combines multiple models (such as planner and executor steps), `parts: [{ provider, model, role?, input, output, cacheRead, cacheWrite, reasoning?, costUsd? }]` breaks out per-model pricing whenever the parts sum exactly to the reply's usage.
@@ -92,6 +94,14 @@ Pi passes `PI_SESSION_ID` and `PI_SESSION_FILE` into shell commands (and Pi Back
 - Continuing or forking an existing session counts only the spend of that invocation, never its prior history.
 - The parent checks on tool completion and activity settle, and every 3 seconds during tool activity or while runs are active (up to 1,024 records per parent). A run appears in Agents as `pi -p · <model>`. If a tool reports matching usage for the same child, the footer flags a possible overlap rather than adding it twice.
 - The parent saves finished runs as `orbit.pi-metrics.linked.v1`. A later shell-started child removes report folders untouched for two weeks.
+
+## Session timing entries
+
+- `orbit.pi-metrics.v3` holds `{ reply, run, ttftMs, streamMs, decoded, scripts?, requestId? }` once Pi stores a turn. `reply` is the assistant entry ID. The reply supplies the provider, model, stop reason and usage. Times are whole milliseconds or `null` when unknown. `decoded` is the pair of estimated tokens and milliseconds in the measured interval, or `null` for an unrated reply. Sum each part separately before dividing. An entry counts with its reply: going back to that reply in the session tree leaves the entry on another branch, but not its figures. The optional `requestId` joins sample chunks in `orbit.pi-metrics.trace.v2`.
+- A script holds `{ id, wallMs, starts, peak?, usage?, costUsd? }`. Match the tool call ID within that reply. In the result's call order, each start is a millisecond offset, `null` when unseen, or `[start, end, cost, tokens]` when Pi's result lacks those figures. The peak defaults to one. The optional usage and cost cover the script's model calls alone: Pi adds nested tool usage to the result later.
+- `orbit.pi-metrics.activity.v3` holds `{ run, ttftMs, toolMs, aborted }`. This first-token wait starts with the activity. Tool time counts overlapping calls once. A shutdown before settlement leaves `aborted` null. A missing summary also means interruption: the requests already recorded still count.
+- `orbit.pi-metrics.trace.v2` carries HTTP errors, the milliseconds a compaction took (`{ kind: "compaction", ms }`) and optional samples.
+- Sessions of earlier versions also hold start markers, request checkpoints, script traces and copies of subagent results. Metrics reads these and never writes them.
 
 ## Development and tests
 

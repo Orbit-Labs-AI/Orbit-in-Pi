@@ -1,13 +1,13 @@
 import { plainLine, plainText } from "../kit/text.ts";
 import { plainObject } from "../values.ts";
+import { clipped } from "./lines.ts";
 
 /** How deep a stored value is cleaned; nothing Pi shows is nested further. */
 const MAX_DEPTH = 8;
 
 /** One line of AGY's, such as a title; "…" says that it was longer. */
 export function plainAgyLine(text: string, max = 200): string {
-  const line = plainLine(text).trim();
-  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+  return clipped(plainLine(text).trim(), max);
 }
 
 /** Entries of 0.0.13 and earlier kept AGY's escape sequences, and one of those can hide a part of a command. */

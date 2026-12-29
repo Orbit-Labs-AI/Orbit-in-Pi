@@ -65,7 +65,6 @@ function missReason(prompt: CachedPrompt, previous: PreviousPrompt): CacheMiss {
 /** Whether each request found the prefix it shares with the one before in the cache, and what that saved or cost. */
 export class CacheHealth {
   latestHit: number | null = null;
-  lastCallAt: number | null = null;
   savings = 0;
   withoutCache = 0;
   wasteTokens = 0;
@@ -103,7 +102,6 @@ export class CacheHealth {
     const rates = prompt.rates && activeRates(prompt.rates, size).rates;
     const withoutCache = costWithoutCache(prompt, rates);
     this.latestHit = cacheHit(tokens);
-    this.lastCallAt = at;
     this.savings += withoutCache - (cost.input + cost.cacheRead + cost.cacheWrite);
     this.withoutCache += withoutCache;
     for (const key of ["input", "cacheRead", "cacheWrite"] as const) this.#read[key] += tokens[key];

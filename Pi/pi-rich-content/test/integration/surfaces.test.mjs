@@ -108,6 +108,33 @@ test("host-owned frozen rows are never painted in place, and rows without a back
   assert.deepEqual(native, ["one", "two"]);
 });
 
+test("Pi paints intact backgrounds once, even when a color contains a zero or 49", async (t) => {
+  fixture(t);
+  let coats = 0;
+  const paint = background(colors.green);
+  const counted = (text) => {
+    if (text.startsWith("\x1b[48;2;30;70;49m")) coats++;
+    return paint(text);
+  };
+  const content = "Plain\n\x1b[38;2;0;12;49mColor\x1b[39m\n\x1b[38;5;49mIndexed\x1b[39m";
+  const box = new tui.Box(1, 1, counted);
+  box.addChild(new tui.Text(content, 0, 0));
+  const text = new tui.Text(content, 1, 1, counted);
+  for (const width of [50, 32, 80]) {
+    await assertSolid(box.render(width), width, colors.green, "Box");
+    await assertSolid(text.render(width), width, colors.green, "Text");
+  }
+  assert.equal(coats, 0, "no second coat over a line already painted by Pi");
+  const ready = Object.freeze([paint("four"), paint("二二")]);
+  assert.equal(paintRows(tui, ready, 4, counted), ready);
+  assert.equal(coats, 0);
+  const mixed = [ready[0], paint("A\x1b[0049mB  "), paint("A\x1b[;31mB  "), paint("C"), paint("oversize")];
+  const drawn = paintRows(tui, mixed, 4, counted);
+  assert.equal(drawn[0], ready[0]);
+  assert.deepEqual(drawn.map(tui.stripTerminalSequences), ["four", "AB  ", "AB  ", "C   ", "over"]);
+  await assertSolid(drawn, 4, colors.green, "resets, padding and clipping");
+});
+
 test("an unchanged Box and Text return the identical rows without calling their background again", (t) => {
   fixture(t);
   let calls = 0;

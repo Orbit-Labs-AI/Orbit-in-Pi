@@ -5,13 +5,16 @@ import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import type { Account } from "../accounts/account.ts";
 import { explainAgyError } from "../acp/errors.ts";
 import type { AgyCli } from "../agy/cli.ts";
-import { agyAppDataDir, agyGeminiDir } from "../agy/files.ts";
+import { agyGeminiDir } from "../agy/files.ts";
 import { UsageError } from "../kit/command/hub.ts";
-import { linesOf } from "../transcript/view.ts";
+import { saveText } from "../state/saved-texts.ts";
+import { linesOf } from "../text/lines.ts";
 import type { CommandCall } from "./call.ts";
+import { report } from "./report.ts";
 
 const TIMEOUT_MS = 30_000;
 const RETRY_MS = 600;
+/** Longer texts of AGY's do not go into the chat, but open to be read to their end. */
 const MAX_LINES = 40;
 
 /** Flags that say what AGY may do to conversations on disk; without one it only says what it would do. */
@@ -31,13 +34,16 @@ export function failureOf({ stderr, stdout, code }: ExecResult, { id }: Account)
 }
 
 async function show(call: CommandCall, label: string, args: readonly string[]): Promise<void> {
-  const { account, runtime } = call;
-  const result = await runFor(account, runtime.cli, args);
+  const { account, runtime, ctx } = call;
+  const result = await call.waitFor(`Asking agy: ${label}…`, runFor(account, runtime.cli, args));
   if (result.code !== 0) throw new UsageError(`${label} failed (${account.id}): ${failureOf(result, account)}`);
-  const lines = linesOf(result.stdout.trim());
-  const more = lines.length > MAX_LINES ? [`… (+${lines.length - MAX_LINES} lines)`] : [];
-  const shown = [...lines.slice(0, MAX_LINES), ...more].join("\n");
-  call.say(shown ? `${label}:\n${shown}` : `${label}: (empty)`);
+  const text = result.stdout.trim();
+  const lines = linesOf(text);
+  if (lines.length <= MAX_LINES) return call.say(text ? `${label}:\n${text}` : `${label}: (empty)`);
+  if (ctx.mode === "tui") return report(call, label, [text]);
+  const { path, error } = saveText(text, label);
+  const more = `… ${lines.length - MAX_LINES} more lines: ${path ?? `not saved, ${error}`}`;
+  call.say([`${label}:`, ...lines.slice(0, MAX_LINES), more].join("\n"));
 }
 
 const screen =
@@ -80,13 +86,12 @@ export async function savedConversations(call: CommandCall, words = call.words):
   if (isPreview) call.say(`Previewed with --dry-run. Run \`/agy conversations ${action} --yes\` to apply it.`);
 }
 
-/** The names in a folder of agents or skills: Markdown files, and folders that hold `file`. */
-function namesIn(folder: string, file?: string): string[] {
+function agentsIn(folder: string): string[] {
   try {
     return readdirSync(folder, { withFileTypes: true }).flatMap((entry) => {
       if (entry.name.startsWith(".")) return [];
-      if (entry.isFile()) return file && entry.name.endsWith(".md") ? [entry.name.replace(/\.md$/, "")] : [];
-      return !file || existsSync(join(folder, entry.name, file)) ? [entry.name] : [];
+      if (entry.isFile()) return entry.name.endsWith(".md") ? [entry.name.replace(/\.md$/, "")] : [];
+      return existsSync(join(folder, entry.name, "agent.md")) ? [entry.name] : [];
     });
   } catch {
     return [];
@@ -97,21 +102,9 @@ export async function agents(call: CommandCall): Promise<void> {
   const { account, runtime } = call;
   const { code, stdout } = await runFor(account, runtime.cli, ["agents"]);
   const listed = code === 0 ? stdout.trim() : "";
-  const names = namesIn(join(agyGeminiDir(), "config", "agents"), "agent.md").sort();
+  const names = agentsIn(join(agyGeminiDir(), "config", "agents")).sort();
   const own = names.length
     ? `AGY User Agents (${names.length}): ${names.join(", ")}`
     : "No custom AGY agents configured.";
   call.say(listed ? `AGY Agents:\n${listed}` : own);
-}
-
-export function skills(call: CommandCall): void {
-  const [user, builtin] = [join(agyGeminiDir(), "config", "skills"), join(agyAppDataDir(), "builtin", "skills")].map(
-    (folder) => namesIn(folder).sort(),
-  ) as [string[], string[]];
-  const lines = [
-    ...(user.length ? [`  user (${user.length}):    ${user.join(", ")}`] : []),
-    ...(builtin.length ? [`  builtin (${builtin.length}): ${builtin.join(", ")}`] : []),
-  ];
-  const total = user.length + builtin.length;
-  call.say(total ? [`AGY Skills (${total} total):`, ...lines].join("\n") : "No AGY skills found under ~/.gemini.");
 }

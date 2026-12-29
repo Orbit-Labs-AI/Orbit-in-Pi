@@ -74,8 +74,7 @@ function readBack({ engine, view }) {
   const { requests, agents, usage } = engine.session;
   const { count, covered, ttft, runCount, runTtft, errors, cache, latest, latestRun, retainedRate } = requests;
   const { misses, ...cacheHealth } = view.telemetry.cacheHealth;
-  const { nativeTotals, unattributedChildTotals, grandTotals, translator, perModel, latency, httpErrors } =
-    view.telemetry;
+  const { nativeTotals, unattributedChildTotals, grandTotals, perModel, latency, httpErrors } = view.telemetry;
   const row =
     (...keys) =>
     (item) =>
@@ -94,13 +93,16 @@ function readBack({ engine, view }) {
       hit: cache.latestHit,
       errors: [...errors],
       agentRequests: agents.observations.requests.length,
-      delegations: agents.delegations.length,
+      delegations: new Set(
+        agents.tools.children
+          .filter((child) => child.toolName === "subagent" && child.toolResultEntryId)
+          .map((child) => child.toolResultEntryId),
+      ).size,
       rejected: agents.observations.rejected,
     },
     native: nativeTotals,
     unattributed: unattributedChildTotals,
     grand: grandTotals,
-    translator,
     perModel,
     cacheHealth: {
       ...cacheHealth,
@@ -113,7 +115,7 @@ function readBack({ engine, view }) {
     httpErrors,
     turns: view.turns.map(row(...TURN)),
     points: view.trajectory.points.map(row(...POINT)),
-    events: view.trajectory.events.map(row("kind", "label", "severity", "stepIndex")),
+    events: view.trajectory.events.map(row("kind", "label", "stepIndex")),
     codemode: view.codemode.executions.map((run) => [
       ...row(
         "callId",
@@ -129,9 +131,7 @@ function readBack({ engine, view }) {
     ]),
     agents: {
       ...pick(view.agents, "totalAgents", "activeAgents"),
-      byMode: view.agents.byMode.map(
-        row("mode", "agents", "active", "completed", "failed", "turns", "costUsd", "nativeIncluded"),
-      ),
+      byMode: view.agents.byMode.map(row("mode", "agents", "active", "failed", "turns", "costUsd", "nativeIncluded")),
       nodes: view.agents.nodes.map(({ tokens, nativeIncluded, ...node }) => [
         ...row("agentKey", "parentAgentKey", "mode", "status")(node),
         ...row("input", "output", "cost")(tokens),
@@ -139,12 +139,9 @@ function readBack({ engine, view }) {
       ]),
     },
     latest: [
-      latest?.messageEntryId ?? null,
-      latestRun?.runId ?? null,
+      latest?.reply ?? null,
+      latestRun?.run ?? null,
       latestRun?.state ?? null,
-      latestRun?.completedRequests ?? null,
-      latestRun?.pendingRequests ?? null,
-      latestRun?.recordingComplete ?? null,
       latestRun?.effectiveTps ?? null,
       retainedRate,
     ],
@@ -165,22 +162,31 @@ test("a session with the formats of every release is read back to the last figur
   );
 });
 
+const older = (id) => ({
+  schemaVersion: 2,
+  messageEntryId: id,
+  runId: "r",
+  stopReason: "stop",
+  ttftMs: 800,
+  streamMs: 2000,
+  usage: { output: 100, reasoning: 40 },
+});
+
 test("a legacy timing without reasoning metadata keeps its rate on restore", (t) => {
   const s = openEngine(t);
   for (const charactersByKind of [null, undefined]) {
     const id = s.reply("answer", { output: 100 });
-    const { hiddenReasoningTokens: _missing, ...record } = recordOf(undefined, { id });
-    s.sm.appendCustomEntry(ENTRY.request, { ...record, charactersByKind });
+    s.sm.appendCustomEntry(ENTRY.requestV2, { ...older(id), charactersByKind });
   }
   s.engine.restore(s.ctx);
   const { coveredRequests, effTps, retainedEffTps } = s.view.telemetry.latency;
-  assert.deepEqual([coveredRequests, effTps, retainedEffTps], [2, 100, 100]);
+  assert.deepEqual([coveredRequests, effTps, retainedEffTps], [2, 50, 50]);
 });
 
 test("a malformed activity on a first-schema record cannot stop restore", (t) => {
   const s = openEngine(t);
   const id = s.reply("answer", { output: 100 });
-  const record = recordOf(undefined, { id });
+  const record = older(id);
   s.sm.appendCustomEntry(ENTRY.requestV1, { ...record, schemaVersion: 1, run: {} });
   s.engine.restore(s.ctx);
   assert.equal(s.view.telemetry.latency.totalRequests, 0);
@@ -198,7 +204,7 @@ test("invalid reasoning counts and overflowing rates cannot enter restored throu
     { streamMs: Number.MIN_VALUE },
   ]) {
     const id = s.reply("answer", { output: 100 });
-    s.sm.appendCustomEntry(ENTRY.request, { ...recordOf(undefined, { id }), ...fields });
+    s.sm.appendCustomEntry(ENTRY.requestV2, { ...older(id), ...fields });
   }
   s.engine.restore(s.ctx);
   const { coveredRequests, effTps, retainedEffTps } = s.view.telemetry.latency;

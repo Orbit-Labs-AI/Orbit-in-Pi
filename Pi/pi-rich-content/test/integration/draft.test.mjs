@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { stripVTControlCharacters as strip } from "node:util";
+import { Screen } from "../../../../scripts/pi/testkit/screen.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { createDraftPreview } from "../../src/input/draft.ts";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { typesetCells } from "../../src/pictures/math-typeset.mjs";
@@ -302,6 +304,48 @@ test("ordinary draft edits retain transcript layout/highlighting caches", (t) =>
   }
   assert.equal(highlights, baseline, "draft-only invalidation cannot scale with conversation length");
 });
+
+test(
+  "on a phone, Enter reads the paths before agreeing to preview images outside the project",
+  { timeout: 10_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "rich-draft-consent-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const cwd = join(root, "project");
+    await mkdir(cwd);
+    const names = ["spring.png", "summer.png", "autumn.png", "winter.png"];
+    for (const file of names) await writeFile(join(root, file), Buffer.from(PNG, "base64"));
+    const fixture = preview(t, { cwd });
+    const screen = new Screen(t, { columns: 40, rows: 10 });
+    fixture.ui.custom = screen.ui.custom;
+    const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    t.after(() => (tty ? Object.defineProperty(process.stdout, "isTTY", tty) : delete process.stdout.isTTY));
+    fixture.source = names.map((file) => "../" + file).join("\n");
+    await until(
+      () => text(fixture.draft.render(80)).match(/Ctrl\+Alt\+I/g)?.length === names.length,
+      "all four previews need consent",
+    );
+    const approval = fixture.draft.approveImages();
+    await until(() => fixture.confirmations || screen.text.includes("Allow local"), "the question");
+    assert.match(screen.text, /Enter read on/);
+    const pages = [screen.text];
+    for (let page = 0; page < 10 && !screen.text.includes("Enter Yes"); page++) {
+      screen.press("enter");
+      pages.push(screen.text);
+    }
+    assert.match(screen.text, /Enter Yes/);
+    for (const name of names)
+      assert.ok(
+        pages.some((page) => page.replace(/\s/g, "").includes(name)),
+        name,
+      );
+    fixture.source = "";
+    fixture.draft.render(80);
+    await approval;
+    assert.doesNotMatch(screen.text, /Allow local|Enter Yes/);
+  },
+);
 
 for (const stacked of piVersion !== "1.3.0" ? ["none", "below", "above"] : ["none"]) {
   test(`clearing the draft cancels real Pi consent with another dialog ${stacked}`, async (t) => {

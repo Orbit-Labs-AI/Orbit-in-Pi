@@ -9,6 +9,10 @@ const subagentLabel = (data) =>
     ? `Subagent ${data.subagent.mode} #${data.subagent.index + 1} · ${data.subagent.agent} · ${data.subagent.toolCallId}`
     : "";
 
+/** A reason that comes from a provider or from Node may end without a full stop. */
+export const sentence = (text) => (/[.!?。！？]$/u.test(text) ? text : text + ".");
+
+/** For hosts that draw no cards. */
 export function showPreview(data, ctx) {
   const preview = () =>
     (data.subagent ? displayText(subagentLabel(data)) + "\n" : "") +
@@ -17,7 +21,6 @@ export function showPreview(data, ctx) {
       : formatPreview(data));
   if (ctx.mode === "rpc" && ctx.hasUI) ctx.ui.notify(preview(), data.error ? "warning" : "info");
   else if (!ctx.hasUI) process.stderr.write(preview() + "\n\n");
-  else if (data.error || data.displayError) ctx.ui.notify(data.error || data.displayError, "warning");
 }
 
 export function createTranslationCard(

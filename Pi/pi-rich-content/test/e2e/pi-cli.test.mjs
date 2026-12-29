@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { host } from "../../../../scripts/pi/host.mjs";
 import { readLines, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { textOf } from "../../../../scripts/pi/testkit/model.mjs";
 import { TERMINAL_PLATFORM } from "../../../../scripts/pi/testkit/terminal.mjs";
@@ -146,7 +147,7 @@ test(
 );
 
 test(
-  "the model shows an artifact beside the chat of the real pi CLI, and a click in it is the user's next message, also while Pi compacts",
+  "even without a Pi module folder, an artifact opens beside the chat and sends clicks during compaction",
   {
     skip: !TERMINAL_PLATFORM && `terminal checks need macOS or Linux, not ${process.platform}`,
     timeout: 90_000,
@@ -177,6 +178,9 @@ test(
         };
       },
     });
+    // Standalone Pi embeds its host modules. Its package folder has no node_modules for a child to load.
+    symlinkSync(join(host().sdkDir, "dist"), join(f.home, "dist"), "dir");
+    f.env.PI_PACKAGE_DIR = f.home;
     const ui = f.terminal(t, { columns: 160, args: ["--no-builtin-tools"] });
     await ui.see((view) => view.includes("Fixture ready"), "Pi started with the plugin");
     ui.send("Compare the plans.");

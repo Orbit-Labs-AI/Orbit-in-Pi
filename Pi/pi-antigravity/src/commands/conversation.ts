@@ -3,9 +3,7 @@ import { matchesKey } from "@earendil-works/pi-tui";
 import { UsageError } from "../kit/command/hub.ts";
 import { currentConversation } from "../sessions/binding.ts";
 import { savedConversations } from "./agy-cli.ts";
-import { NO_CONVERSATION, type CommandCall } from "./call.ts";
-
-const STATUS = "antigravity-waiting";
+import { NO_CONVERSATION, WAITING, type CommandCall } from "./call.ts";
 
 /** Runs what the user may wait for; Escape stops it, which the footer says. */
 async function untilEscape<T>(
@@ -15,7 +13,7 @@ async function untilEscape<T>(
 ): Promise<T> {
   const stop = new AbortController();
   if (mode !== "tui") return run(stop.signal);
-  ui.setStatus(STATUS, status);
+  ui.setStatus(WAITING, status);
   const ignore = ui.onTerminalInput((data) => {
     if (!matchesKey(data, "escape")) return undefined;
     stop.abort();
@@ -25,7 +23,7 @@ async function untilEscape<T>(
     return await run(stop.signal);
   } finally {
     ignore();
-    ui.setStatus(STATUS, undefined);
+    ui.setStatus(WAITING, undefined);
   }
 }
 
@@ -70,11 +68,11 @@ export async function compact(call: CommandCall): Promise<void> {
     await savedConversations(call, ["compact", ...words]);
     return;
   }
-  if (binding?.activeProfile === "orchestration" && runtime.commands.offers("orchestration", "compact")) {
+  if (binding?.activeProfile === "orchestration") {
     await runtime.commands.run("/compact", ctx);
     return;
   }
-  // The codemode-only conversation mirrors Pi's transcript and has no /compact of its own.
+  // AGY's /compact would shorten the codemode-only conversation, but not Pi's transcript, which it mirrors.
   ctx.compact();
   call.say("Compacting with Pi; the next AGY turn starts from the summary.");
 }

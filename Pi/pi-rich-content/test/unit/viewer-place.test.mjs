@@ -9,7 +9,7 @@ const tmux = { TMUX: "server", TMUX_PANE: "%7" };
 const choose = (env, changes = {}) =>
   choosePlace({
     env,
-    wanted: "auto",
+    wanted: "pane",
     images: true,
     fullscreen: true,
     placeholders: true,
@@ -37,8 +37,11 @@ test("the split belongs to the actual terminal, never stale inherited variables"
 
 test("an override cannot add a split or graphics, and a refused split explains the fallback", () => {
   assert.equal(choose(rex, { wanted: "window" }).place, "window");
+  assert.equal(choose(rex, { columns: 60, rows: 43 }).place, "dock");
+  assert.equal(choose(rex, { columns: 60, rows: 44 }).place, "pane");
+  assert.equal(choose(rex, { columns: 96, rows: 30 }).place, "pane");
   assert.equal(choose(rex, { wanted: "dock" }).place, "dock");
-  assert.equal(choose(kitty, { wanted: "dock", fullscreen: false }).place, "window");
+  assert.equal(choose(kitty, { wanted: "dock", fullscreen: false }).driver, "Kitty");
   assert.equal(choose({}, { wanted: "pane" }).place, "dock");
   const fallback = choose(rex, { failed: "Rex split unavailable" });
   assert.equal(fallback.place, "dock");

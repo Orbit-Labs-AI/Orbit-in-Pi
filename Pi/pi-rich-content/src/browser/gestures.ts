@@ -17,6 +17,8 @@ const GESTURE_MS = 5000;
 export class UserGestures {
   #at = Number.NEGATIVE_INFINITY;
   #target: Promise<Target> = Promise.resolve({ filled: false });
+  /** When the user last did something that only our own bar and marks heard of. */
+  #apart = Number.NEGATIVE_INFINITY;
   readonly #spent = new Set<Act>();
   #touched = performance.now();
   #hiddenAt: number | undefined;
@@ -34,6 +36,11 @@ export class UserGestures {
   /** A click or key came in just now, so what the page does next is the user's. */
   get recent(): boolean {
     return performance.now() - this.#at < GESTURE_MS;
+  }
+
+  /** The same for what stands over the page, which also takes what the page does not get to hear. */
+  get recentAnywhere(): boolean {
+    return this.recent || performance.now() - this.#apart < GESTURE_MS;
   }
 
   get target(): Promise<Target> {
@@ -61,6 +68,13 @@ export class UserGestures {
     this.#at = this.#touched;
     this.#target = target;
     this.#spent.clear();
+  }
+
+  /** The page did not hear of this click or key, and may do nothing because of it. */
+  apart(): void {
+    this.touch();
+    this.expire();
+    this.#apart = this.#touched;
   }
 
   goOn(): void {

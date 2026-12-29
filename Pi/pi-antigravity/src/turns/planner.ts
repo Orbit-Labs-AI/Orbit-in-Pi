@@ -7,9 +7,13 @@ import { agentHash } from "../carrier/agent.ts";
 import { splitLongRequest } from "../history/limits.ts";
 import {
   allUserInputs,
+  isEmpty,
+  textOf,
   trailingToolResults,
   trailingUserInputs,
+  type PlacedInput,
   type ToolOutcome,
+  type Transcript,
   type UserInput,
 } from "../history/messages.ts";
 import { ORPHANED_RESULTS, resultsPrompt, TAKEN_OVER } from "../history/prompt-blocks.ts";
@@ -17,18 +21,21 @@ import { leadingPrompt } from "../history/system-prompt.ts";
 import type { ModelCatalog } from "../models/catalog.ts";
 import { toAgyEffort } from "../models/efforts.ts";
 import type { TurnRequest } from "../pool/types.ts";
+import type { ActiveSession } from "../sessions/active.ts";
 import { conversationOf, swarmEnded, type BindingPatch, type SessionBinding } from "../sessions/binding.ts";
 import type { SettingsReader } from "../settings.ts";
-import type { TelemetryReaders } from "../telemetry/readers.ts";
+import { askingConversation } from "./message.ts";
 import { writePrompt } from "./prompt.ts";
 import type { PiRequest } from "./request.ts";
 import type { TurnSession } from "./session.ts";
 import { agentChanged, currentBinding, Synced } from "./sync.ts";
+import type { TurnListener } from "./types.ts";
 
 interface PlannerOptions {
+  readonly active: Pick<ActiveSession, "context">;
   readonly settings: SettingsReader;
   readonly catalog: Pick<ModelCatalog, "find">;
-  readonly telemetry: Pick<TelemetryReaders, "for">;
+  readonly listener: Pick<TurnListener, "swarmWorks">;
   readonly modelOnlyTools: () => ReadonlySet<string>;
 }
 
@@ -37,12 +44,16 @@ export interface TurnPlan {
   readonly request: Omit<TurnRequest, "onSessionBound">;
   /** The AGY command it begins with, with its slash. */
   readonly command?: string;
+  /** A command of the conversation itself does not take in Pi's history. */
+  readonly sessionOnly: boolean;
   readonly strictPrompt: Pick<BindingPatch, "strictPromptHash" | "strictPromptThrough">;
   readonly notice?: string;
 }
 
 interface Asked {
   readonly input: UserInput;
+  /** The transcript with what is asked at its end, where Pi's has something behind it. */
+  readonly messages?: Transcript;
   readonly runStart: number;
   readonly isHeld: boolean;
   readonly command?: PromptCommand;
@@ -60,7 +71,36 @@ const merged = (inputs: readonly UserInput[]): UserInput => ({
   media: inputs.flatMap(({ media }) => media),
 });
 
-const isEmpty = ({ text, images, media }: UserInput): boolean => !text && !images.length && !media.length;
+/** Pi turns extension notes into user messages for the provider. Only the submitted input can start a workflow. */
+function commandIn(
+  inputs: readonly PlacedInput[],
+  messages: Transcript,
+  active: PlannerOptions["active"],
+): Asked | undefined {
+  if (!inputs.some(({ text }) => text.startsWith("/"))) return undefined;
+  let submitted = inputs.at(-1);
+  const manager = inputs.length > 1 && active.context?.sessionManager;
+  if (manager) {
+    const user = manager.buildSessionProjection().messages.findLast((message) => message.role === "user");
+    if (!user) return undefined;
+    const text = textOf(user.content).trim();
+    submitted = inputs.findLast((input) => messages[input.index]?.timestamp === user.timestamp && input.text === text);
+  }
+  if (!submitted) return undefined;
+  const { index, ...input } = submitted;
+  const command = parsePromptCommand(input.text);
+  if (!command && !inputs.some((note) => note !== submitted && parsePromptCommand(note.text))) return undefined;
+  // AGY expands a command only at the very start of its prompt. The notes on either side go with the history.
+  return {
+    ...(command ? { command } : {}),
+    input: command ? { ...input, text: promptOf(command) } : input,
+    ...(index === messages.length - 1
+      ? {}
+      : { messages: [...messages.toSpliced(index, 1), ...messages.slice(index, index + 1)] }),
+    runStart: messages.length - 1,
+    isHeld: false,
+  };
+}
 
 /** Decides what to send to AGY for a request of Pi: which conversation on which profile, and what it has to be told. */
 export class TurnPlanner {
@@ -82,32 +122,28 @@ export class TurnPlanner {
     const isHeld = synced.hasAll;
     const told = isHeld ? 0 : synced.count;
     const { runStart, inputs } = trailingUserInputs(messages, told);
+    const commanded = commandIn(inputs, messages, this.#options.active);
+    if (commanded) return this.#turn(request, tools, commanded);
     const input = merged(isHeld ? allUserInputs(messages, runStart) : inputs);
-    const command = parsePromptCommand(input.text);
     const tail = trailingToolResults(messages, runStart);
-    // One of AGY's commands has to open the prompt; the results are part of its history then.
-    if (tail.results.length && !command && (tail.runStart >= told || isEmpty(input)))
+    if (tail.results.length && (tail.runStart >= told || isEmpty(input)))
       return this.#turn(request, tools, this.#withResults(request, tail, { input, isHeld }));
-    if (isEmpty(input)) return undefined;
-    // A command does more than ask, so it starts over instead of being answered again.
-    return this.#turn(request, tools, {
-      input: command?.planned ? { ...input, text: promptOf(command) } : input,
-      runStart,
-      isHeld: isHeld && !command,
-      ...(command ? { command } : {}),
-    });
+    return isEmpty(input) ? undefined : this.#turn(request, tools, { input, runStart, isHeld });
   }
 
   /** The call was given up before Pi's tool had finished, or another model made it and the user has switched here. */
   #withResults(
-    { messages, model, session }: PiRequest,
+    { messages, model, session, continuingTools }: PiRequest,
     { runStart, results }: { readonly runStart: number; readonly results: readonly ToolOutcome[] },
     { input, isHeld }: Pick<Asked, "input" | "isHeld">,
   ): Asked {
     const caller = messages[runStart - 1];
     const isTakenOver = caller?.role === "assistant" && caller.provider !== model.provider;
     const said = isTakenOver ? merged(allUserInputs(messages, runStart)) : input;
-    const { text, images } = resultsPrompt(results, isTakenOver ? TAKEN_OVER : ORPHANED_RESULTS);
+    const preamble = continuingTools
+      ? "[Pi continued your turn with a new prompt. Use the results below without re-running completed actions.]"
+      : ORPHANED_RESULTS;
+    const { text, images } = resultsPrompt(results, isTakenOver ? TAKEN_OVER : preamble);
     const { binding } = session;
     const isOwn = !isTakenOver && binding && conversationOf(binding, binding.activeProfile);
     return {
@@ -119,7 +155,7 @@ export class TurnPlanner {
       runStart,
       isHeld,
       ...(isOwn ? { profile: binding.activeProfile } : {}),
-      ...(isTakenOver || isHeld || session.isOneOff
+      ...(isTakenOver || continuingTools || isHeld || session.isOneOff
         ? {}
         : {
             notice:
@@ -134,7 +170,7 @@ export class TurnPlanner {
     const { command, notice } = asked;
     const isSwarm = command?.command === "/swarm";
     const binding = isSwarm ? session.binding : this.#withoutEndedSwarm(session);
-    const profile = asked.profile ?? this.#profile(command, binding);
+    const profile = asked.profile ?? this.#profile(asked, messages, binding);
     const isStrict = profile === "strict";
     // A tool beside codemode asks for no new conversation: AGY declares it whenever it opens the one there is.
     const declared = tools.throughCodemode ? tools.definitions.slice(0, 1) : tools.definitions;
@@ -147,14 +183,15 @@ export class TurnPlanner {
     // Pi summarizes a conversation in one message without tools; AGY would cut its end, which holds the instructions.
     const split =
       session.isOneOff && isStrict && !tools.definitions.length ? splitLongRequest(asked.input.text) : undefined;
+    const sessionOnly = command?.command === "/usage" || command?.command === "/compact";
     const blocks = writePrompt(split ? { ...asked.input, text: split.message } : asked.input, {
-      messages,
+      messages: asked.messages ?? messages,
       runStart: asked.runStart,
       synced: held.count,
       promptEnd: isStrict ? lead.end : messages.length,
       hasReplies: held.tookPart && binding?.activeProfile === profile,
       isHeld: asked.isHeld,
-      isOneOff: session.isOneOff,
+      isOneOff: session.isOneOff || sessionOnly,
       accountId: session.accountId,
       id: `${session.id}/${messages.length}`,
     });
@@ -165,7 +202,7 @@ export class TurnPlanner {
         cwd,
         profile,
         ...(agySessionId ? { agySessionId } : {}),
-        ...this.#model(request),
+        ...this.modelFor(request),
         mode: command?.planned ? "plan" : settings.get("acp.mode"),
         ...(isStrict
           ? {
@@ -174,32 +211,36 @@ export class TurnPlanner {
             }
           : {}),
         ...blocks,
+        ...(command ? { command: command.command.slice(1) } : {}),
         oneOff: session.isOneOff,
         ...(options.signal ? { signal: options.signal } : {}),
       },
       ...(command ? { command: command.command } : {}),
+      sessionOnly,
       strictPrompt: { strictPromptHash: agentHash(declared), strictPromptThrough: lead.through },
       ...(notice ? { notice } : {}),
     };
   }
 
-  #profile(command: PromptCommand | undefined, binding: SessionBinding | undefined): AcpProfile {
+  #profile({ command, isHeld }: Asked, messages: Transcript, binding: SessionBinding | undefined): AcpProfile {
     if (command) return "orchestration";
+    // When Pi asks again, the conversation that has the request answers; and one that has asked gets the answer.
+    if (isHeld && binding) return binding.activeProfile;
+    if (binding?.orchSessionId && askingConversation(messages) === binding.orchSessionId) return "orchestration";
     const chosen = this.#options.settings.get("acp.profile");
     if (chosen !== "auto") return chosen;
     // While a Swarm runs, what the user says goes to its coordinator.
     return binding?.activeProfile === "orchestration" && binding.activeSwarmConvId ? "orchestration" : "strict";
   }
 
-  /** A Swarm whose workers are done holds the session no longer. */
   #withoutEndedSwarm(session: TurnSession): SessionBinding | undefined {
     const { binding, accountId } = session;
     if (!binding?.activeSwarmConvId) return binding;
-    const swarm = this.#options.telemetry.for(accountId).readSwarmStatus(binding.activeSwarmConvId);
-    return swarm?.hasLiveWorkers ? binding : session.patch(swarmEnded(binding));
+    const swarm = { id: binding.activeSwarmConvId, profile: "orchestration", accountId } as const;
+    return this.#options.listener.swarmWorks(swarm) ? binding : session.patch(swarmEnded(binding));
   }
 
-  #model({ model, options }: PiRequest): { model: string; effort?: AgyEffort } {
+  modelFor({ model, options }: PiRequest): { model: string; effort?: AgyEffort } {
     const listed = this.#options.catalog.find(model.id);
     return {
       model: listed?.slug ?? model.id,

@@ -1,7 +1,7 @@
 {
   "name": "@orbit-labs-ai/pi-rich-content",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.11",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -61,8 +61,20 @@
     "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-rich-content/assets/screen.dark.png"
   },
   "orbit": {
+    "entries": [
+      "src/documents/page/among.mjs"
+    ],
     "bundle": {
+      "@xmldom/xmldom": [
+        "LICENSE"
+      ],
       "entities": [
+        "LICENSE"
+      ],
+      "get-east-asian-width": [
+        "license"
+      ],
+      "github-slugger": [
         "LICENSE"
       ],
       "grok-mermaid": [
@@ -80,7 +92,19 @@
         "dist/fonts/*.woff2",
         "dist/fonts/*.ttf"
       ],
+      "marked": [
+        "LICENSE",
+        "lib/marked.esm.js"
+      ],
+      "marked-cjk-friendly": [
+        "LICENSE"
+      ],
+      "marked-footnote": [],
       "smol-toml": [
+        "LICENSE"
+      ],
+      "viewer-tui": [],
+      "yaml": [
         "LICENSE"
       ]
     },
@@ -156,6 +180,7 @@
     "@silvia-odwyer/photon-node": "0.3.4",
     "@xmldom/xmldom": "0.9.12",
     "entities": "9.0.0",
+    "get-east-asian-width": "1.6.0",
     "github-slugger": "2.0.0",
     "grok-mermaid": "0.2.3",
     "highlight.js": "11.13.0",
@@ -165,6 +190,7 @@
     "marked-cjk-friendly": "0.1.4",
     "marked-footnote": "1.4.0",
     "smol-toml": "1.9.1",
+    "viewer-tui": "npm:@earendil-works/pi-tui@1.12.0",
     "yaml": "2.9.1"
   },
   "overrides": {

@@ -11,10 +11,10 @@ test("the tarball holds what runs, the documentation in both languages, and noth
   const files = npmPack(PLUGIN).files.map(({ path }) => path);
   const documents = ["README", "CHANGELOG"].flatMap((name) => [`${name}.md`, `${name}.zh-CN.md`]);
   const images = ["dark", "light"].flatMap((theme) => [
-    `assets/screen.${theme}.png`,
+    ...["phone", "screen"].map((name) => `assets/${name}.${theme}.png`),
     ...["en", "zh-CN"].flatMap((lang) => ["rollups", "timing"].map((name) => `assets/${name}.${lang}.${theme}.svg`)),
   ]);
-  const besides = files.filter((path) => !path.startsWith("src/"));
+  const besides = files.filter((path) => !/^(?:src|dist)\//.test(path));
   assert.deepEqual(besides.toSorted(), ["LICENSE", "index.ts", "package.json", ...documents, ...images].toSorted());
   assert.ok(files.includes("src/agent-bridge.ts"), "other packages import the bridge from here");
   const { dependencies, bundleDependencies, bundledDependencies } = readJson(join(PLUGIN, "package.json"));

@@ -1,4 +1,4 @@
-import type { AgentMode } from "../contract/observation.ts";
+import type { AgentMode } from "../kit/metrics/contract.ts";
 import type { AgentStatus } from "../protocol/snapshot.ts";
 import type { Totals } from "../usage/totals.ts";
 

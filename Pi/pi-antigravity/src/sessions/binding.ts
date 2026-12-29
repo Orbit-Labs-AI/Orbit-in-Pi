@@ -1,16 +1,8 @@
 import { parseAccountSessionKey } from "../accounts/account.ts";
-import type { AcpAvailableCommand, ConversationRef } from "../acp/types.ts";
+import type { ConversationRef } from "../acp/types.ts";
 import type { AcpProfile } from "../agy/types.ts";
 import { PROVIDER_ID } from "../identity.ts";
-import {
-  asNonEmptyString,
-  asNonNegInt,
-  asRecord,
-  asString,
-  finiteNumber,
-  namedRecords,
-  plainObject,
-} from "../values.ts";
+import { asNonEmptyString, asNonNegInt, asRecord, finiteNumber, plainObject } from "../values.ts";
 
 /** How much of Pi's transcript a conversation has: the number of messages, and the last of them to tell that it still is. */
 export interface SyncMark {
@@ -54,7 +46,6 @@ export interface SessionBinding {
   /** The Swarm that runs, and the last one, for its board and its artifacts. */
   readonly activeSwarmConvId?: string;
   readonly lastSwarmConvId?: string;
-  readonly availableCommands?: readonly AcpAvailableCommand[];
   readonly lastContextWindow?: number;
   readonly updatedAt: number;
 }
@@ -93,18 +84,6 @@ function syncMark(raw: unknown): SyncMark | undefined {
   return messages === undefined ? undefined : { count: messages, ...(last ? { boundary: last } : {}) };
 }
 
-function commands(raw: unknown): AcpAvailableCommand[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  return namedRecords(raw).map(({ name, description, input }) => {
-    const [about, hint] = [asString(description), asString(plainObject(input)?.hint)];
-    return {
-      name,
-      ...(about === undefined ? {} : { description: about }),
-      ...(hint === undefined ? {} : { input: { hint } }),
-    };
-  });
-}
-
 const positive: Reader<number> = (raw) => asNonNegInt(raw) || undefined;
 /** Minus one is before the first step. */
 const stepIndex: Reader<number> = (raw) => (raw === -1 ? -1 : asNonNegInt(raw));
@@ -127,7 +106,6 @@ const FIELDS: { readonly [K in keyof SessionBinding]?: Reader<SessionBinding[K]>
   fallbackBilled: recordOf(billedTokens),
   activeSwarmConvId: asNonEmptyString,
   lastSwarmConvId: asNonEmptyString,
-  availableCommands: commands,
   lastContextWindow: positive,
   updatedAt: finiteNumber,
 };

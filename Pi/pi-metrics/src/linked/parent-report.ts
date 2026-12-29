@@ -1,8 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { isIdentifier } from "../contract/observation.ts";
 import { writeJsonAtomic } from "../kit/json.ts";
+import { isIdentifier } from "../kit/metrics/observation.ts";
 import { emptyTotals, hasUsage, type Totals } from "../usage/totals.ts";
 import { runsOf, type LinkedRun } from "./linked-runs.ts";
 

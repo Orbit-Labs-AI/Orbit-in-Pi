@@ -1,7 +1,7 @@
 {
   "name": "@orbit-labs-ai/pi-background-task",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.11",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"

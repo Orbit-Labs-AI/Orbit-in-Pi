@@ -71,6 +71,6 @@ test("a pi -p that a command starts adds what it spent to the session it was sta
   assert.deepEqual([run.status, run.mode, run.requests, run.tokens.output], ["complete", "print", 1, 24]);
   assert.equal(run.childSessionFile, pi.sessionFile("child"));
   ui.send("/metrics");
-  await ui.see(/GRAND \$0\.0\d+ \(\+\$0\.000748 unattributed child\)/);
+  await ui.see(/Other agents \$0\.000748 · GRAND \$0\.0\d+/);
   await ui.exit();
 });

@@ -99,11 +99,15 @@ class Bench {
     ctx.ui.theme.getThinkingBorderColor = () => (text) => text;
     ctx.ui.setWorkingIndicator = ctx.ui.setWorkingMessage = () => undefined;
     ctx.ui.setFooter = (factory) => {
-      bench.footer = factory?.({ mode: "fullscreen", requestRender: () => undefined }, ctx.ui.theme, {
-        onBranchChange: () => () => undefined,
-        getGitBranch: () => "main",
-        getExtensionStatuses: () => new Map([["lsp", "LSP: idle"]]),
-      });
+      bench.footer = factory?.(
+        { mode: "fullscreen", terminal: { rows: 48, columns: 180 }, requestRender: () => undefined },
+        ctx.ui.theme,
+        {
+          onBranchChange: () => () => undefined,
+          getGitBranch: () => "main",
+          getExtensionStatuses: () => new Map([["lsp", "LSP: idle"]]),
+        },
+      );
     };
     Object.assign(bench, { ctx, notices: record.notices });
     extension(bench.host.pi);

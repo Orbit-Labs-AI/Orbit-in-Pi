@@ -4,7 +4,7 @@ import type { Accounts } from "../accounts/accounts.ts";
 import type { AcpConnection, SessionSetup } from "../acp/connection.ts";
 import { AcpAuthError, isSessionNotFoundError } from "../acp/errors.ts";
 import type { TurnHandle } from "../acp/turn-types.ts";
-import type { AcpContentBlock, ConversationListener, ConversationRef } from "../acp/types.ts";
+import type { AcpAvailableCommand, AcpContentBlock, ConversationListener, ConversationRef } from "../acp/types.ts";
 import type { AgyCli } from "../agy/cli.ts";
 import type { AcpProfile } from "../agy/types.ts";
 import type { McpEndpointInfo } from "../bridge/types.ts";
@@ -16,7 +16,7 @@ import type { SettingsReader } from "../settings.ts";
 import { within } from "../system/timer.ts";
 import { entryFor } from "../values.ts";
 import { ConversationOpener } from "./conversations.ts";
-import { AcpStrictCarrierError, AgyUpdateRequiredError } from "./errors.ts";
+import { AcpStrictCarrierError, AgyUpdateRequiredError, CommandNotOfferedError } from "./errors.ts";
 import { Launcher, type ProfileProcesses } from "./launcher.ts";
 import { sweepAcpLogs } from "./logs.ts";
 import { OrchestrationProcesses } from "./orchestration.ts";
@@ -116,10 +116,15 @@ export class AcpPool {
     const ended = entryFor(this.#ends, request.accountId, () => new AbortController()).signal;
     const signal = request.signal ? AbortSignal.any([request.signal, ended]) : ended;
     const { connection, carrier, session } = await this.#bind(request, signal);
-    if (signal.aborted) {
-      // The run ended while AGY opened the conversation; a new one holds nothing and is closed again.
+    const { command } = request;
+    const offered =
+      command === undefined || signal.aborted ? undefined : await connection.listedCommands(session.sessionId);
+    const isRefused = offered !== undefined && !offered.some(({ name }) => name === command);
+    if (signal.aborted || isRefused) {
+      // Nothing is sent, or the run ended while AGY opened the conversation; a new one holds nothing and is closed again.
       if (session.fresh) void connection.closeSession(session.sessionId).catch(() => undefined);
       signal.throwIfAborted();
+      throw new CommandNotOfferedError(command ?? "", offered ?? []);
     }
     request.onSessionBound?.(session);
     const replaced = session.fresh && (request.agySessionId !== undefined || session.profile !== request.profile);
@@ -172,11 +177,27 @@ export class AcpPool {
     return connection?.forkSession(id, await this.#setup(profile, cwd), messageId);
   }
 
+  /** What AGY offers in a conversation that is open; undefined for another, and as long as AGY has not said. */
+  commandsOf(conversation: ConversationRef): readonly AcpAvailableCommand[] | undefined {
+    return this.#holder(conversation)?.commandsOf(conversation.id);
+  }
+
+  /** The commands of AGY's own profile in a folder. Where no conversation was open yet, one is opened just to ask. */
+  async commands(accountId: string, cwd: string): Promise<readonly AcpAvailableCommand[] | undefined> {
+    const connection = await this.#orchestration.get(this.#account(accountId), cwd);
+    return connection.commandsIn(cwd);
+  }
+
   /** Frees a conversation. It stays on disk, and is opened again when a turn needs it. */
   async closeSession(conversation: ConversationRef): Promise<void> {
     await this.#holder(conversation)
       ?.closeSession(conversation.id)
       .catch(() => undefined);
+  }
+
+  /** Whether a process has the conversation open; its agents work only as long. */
+  isOpen(conversation: ConversationRef): boolean {
+    return this.#holder(conversation) !== undefined;
   }
 
   status(accountId: string): AccountPoolStatus {

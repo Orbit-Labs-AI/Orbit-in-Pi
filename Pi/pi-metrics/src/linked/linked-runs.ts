@@ -3,11 +3,12 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { SessionAgent, SessionAgentSource } from "../agents/session-agent.ts";
-import { isIdentifier, isSessionPath } from "../contract/observation.ts";
-import { oneOf, orNull, Shape, type Check } from "../contract/shape.ts";
 import { IDENTITY } from "../identity.ts";
 import { isRecord } from "../kit/json.ts";
+import { isIdentifier, isSessionPath } from "../kit/metrics/observation.ts";
 import { dataDirectory } from "../kit/package.ts";
+import { probeProcess } from "../kit/programs.ts";
+import { oneOf, orNull, Shape, type Check } from "../kit/shape.ts";
 import { isCount, isMeasure } from "../numbers.ts";
 import type { AgentStatus } from "../protocol/snapshot.ts";
 import { hasUsage, type Totals } from "../usage/totals.ts";
@@ -75,7 +76,7 @@ const RUN = new Shape<LinkedRun>({
 export function readLinkedRun(raw: unknown): LinkedRun | undefined {
   if (!isRecord(raw) || !RUN.accepts(raw)) return undefined;
   // SAFETY: the shape checked every field it picks.
-  const run = RUN.pick(raw as unknown as LinkedRun);
+  const run = RUN.pick(raw);
   return { ...run, tokens: TOTALS.pick(run.tokens) };
 }
 
@@ -113,15 +114,6 @@ export function sweepRuns(agentDir: string, now = Date.now()): void {
 
 const MAX_RUNS = 1024;
 const MAX_FILE_BYTES = 64 * 1024;
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
-}
 
 /** The process that keeps a record, when it is one of this machine's. */
 function writerOf({ pid, host }: Readonly<Record<string, unknown>>): number | undefined {
@@ -233,7 +225,7 @@ export class LinkedRuns implements SessionAgentSource {
   #endDead(): boolean {
     let changed = false;
     for (const [key, pid] of this.#writers) {
-      if (isAlive(pid)) continue;
+      if (probeProcess(pid) !== "dead") continue;
       this.#writers.delete(key);
       const run = this.#runs.get(key);
       if (run?.status === "running" && this.#accept({ ...run, status: "interrupted" })) changed = true;

@@ -7,7 +7,8 @@ import { utf8Bytes } from "../text/utf8.ts";
 const MAX_SUCCESS_BYTES = 10_000;
 const MAX_ERROR_BYTES = 48_000;
 
-interface Steer {
+export interface Steer {
+  readonly changes?: string;
   readonly text?: string;
   readonly images?: readonly ImageContent[];
 }
@@ -22,7 +23,7 @@ const textOf = (content: readonly McpToolResultContent[]): string =>
     .map(({ text }) => text)
     .join("\n");
 
-function steerBlock({ text = "", images = [] }: Steer): string {
+function userSteer({ text = "", images = [] }: Steer): string {
   const said = text.trim();
   if (!said && !images.length) return "";
   const attached = images.length
@@ -36,6 +37,19 @@ function steerBlock({ text = "", images = [] }: Steer): string {
     `${said || "(see attached image(s))"}${attached}`,
     "[END USER STEERING MESSAGE]",
   ].join("\n");
+}
+
+function steerBlock(steer: Steer): string {
+  const { changes } = steer;
+  const update = changes ? `---\n[PI SYSTEM PROMPT UPDATE]\n${changes}\n[END PI SYSTEM PROMPT UPDATE]` : "";
+  return [update, userSteer(steer)].filter(Boolean).join("\n\n");
+}
+
+/** A larger update needs its own prompt. Leave room for the link to the full result. */
+export function fitsUpdate(content: readonly McpToolResultContent[], steer: Steer): boolean {
+  if (!steer.changes) return true;
+  const limit = !steer.images?.length && content.every(isText) ? MAX_ERROR_BYTES : MAX_SUCCESS_BYTES;
+  return utf8Bytes(steerBlock(steer)) + 1024 <= limit;
 }
 
 /** The content with a steer after its last text, and the steer's images ahead of it. */

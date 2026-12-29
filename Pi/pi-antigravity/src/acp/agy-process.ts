@@ -12,7 +12,7 @@ export interface ProcessCommand {
 }
 
 interface ProcessHandlers {
-  onRequest(method: string, params: unknown): Promise<unknown>;
+  onRequest(method: string, params: unknown, signal: AbortSignal): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
   onEnd(reason: string): void;
 }
@@ -40,7 +40,7 @@ export class AgyProcess {
     });
     this.#rpc = new JsonRpcSession({
       send: (frame) => this.#write(frame),
-      onRequest: (method, params) => handlers.onRequest(method, params),
+      onRequest: (method, params, signal) => handlers.onRequest(method, params, signal),
       onNotification: (method, params) => handlers.onNotification(method, params),
       onOverflow: (detail) => this.end(`stdout frame overflow: ${detail}`, true),
     });

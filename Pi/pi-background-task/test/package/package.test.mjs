@@ -11,7 +11,7 @@ import { PLUGIN } from "../support/pi.mjs";
 test("the tarball holds what runs, the documentation in both languages, and nothing else", () => {
   const files = npmPack(PLUGIN).files.map(({ path }) => path);
   const documents = ["README", "CHANGELOG"].flatMap((name) => [`${name}.md`, `${name}.zh-CN.md`]);
-  const besides = files.filter((path) => !/^(?:src|assets)\//.test(path));
+  const besides = files.filter((path) => !/^(?:src|assets|dist)\//.test(path));
   assert.deepEqual(besides.toSorted(), ["LICENSE", "index.ts", "package.json", ...documents].toSorted());
   // A Pi of an earlier release that still runs starts its tasks with this file of the updated package.
   assert.ok(files.includes("src/runner.mjs"));

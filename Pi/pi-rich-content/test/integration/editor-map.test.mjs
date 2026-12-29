@@ -147,6 +147,88 @@ for (const seed of [1, 2, 3, 4])
     assert.ok(places > 1000);
   });
 
+test("a place in a long line is the start of what one sees there, be it a flag, an accent or a label over several rows", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  editor.tui.terminal.rows = 4000;
+  const { below, pick, some } = randomly(8);
+  const LABELS = ["[paste #7 +20 lines]", "[paste #12 4096 chars]", `[paste #7 ${"0".repeat(220)}1 chars]`];
+  const PLAIN = [
+    "word",
+    "中文",
+    "加粗的内容",
+    "👍🏽",
+    "👩‍👩‍👧‍👦",
+    "🇨🇳🇺🇸",
+    "e\u0301\u0323",
+    "한국어",
+    "[no label]",
+    "[paste #9 +3 lines]",
+    "]",
+    "[",
+    "end.",
+  ];
+  let cut = 0;
+  for (let draft = 0; draft < 60; draft++) {
+    const line = `t${some(40, () => pick(below(4) ? PLAIN : LABELS), pick([" ", " ", ""]))}`;
+    const width = 5 + below(28);
+    editor.setText(line);
+    editor.pastes.set(7, "a").set(12, "b");
+    editor.render(width + 1);
+    const segments = [...editor.segment(line, "grapheme")].map(({ index, segment }) => ({
+      index,
+      end: index + segment.length,
+    }));
+    const { rows } = editor.getVisualLayout(width);
+    rows.forEach(({ length, startCol }, row) => {
+      const end = startCol + length;
+      const here = segments.filter((part) => part.index < end && part.end > startCol);
+      if (here[0].index < startCol) cut++;
+      const x = below(width + 3);
+      let used = 0;
+      const under = here.find((part) => {
+        used += tui.visibleWidth(line.slice(Math.max(part.index, startCol), Math.min(part.end, end)));
+        return x < used;
+      });
+      // Behind the text the cursor stands at the end of the line, or on the last character of a row that goes on.
+      const col = under?.index ?? (row === rows.length - 1 ? line.length : here.at(-1).index);
+      editor.handleMouse({ type: "click", button: "left", x, y: row + 1, width: width + 1, height: 0 });
+      assert.deepEqual(editor.getCursor(), { line: 0, col }, JSON.stringify({ line, width, row, x }));
+    });
+    f.place(0, line.length);
+    for (let step = 0; step < 6; step++) {
+      f.press(pick(["Up", "Up", "Down"]));
+      const { col } = editor.getCursor();
+      assert.ok(
+        col === line.length || segments.some(({ index }) => index === col),
+        JSON.stringify({ line, width, col }),
+      );
+    }
+  }
+  assert.ok(cut > 20, `${cut} rows began within a label`);
+});
+
+test("a step up or down in a line of many thousand characters reads only what is near it", (t) => {
+  const f = fixture(t);
+  const { editor } = f;
+  const segment = editor.segment;
+  let read = 0;
+  editor.segment = function (text, mode) {
+    read += text.length;
+    return segment.call(this, text, mode);
+  };
+  editor.setText("one log line, [as wide] as a file ".repeat(1500));
+  editor.render(80);
+  for (const key of ["Up", "Up", "Down", "Up"]) {
+    const before = editor.getCursor().col;
+    read = 0;
+    f.press(key);
+    assert.notEqual(editor.getCursor().col, before);
+    assert.ok(read < 1000, `${key} read ${read} of ${editor.getText().length} characters`);
+    editor.render(80);
+  }
+});
+
 /** What a draft says, without the signs and numbers that edits may change. */
 const wordsOf = (lines) => lines.join("").replace(/[\s\d\-+*>.)[\]xX#]/g, "");
 

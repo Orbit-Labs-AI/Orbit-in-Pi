@@ -56,31 +56,26 @@ export const plainTheme = {
 };
 
 /**
- * A session context with a UI that records. `expire()` makes it throw as Pi's does once the session was replaced;
+ * A session context with a UI that records. `expire()` makes it throw as Pi's does once the session was replaced or Pi
+ * reloaded; the `ui` somebody still holds goes on, as in Pi;
  * `answers` replaces dialogs, such as `{ confirm: () => false }`.
  */
 export function recordingContext(cwd, { answers = {}, branch = [], ...overrides } = {}) {
   const record = { notices: [], statuses: [], questions: [], reloads: 0 };
   let live = true;
-  const guarded =
-    (act) =>
-    (...args) => {
-      if (!live) throw new Error("This extension ctx is stale");
-      return act(...args);
-    };
   const ui = {
     theme: plainTheme,
-    notify: guarded((message, level = "info") => void record.notices.push({ message, level })),
-    setStatus: guarded((key, value) => void record.statuses.push({ key, value })),
-    confirm: guarded(async (title, message) => {
+    notify: (message, level = "info") => void record.notices.push({ message, level }),
+    setStatus: (key, value) => void record.statuses.push({ key, value }),
+    confirm: async (title, message) => {
       record.questions.push({ title, message });
       return answers.confirm ? answers.confirm(title, message) : true;
-    }),
-    select: guarded(async (title, options) => answers.select?.(title, options)),
-    input: guarded(async (title, value) => answers.input?.(title, value)),
-    custom: guarded(async () => undefined),
-    setWidget: guarded(() => undefined),
-    onTerminalInput: guarded(() => () => undefined),
+    },
+    select: async (title, options) => answers.select?.(title, options),
+    input: async (title, value) => answers.input?.(title, value),
+    custom: async () => undefined,
+    setWidget: () => undefined,
+    onTerminalInput: () => () => undefined,
   };
   const ctx = {
     cwd,
@@ -103,7 +98,10 @@ export function recordingContext(cwd, { answers = {}, branch = [], ...overrides 
     isProjectTrusted: () => false,
     isIdle: () => true,
     waitForIdle: async () => undefined,
-    reload: async () => void record.reloads++,
+    reload: async () => {
+      record.reloads++;
+      live = false;
+    },
   };
   Object.defineProperties(ctx, Object.getOwnPropertyDescriptors(overrides));
   return { ctx, record, expire: () => void (live = false) };

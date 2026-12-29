@@ -55,7 +55,7 @@ function chat({ card, chip, pal, pointer, rule, text }) {
       ],
     }),
     card({ x: 44, y: 392, width: 324, height: 40, radius: 8 }),
-    chip({ x: 52, cy: 412, value: "[PDF #1]" }),
+    chip({ x: 52, cy: 412, value: "[PDF #3]" }),
     text({ x: 136, cy: 412, value: { en: "Check appendix 2", zh: "检查附录二" }, color: pal.ink }),
   ];
 }
@@ -87,7 +87,14 @@ function page(parts) {
   const { width, x, y } = PAPER;
   return [
     text({ x: 396, cy: 158, value: "annual-report.docx", size: 13, mono: true, bold: true, color: pal.ink }),
-    text({ x: 794, cy: 158, value: "‹ 1/2 ›  Reload  Open  Close", size: 12.5, color: pal.muted, anchor: "end" }),
+    text({
+      x: 794,
+      cy: 158,
+      value: "‹ 1/2 ›  Select  Open  Dock  More  Close",
+      size: 12.5,
+      color: pal.muted,
+      anchor: "end",
+    }),
     `<rect x="${VIEWER}" y="176" width="${807.5 - VIEWER}" height="242" fill="${pal.well}"/>`,
     `<path d="M${x} 418V${y + 6}q0-6 6-6h${width - 12}q6 0 6 6V418" fill="${pal.card}" stroke="${pal.line}"/>`,
     text({
@@ -113,7 +120,7 @@ function page(parts) {
     }),
     chart(parts),
     rule({ from: [VIEWER, 418], to: [807, 418] }),
-    text({ x: 396, cy: 433, value: "harbor/annual-report.docx", size: 12, mono: true, color: pal.muted }),
+    text({ x: 396, cy: 433, value: "~/harbor/annual-report.docx", size: 12, mono: true, color: pal.muted }),
     text({ x: 794, cy: 433, value: "Esc back to the chat", size: 12, color: pal.muted, anchor: "end" }),
   ];
 }
@@ -230,7 +237,7 @@ export const figures = [
     },
     subtitle: {
       en: "Splits in Rex, tmux, WezTerm or Kitty; falls back to Pi's dock or a private Chrome window",
-      zh: "在 Rex、tmux、WezTerm 或 Kitty 里独立分屏；无法分屏时自动改用 Pi 内部停靠或独立浏览器窗口",
+      zh: "在 Rex、tmux、WezTerm 或 Kitty 里独立分屏；无法分屏时自动改用 Pi 的侧栏或独立浏览器窗口",
     },
     render: viewer,
   },

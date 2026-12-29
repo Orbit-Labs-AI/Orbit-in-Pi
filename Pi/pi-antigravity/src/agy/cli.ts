@@ -1,16 +1,20 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExecResult } from "@earendil-works/pi-coding-agent";
 import { compareVersions } from "../kit/lifecycle/versions.ts";
+import { findProgram } from "../kit/programs.ts";
 import type { SettingsReader } from "../settings.ts";
-import { locateExecutable, runProgram, type RunOptions } from "../system/processes.ts";
+import { runProgram, type RunOptions } from "../system/processes.ts";
 
 const VERSION = /\b(\d+\.\d+\.\d+)\b/;
 
+const locateExecutable = (binary: string): string | undefined =>
+  /[\\/]/.test(binary) ? resolve(binary) : findProgram(binary);
+
 /** `agy update` replaces the file in place, so processes started before it have another fingerprint. */
-function agyBinaryFingerprint(binary: string, env?: NodeJS.ProcessEnv): string {
-  const located = locateExecutable(binary, env);
+function agyBinaryFingerprint(binary: string): string {
+  const located = locateExecutable(binary);
   if (!located) return `${binary}#missing`;
   try {
     const real = realpathSync(located);
@@ -51,8 +55,7 @@ export class AgyCli {
 
   /** For a pane, which does not look at PATH. */
   get absoluteBinary(): string {
-    const located = locateExecutable(this.binary);
-    return located && isAbsolute(located) ? located : join(this.#home, ".local", "bin", "agy");
+    return locateExecutable(this.binary) ?? join(this.#home, ".local", "bin", "agy");
   }
 
   get fingerprint(): string {

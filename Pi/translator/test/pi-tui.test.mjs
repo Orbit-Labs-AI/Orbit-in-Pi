@@ -32,7 +32,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // API fixture: /tree and /fork set the editor to a prompt's stored row, which
 // holds the English, and the person gets the original back.
 test(
-  "real Pi terminal: original history, Escape-retained output, later turns and explicit Ctrl+Alt+C",
+  "real Pi terminal: original history, Escape-retained output, later turns and explicit cancellation shortcut",
   {
     skip:
       !cli || !existsSync(cli) ? "Pi not installed; set PI_SDK_PATH to run" : tmux.status !== 0 && "tmux not installed",
@@ -246,12 +246,13 @@ test(
       await type("Explicit cancellation fixture.");
       await keys("Enter");
       await waitStarted(third);
-      // Programmatically send the actual Ctrl+Alt+C CSI-u key through the terminal,
+      // Programmatically send the actual cancellation shortcut CSI-u key through the terminal,
       // not a direct invocation of the registered extension callback.
-      tm("send-keys", "-t", "t", "-l", "\x1b[99;7u");
+      tm("send-keys", "-t", "t", "-l", process.platform === "darwin" ? "\x1b[107;6u" : "\x1b[99;7u");
       await waitScreen(/Original answer retained/);
       for (let i = 0; i < 100 && !third.closed; i++) await sleep(50);
       assert.equal(third.closed, true, "Explicit translation cancellation aborts its HTTP exchange");
+      assert.equal(screen().match(/Original answer retained/gu).length, 1, "The card alone says so");
       third.resolve();
       nextAnswer = "Fourth completed answer.";
       await type("Continue after explicit cancellation.");

@@ -4,6 +4,7 @@ import {
   getCurrentSystemPrompt,
   renderSystemMessageUpdate,
 } from "@earendil-works/pi-ai";
+import { scrubPiSystemPrompt } from "../text/pi-prompt.ts";
 import { utf8Bytes } from "../text/utf8.ts";
 import { boundaryFingerprint, type Transcript } from "./messages.ts";
 
@@ -31,15 +32,17 @@ export function promptChanges(messages: Transcript, from: number): string {
   if (!later.length) return "";
   const [before, now] = [sectionsOf(messages.slice(0, from)), sectionsOf(messages)];
   const changed = Object.keys({ ...before, ...now }).filter((name) => before[name] !== now[name]);
-  return renderSystemMessageUpdate({
-    role: "system",
-    content: later
-      .map(({ content }) => contentText(content))
-      .filter(Boolean)
-      .join("\n\n"),
-    sections: Object.fromEntries(changed.map((name) => [name, now[name] ?? null])),
-    timestamp: 0,
-  });
+  return scrubPiSystemPrompt(
+    renderSystemMessageUpdate({
+      role: "system",
+      content: later
+        .map(({ content }) => contentText(content))
+        .filter(Boolean)
+        .join("\n\n"),
+      sections: Object.fromEntries(changed.map((name) => [name, now[name] ?? null])),
+      timestamp: 0,
+    }),
+  );
 }
 
 /** It stays when Pi's prompt changes, or AGY would read all of the context uncached; changes go with the next message. */

@@ -35,12 +35,12 @@
 <text x="327" y="366.55" font-size="13" fill="#6e685f">with its own prompt and tools</text>
 <text x="590" y="338.9" font-size="14" font-weight="600" fill="#211e18">Workers</text>
 <text x="776" y="338.55" text-anchor="end" font-size="13" fill="#6e685f">board in Rex</text>
-<rect x="590" y="361" width="56.67" height="6" rx="3" fill="#e3dfd7"/>
-<rect x="590" y="361" width="48.17" height="6" rx="3" fill="#8a7abc"/>
-<rect x="654.67" y="361" width="56.67" height="6" rx="3" fill="#e3dfd7"/>
-<rect x="654.67" y="361" width="28.33" height="6" rx="3" fill="#8a7abc"/>
-<rect x="719.33" y="361" width="56.67" height="6" rx="3" fill="#e3dfd7"/>
-<rect x="719.33" y="361" width="36.83" height="6" rx="3" fill="#8a7abc"/>
+<rect x="590" y="352" width="60.8" height="24" rx="6" fill="#f1eefd"/>
+<text x="597" y="368.55" font-size="13" class="mono" fill="#5f4f8a">parser</text>
+<rect x="659" y="352" width="53" height="24" rx="6" fill="#f1eefd"/>
+<text x="666" y="368.55" font-size="13" class="mono" fill="#5f4f8a">tests</text>
+<rect x="720" y="352" width="45.2" height="24" rx="6" fill="#f1eefd"/>
+<text x="727" y="368.55" font-size="13" class="mono" fill="#5f4f8a">docs</text>
 <path d="M274 350L303 350" fill="none" stroke="#8b857a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M298 346L303 350L298 354" fill="none" stroke="#8b857a" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <path d="M537 350L566 350" fill="none" stroke="#8a7abc" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>

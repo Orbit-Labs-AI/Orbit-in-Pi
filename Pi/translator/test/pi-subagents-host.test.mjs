@@ -325,8 +325,12 @@ async function fixture(
   };
   await f.open();
   f.cancel = async () => {
-    const extension = resourceLoader.getExtensions().extensions.find((entry) => entry.shortcuts.has("ctrl+alt+c"));
-    await extension.shortcuts.get("ctrl+alt+c").handler(f.session.extensionRunner.createContext());
+    const extension = resourceLoader
+      .getExtensions()
+      .extensions.find((entry) => entry.shortcuts.has(process.platform === "darwin" ? "ctrl+shift+k" : "ctrl+alt+c"));
+    await extension.shortcuts
+      .get(process.platform === "darwin" ? "ctrl+shift+k" : "ctrl+alt+c")
+      .handler(f.session.extensionRunner.createContext());
   };
   return Object.assign(f, { ...sdk, resourceLoader, services });
 }

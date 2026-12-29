@@ -1,10 +1,9 @@
 import { dirname } from "node:path";
-import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { parseSkillBlock, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import {
   getCapabilities,
   Image,
   Text,
-  TruncatedText,
   type Component,
   type TuiMouseEvent,
   type TuiMouseEventResult,
@@ -12,14 +11,17 @@ import {
 import { displayName, displayPath } from "../files/names.ts";
 import { patchMethods, type MethodPatch } from "../host/patch.ts";
 import type { SessionScope } from "../host/scope.ts";
+import { cellWidth, wrapText } from "../kit/layout/cells.ts";
+import { translationsIn } from "../kit/prompt.ts";
 import { plural } from "../kit/text.ts";
 import { AttachmentNumbers, chipText, type NumberedAttachments, type Reference } from "../messages/chips.ts";
 import { imagesOf, textOf, type Content, type SentImage } from "../messages/content.ts";
 import { imageSize } from "../pictures/fit-picture.ts";
-import { repliedIn, type Replied } from "../replies/replied.ts";
+import { repliedIn, withoutHints, type Replied } from "../replies/replied.ts";
+import { describePassage } from "../replies/reply.ts";
 import { decodedSize, type AttachmentMime, type ReplyAttachment } from "./attachment.ts";
 import type { ChipGroup, ChipLinks } from "./chip-links.ts";
-import { describeAttachment, describePicture } from "./describe.ts";
+import { describePicture } from "./describe.ts";
 import {
   captionOf,
   pictureItemOf,
@@ -29,7 +31,7 @@ import {
   type NumberedPicture,
 } from "./items.ts";
 import type { PngCache } from "./png-cache.ts";
-import { partsOf, sentPrompts } from "./sent.ts";
+import { partsOf, sentPrompts, skillInvocation } from "./sent.ts";
 
 interface UserMessage {
   text: string;
@@ -49,19 +51,34 @@ interface SentAttachments {
   readonly replies: readonly ReplyAttachment[];
 }
 
+const passageLabel = (item: ReplyAttachment, i: number): string => chipText(item) + (i ? ":" + i : "");
+const visiblePrompt = (text: string): string =>
+  text.startsWith("<skill ") ? (parseSkillBlock(text)?.userMessage ?? text) : text;
+
 const MAX_PENDING = 16;
 const WIDTH = 52;
 const ROWS = { alone: 14, among: 8 };
 
-type Labels = NumberedAttachments & Pick<ReturnType<typeof partsOf>, "quotes">;
+type Labels = NumberedAttachments & Pick<ReturnType<typeof partsOf>, "replies">;
 
-function numbered(numbers: AttachmentNumbers, text: string, images: readonly SentImage[], replied?: Replied): Labels {
-  const { body, references, quotes } = partsOf(text, replied);
-  return { ...numbers.assign(body, references, images.length), quotes };
+function numbered(
+  numbers: AttachmentNumbers,
+  text: string,
+  images: readonly SentImage[],
+  replied?: Replied,
+  instruction?: string,
+): Labels {
+  const { body, references, replies } = partsOf(text, replied, instruction);
+  return { ...numbers.assign(body, references, images.length), replies };
 }
 
 function attachmentsOf(text: string, { images, replied, labels }: Brought): SentAttachments {
-  const { body, references, imageIds, quotes } = labels ?? numbered(new AttachmentNumbers(), text, images, replied);
+  const {
+    body,
+    references,
+    imageIds,
+    replies: known,
+  } = labels ?? numbered(new AttachmentNumbers(), text, images, replied);
   const pictures = images.map((image, index): NumberedPicture => {
     const { data, mimeType } = image;
     const id = imageIds[index]!;
@@ -80,7 +97,7 @@ function attachmentsOf(text: string, { images, replied, labels }: Brought): Sent
   });
   const shown = new Set(pictures.map(({ id }) => id));
   const files = references.filter(({ id, kind }) => kind !== "image" || !shown.has(id));
-  const replies = Array.from(quotes, ([id, quote]): ReplyAttachment => ({ id, kind: "reply", quote }));
+  const replies = Array.from(known, ([id, reply]): ReplyAttachment => ({ id, kind: "reply", ...reply }));
   return { body, pictures, files, replies };
 }
 
@@ -101,6 +118,34 @@ class ClickablePicture extends Image {
     if (event.type !== "click" || event.button !== "left") return undefined;
     this.#open();
     return { handled: true };
+  }
+}
+
+/** A label and what it stands for, whose further rows begin where its words do. */
+class Caption implements Component {
+  readonly #label: string;
+  readonly #text: string;
+  readonly #paint: (row: string) => string;
+  #drawn: { readonly width: number; readonly rows: string[] } | undefined;
+
+  constructor(label: string, text: string, paint: (row: string) => string) {
+    this.#label = label;
+    this.#text = text;
+    this.#paint = paint;
+  }
+
+  render(width: number): string[] {
+    if (this.#drawn?.width !== width) {
+      const indent = cellWidth(this.#label);
+      const rows = wrapText(this.#text, Math.max(1, width - indent - 1));
+      const lead = (index: number): string => (index ? " ".repeat(indent) : this.#label);
+      this.#drawn = { width, rows: rows.map((row, index) => lead(index) + this.#paint(row)) };
+    }
+    return this.#drawn.rows;
+  }
+
+  invalidate(): void {
+    this.#drawn = undefined;
   }
 }
 
@@ -134,14 +179,22 @@ export class SentChips {
   constructor(options: TranscriptOptions) {
     this.#options = options;
     const { sessionManager } = options.scope.ctx;
-    for (const entry of sessionManager.getBranch()) {
+    const branch = sessionManager.getBranch();
+    const translations = translationsIn(branch);
+    for (const entry of branch) {
       if (entry.type !== "message" || entry.message.role !== "user") continue;
       const { content } = entry.message;
-      const text = textOf(content);
+      const text = visiblePrompt(textOf(content));
       const images = imagesOf(content);
       if (!images.length && !text.includes(" #")) continue;
-      const labels = numbered(this.#numbers, text, images, repliedIn(sessionManager, entry));
-      if (images.length || labels.references.length) this.#labels.set(entry.id, labels);
+      const labels = numbered(
+        this.#numbers,
+        text,
+        images,
+        repliedIn(sessionManager, entry),
+        translations.get(entry.id)?.instruction,
+      );
+      if (images.length || labels.references.length || labels.replies.size) this.#labels.set(entry.id, labels);
     }
     // SAFETY: rebuild is a private method of Pi's component; patchMethods replaces it only when it is there.
     const prototype = UserMessageComponent.prototype as unknown as UserMessage;
@@ -183,8 +236,14 @@ export class SentChips {
 
   messageStart(content: Content, replied?: Replied): void {
     const images = imagesOf(content);
-    const text = textOf(content);
-    const labels = numbered(this.#numbers, text, images, replied);
+    const text = visiblePrompt(textOf(content));
+    const labels = numbered(
+      this.#numbers,
+      text,
+      images,
+      replied,
+      replied ? sentPrompts().find(skillInvocation(withoutHints(textOf(content), replied)))?.instruction : undefined,
+    );
     if (images.length || replied || labels.references.length) this.#pending.push({ text, images, replied, labels });
     if (this.#pending.length > MAX_PENDING) this.#pending.shift();
   }
@@ -210,6 +269,8 @@ export class SentChips {
     const { text } = message;
     if (!scope.enabled || !scope.settings.get("attachments.transcript")) {
       rebuild();
+      // Its chips come as soon as they are turned on.
+      if (text.includes(" #")) this.#remember(message);
       return;
     }
     const sent = attachmentsOf(text, this.#broughtBy(message));
@@ -222,14 +283,11 @@ export class SentChips {
     }
     const { files, pictures, replies } = sent;
     if (!files.length && !pictures.length && !replies.length) return;
-    if (!this.#known.has(message)) {
-      this.#known.add(message);
-      this.#shown.add(new WeakRef(message));
-    }
+    this.#remember(message);
     const targets = [
       ...pictures.map(({ id, path }) => ({ label: chipText({ kind: "image", id }), path })),
       ...files.map(targetOf),
-      ...replies.map(targetOf),
+      ...replies.flatMap((reply) => reply.passages.map((quote, i) => ({ label: passageLabel(reply, i), quote }))),
     ];
     const group = links.group(this.#nameOf(message)).set(targets, () => itemsOf(sent));
     const [body] = message.children;
@@ -240,14 +298,26 @@ export class SentChips {
     this.#captions(message, sent, group);
   }
 
+  #remember(message: UserMessage): void {
+    if (this.#known.has(message)) return;
+    this.#known.add(message);
+    this.#shown.add(new WeakRef(message));
+  }
+
   #captions(message: UserMessage, { files, pictures, replies }: SentAttachments, group: ChipGroup): void {
     const { theme } = this.#options.scope.ctx.ui;
     const pad = " ".repeat(Math.max(1, message.outputPad ?? 1));
-    const line = (label: string, detail: string): string =>
-      pad + group.link(`${theme.fg("accent", label)} ${theme.fg("muted", detail)}`, label);
-    const caption = (label: string, detail: string): void => message.addChild(new Text(line(label, detail), 0, 0));
-    for (const reply of replies)
-      message.addChild(new TruncatedText(line(chipText(reply), describeAttachment(reply)), 0, 0));
+    const chip = (label: string): string => `${pad}${group.link(theme.fg("accent", label), label)} `;
+    /** The words of a caption lead where its label does. */
+    const caption = (label: string, detail: string, lead = chip(label)): void =>
+      message.addChild(new Caption(lead, detail, (row) => group.link(theme.fg("muted", row), label)));
+    for (const reply of replies) {
+      const lead = chip(chipText(reply));
+      if (reply.comment) message.addChild(new Caption(lead, reply.comment, (row) => row));
+      reply.passages.forEach((passage, i) =>
+        caption(passageLabel(reply, i), describePassage(passage), reply.comment || i ? `${pad}  ` : lead),
+      );
+    }
     pictures.forEach((picture, index) => {
       caption(chipText({ kind: "image", id: picture.id }), describePicture(picture));
       const shown = this.#picture(picture, pictures.length === 1, () => group.open(index));
@@ -260,7 +330,7 @@ export class SentChips {
     }
     // Text at the end, so the terminal's prompt-zone mark never lands on a row reserved for a picture.
     const footer = this.#footer(replies.length, pictures.length + files.length);
-    message.addChild(new Text(`${pad}${theme.fg("dim", footer)}`, 0, 0));
+    message.addChild(new Text(theme.fg("dim", footer), pad.length, 0));
   }
 
   #nameOf(message: UserMessage): string {

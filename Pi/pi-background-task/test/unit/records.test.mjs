@@ -239,7 +239,13 @@ test("another task's result is not accepted as the end of this task", async (t) 
 
 test("unsupported schemas and non-text session variables do not qualify as tasks", async (t) => {
   const record = await new TaskStore(tempDir(t), "run_one").create(metaOf(TASK_A, "run_one"));
-  for (const bad of [{ schemaVersion: 2 }, { sessionEnv: { PI_MODEL: 42 } }, { timeoutSeconds: 1e100 }]) {
+  for (const bad of [
+    { schemaVersion: 2 },
+    { runnerPid: -1 },
+    { runnerPid: 1e50 },
+    { sessionEnv: { PI_MODEL: 42 } },
+    { timeoutSeconds: 1e100 },
+  ]) {
     writeFileSync(join(record.folder, "meta.json"), JSON.stringify(metaOf(TASK_A, "run_one", bad)));
     await assert.rejects(record.meta(), /not a task record/);
   }

@@ -152,7 +152,7 @@ class Lines extends Rows {
     this.#request++;
     this.#status();
     if (line > this.offset && line <= this.offset + this.rows.length) return super.goTo(line);
-    this.#seek(line).catch(this.failed);
+    return this.#seek(line).catch(this.failed);
   }
 
   find(query, back) {

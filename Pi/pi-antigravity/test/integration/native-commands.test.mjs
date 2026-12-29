@@ -23,15 +23,18 @@ test("the task, subagent, diff and metrics views all open on the current convers
 
 test("an unavailable command and a planned command missing its task are never sent as text", async (t) => {
   const pi = await PiWithAgy.start(t, {
-    scenario: { commands: { orchestration: ["goal", "plan"] } },
+    scenario: { commands: { orchestration: ["goal", "plan"] }, listDelayMs: 120 },
     settings: { acp: { profile: "orchestration" }, commands: { native: true } },
   });
-  await pi.ask("start");
+  // An ordinary turn can finish before AGY lists the commands of this conversation. /goal waits for that list.
+  await pi.session.prompt("/goal start");
+  await pi.asked("session/prompt");
+  await pi.session.waitForIdle();
   await pi.session.prompt("/boost work");
   assert.match(pi.ui.text, /does not offer \/boost/);
   await pi.session.prompt("/plan /goal");
   assert.match(pi.ui.text, /Usage: \/plan \/goal <task>/);
-  assert.deepEqual(pi.agy.prompts, ["start"]);
+  assert.deepEqual(pi.agy.prompts, ["/goal start"]);
 });
 
 test("/agy compact asks Pi for a summary in a strict conversation", async (t) => {

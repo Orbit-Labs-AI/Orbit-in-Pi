@@ -2,6 +2,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { constants, type Stats } from "node:fs";
 import { open } from "node:fs/promises";
 import { isRecord } from "../kit/json.ts";
+import { nodeProgram } from "../kit/programs.ts";
 import { readDescriptor } from "./assets.ts";
 import { boundedDimensions, boundedRaster, PHOTO_LIMITS } from "./raster.mjs";
 
@@ -100,7 +101,7 @@ export class Photo {
     if (direct) return direct;
     const child = fork(new URL("./photo-worker.mjs", import.meta.url), [], {
       execArgv: [],
-      execPath: "bun" in process.versions ? "node" : process.execPath,
+      execPath: nodeProgram(),
       env: {},
       serialization: "advanced",
       stdio: ["pipe", "ignore", "ignore", "ipc"],

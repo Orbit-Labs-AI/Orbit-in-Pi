@@ -1,277 +1,285 @@
+import { clean } from "../format.ts";
+import type { Column } from "../kit/layout/columns.ts";
+import type { Line } from "../kit/layout/line.ts";
+import { List } from "../kit/layout/list.ts";
+import type { Look } from "../kit/layout/look.ts";
+import type { Reading } from "../kit/layout/reader.ts";
+import type { Action } from "../kit/layout/view.ts";
+import { plural } from "../kit/text.ts";
 import type { AgentInspection, AgentRequestView } from "../protocol/inspection.ts";
-import type { AgentNode, AgentStatus, DashboardSnapshot, ModeSummaryRow } from "../protocol/snapshot.ts";
+import type { AgentNode, AgentStatus, DashboardSnapshot } from "../protocol/snapshot.ts";
 import { equivalentNote } from "../usage/totals.ts";
-import { field } from "./cells.ts";
-import { Table } from "./columns.ts";
-import type { DashboardHost, Frame, Hint, Tab, Update } from "./contract.ts";
-import { fmtMs, fmtPct, fmtRate, fmtTok, fmtUsd } from "./format.ts";
-import { Detail } from "./history.ts";
-import { page } from "./list.ts";
-import { mark, type Mark, type Palette } from "./palette.ts";
-import { fold, Selection, type Row } from "./rows.ts";
-import { group, tiles, type Group } from "./sheet.ts";
+import type { Mark } from "./colors.ts";
+import type { Preview, Surroundings, Tab, Update } from "./contract.ts";
+import { flow, tiles } from "./figures.ts";
+import { fmtMs, fmtPct, fmtRate, fmtTok, fmtUsd, providerPrefix } from "./format.ts";
+import { Detail, Glance } from "./history.ts";
+import { belowFigures, FOLD, foldAction, folds, previewOf, tableBlocks } from "./list-tab.ts";
 
 const SIGNS: Readonly<Record<AgentStatus, Mark>> = {
   running: ["accent", "●"],
   complete: ["muted", "✓"],
-  interrupted: ["warn", "◌"],
-  error: ["warn", "✕"],
+  interrupted: ["warning", "◌"],
+  error: ["warning", "✕"],
+};
+const WORDS: Readonly<Record<AgentStatus, string>> = {
+  running: "running",
+  complete: "finished",
+  interrupted: "stopped",
+  error: "failed",
 };
 
-/** What a row says of an agent, of all agents of a kind, or of one request. */
-interface Work {
-  readonly kind: string;
-  readonly model: string;
-  readonly turns: string;
-  readonly ttftMs: number | null;
-  readonly effTps: number | null;
-  readonly input: number | null;
-  readonly output: number | null;
-  readonly cache: string;
-  readonly costUsd: number | null;
+interface Row {
+  readonly node: AgentNode;
+  readonly depth: number;
+  /** Undefined without agents below it. */
+  readonly isOpen: boolean | undefined;
 }
 
-/** Every group of the tab has these columns, so that agents, kinds and requests can be compared. */
-function workTable(cols: number, p: Palette, cache: string): Table<Work> {
-  const known = (value: number | null, format: (value: number) => string): string =>
-    value === null ? "" : p.fg2(format(value));
-  return new Table<Work>(cols, p, Number.POSITIVE_INFINITY, [
-    { head: "kind", width: 14, words: true, from: 70, cell: ({ kind }) => p.muted(kind) },
-    { head: "model", width: 25, words: true, from: 118, cell: ({ model }) => p.muted(model) },
-    { head: "turns", width: 7, cell: ({ turns }) => p.fg2(turns) },
-    { head: "TTFT", width: 9, from: 84, cell: ({ ttftMs }) => known(ttftMs, fmtMs) },
-    { head: "EFF TPS", width: 13, from: 62, cell: ({ effTps }) => known(effTps, fmtRate) },
-    { head: "input", width: 8, from: 100, cell: ({ input }) => known(input, fmtTok) },
-    { head: "output", width: 8, from: 100, cell: ({ output }) => known(output, fmtTok) },
-    { head: cache, width: 8, cell: (work) => p.fg2(work.cache) },
-    { head: "cost", width: 9, cell: ({ costUsd }) => (costUsd === null ? "" : p.fg(fmtUsd(costUsd))) },
-  ]);
-}
-
-const cacheOf = (pct: number | null): string => (pct === null ? "" : fmtPct(pct));
-
-const workOf = (node: AgentNode): Work => ({
-  ...node,
-  kind: node.mode === "main" ? "" : node.mode,
-  model: field(node, node.model ?? ""),
-  turns: String(node.turns),
-  input: node.tokens.input,
-  output: node.tokens.output,
-  cache: cacheOf(node.cacheHitPct),
-});
-
-interface FlattenedAgentRow {
-  node: AgentNode;
-  depth: number;
-  hasChildren: boolean;
-  collapsed: boolean;
-}
-
-function flattenAgentTree(nodes: readonly AgentNode[], collapsedSet: ReadonlySet<string>): FlattenedAgentRow[] {
-  const byKey = new Map<string, AgentNode>();
-  const childrenMap = new Map<string, AgentNode[]>();
-  for (const n of nodes) byKey.set(n.agentKey, n);
-  const roots: AgentNode[] = [];
-  for (const n of nodes) {
-    if (n.parentAgentKey && byKey.has(n.parentAgentKey) && n.parentAgentKey !== n.agentKey) {
-      const list = childrenMap.get(n.parentAgentKey) ?? [];
-      list.push(n);
-      childrenMap.set(n.parentAgentKey, list);
-    } else {
-      roots.push(n);
-    }
-  }
-  const result: FlattenedAgentRow[] = [];
+/** The agents below those that started them, without what is folded. */
+function treeRows(nodes: readonly AgentNode[], folded: ReadonlySet<string>): Row[] {
+  const known = new Set(nodes.map(({ agentKey }) => agentKey));
+  const parentOf = ({ agentKey, parentAgentKey: parent }: AgentNode): string | undefined =>
+    parent && parent !== agentKey && known.has(parent) ? parent : undefined;
+  const children = Map.groupBy(nodes, parentOf);
   const visited = new Set<string>();
-  const walk = (node: AgentNode, depth: number): void => {
-    if (visited.has(node.agentKey)) return;
+  const walk = (node: AgentNode, depth: number): Row[] => {
+    if (visited.has(node.agentKey)) return [];
     visited.add(node.agentKey);
-    const children = childrenMap.get(node.agentKey) ?? [];
-    const collapsed = collapsedSet.has(node.agentKey);
-    result.push({ node, depth, hasChildren: children.length > 0, collapsed });
-    if (!collapsed) {
-      for (const child of children) walk(child, depth + 1);
-    }
+    const below = children.get(node.agentKey) ?? [];
+    const isOpen = below.length ? !folded.has(node.agentKey) : undefined;
+    return [{ node, depth, isOpen }, ...(isOpen ? below.flatMap((child) => walk(child, depth + 1)) : [])];
   };
-  for (const r of roots) walk(r, 0);
-  return result;
+  return (children.get(undefined) ?? []).flatMap((node) => walk(node, 0));
 }
 
-/** An agent below the one that started it, with what is unusual about it. */
-function agentName({ node, depth, hasChildren, collapsed }: FlattenedAgentRow, p: Palette): string {
+/** An agent with what is unusual about it. */
+function agentName({ node, depth, isOpen }: Row): string {
+  const fold = isOpen === undefined ? FOLD.none : isOpen ? FOLD.open : FOLD.closed;
   const exit = node.exitCode ? ` exit ${node.exitCode}` : "";
-  const doubt = node.unresolvedOverlap ? p.warn(" ?") : "";
-  const note = p.muted(equivalentNote({ cost: node.costUsd, equivalentCost: node.tokens.equivalentCost }));
-  const indent = "  ".repeat(Math.min(depth, 5));
-  return `${indent}${p.muted(fold(hasChildren, collapsed))} ${mark(p, SIGNS[node.status])} ${p.fg(field(node, node.label))}${p.warn(exit)}${doubt}${note}`;
+  const note = equivalentNote({ cost: node.costUsd, equivalentCost: node.tokens.equivalentCost });
+  return `${"  ".repeat(Math.min(depth, 5))}${fold}${clean(node.label)}${exit}${node.unresolvedOverlap ? " ?" : ""}${note}`;
 }
 
-function agentTiles({ agents, telemetry }: DashboardSnapshot, cols: number, p: Palette): string[] {
+const known = (value: number | null, format: (value: number) => string): string =>
+  value === null ? "" : format(value);
+
+function agentColumns(look: Look): Column<Row>[] {
+  const muted = (text: string): string => look.fg("muted", text);
+  return [
+    {
+      head: "",
+      cell: ({ node }) => SIGNS[node.status][1],
+      paint: (text, { node }) => look.fg(SIGNS[node.status][0], text),
+    },
+    { head: "agent", min: 14, lines: 3, cell: agentName },
+    { head: "kind", rank: 6, cell: ({ node }) => (node.mode === "main" ? "" : node.mode), paint: muted },
+    { head: "model", min: 12, lines: 1, rank: 5, cell: ({ node }) => clean(node.model ?? ""), paint: muted },
+    { head: "turns", align: "right", rank: 2, cell: ({ node }) => String(node.turns) },
+    { head: "TTFT", align: "right", rank: 4, cell: ({ node }) => known(node.ttftMs, fmtMs) },
+    { head: "speed", align: "right", rank: 3, cell: ({ node }) => known(node.effTps, fmtRate) },
+    { head: "input", align: "right", rank: 8, cell: ({ node }) => fmtTok(node.tokens.input) },
+    { head: "output", align: "right", rank: 7, cell: ({ node }) => fmtTok(node.tokens.output) },
+    { head: "cache", align: "right", rank: 1, cell: ({ node }) => known(node.cacheHitPct, fmtPct) },
+    { head: "cost", align: "right", cell: ({ node }) => fmtUsd(node.costUsd) },
+  ];
+}
+
+type Request = AgentRequestView & { readonly number: number };
+
+function requestColumns(look: Look): Column<Request>[] {
+  return [
+    { head: "", align: "right", cell: ({ number }) => String(number), paint: (text) => look.fg("muted", text) },
+    {
+      head: "request",
+      min: 10,
+      cell: ({ state, stopReason }) => [state, stopReason].filter(Boolean).join(", "),
+    },
+    {
+      head: "model",
+      min: 12,
+      cell: ({ provider, model, costUsd, equivalentCost }) =>
+        clean(providerPrefix(provider) + (model ?? "") + equivalentNote({ cost: costUsd ?? 0, equivalentCost })),
+      paint: (text) => look.fg("muted", text),
+    },
+    { head: "TTFT", align: "right", cell: ({ ttftMs }) => known(ttftMs, fmtMs) },
+    { head: "speed", align: "right", cell: ({ effTps }) => known(effTps, fmtRate) },
+    { head: "input", align: "right", cell: ({ input }) => known(input, fmtTok) },
+    { head: "output", align: "right", cell: ({ output }) => known(output, fmtTok) },
+    { head: "cached", align: "right", cell: ({ cacheRead }) => known(cacheRead, fmtTok) },
+    { head: "cost", align: "right", cell: ({ costUsd }) => known(costUsd, fmtUsd) },
+  ];
+}
+
+function agentFigures({ agents, telemetry }: DashboardSnapshot, width: number, look: Look): string[] {
   const { nativeTotals: main, unattributedChildTotals: child, grandTotals: all } = telemetry;
-  const failed = agents.nodes.filter(({ status }) => status === "error").length;
-  const stopped = agents.nodes.filter(({ status }) => status === "interrupted").length;
-  const ends = [failed > 0 && `✕ ${failed} failed`, stopped > 0 && `◌ ${stopped} stopped`].filter(Boolean).join(", ");
-  const share = all.cost > 0 ? fmtPct((100 * child.cost) / all.cost) : "";
+  const count = (wanted: AgentStatus): number => agents.nodes.filter(({ status }) => status === wanted).length;
+  const [failed, stopped] = [count("error"), count("interrupted")];
   return tiles(
     [
       {
         name: "Running",
         value: String(agents.activeAgents),
-        tone: agents.activeAgents ? "accent" : undefined,
-        remarks: [`of ${agents.totalAgents}, with the main session`, `of ${agents.totalAgents}`],
+        color: agents.activeAgents ? "accent" : undefined,
+        remarks: [`of ${agents.totalAgents}, with the main session`],
       },
-      ends
+      failed + stopped > 0
         ? {
             name: "Not finished",
             value: String(failed + stopped),
-            tone: "warn",
-            remarks: [ends, ends.replaceAll(" failed", "").replaceAll(" stopped", "")],
+            color: "warning",
+            remarks: [failed > 0 && `✕ ${failed} failed`, stopped > 0 && `◌ ${stopped} stopped`],
           }
         : { name: "Finished", value: String(agents.totalAgents - agents.activeAgents) },
-      { name: "Cost of agents", value: fmtUsd(child.cost), remarks: [share && `${share} of all`] },
       {
-        name: `All together${equivalentNote(all)}`,
+        name: "Cost of agents",
+        value: fmtUsd(child.cost),
+        remarks: [equivalentNote(child).trim(), all.cost > 0 && `${fmtPct((100 * child.cost) / all.cost)} of all`],
+      },
+      {
+        name: "All together",
         value: fmtUsd(all.cost),
-        remarks: [`${fmtUsd(main.cost)} by the main session`, `${fmtUsd(main.cost)} main`],
+        remarks: [equivalentNote(all).trim(), `${fmtUsd(main.cost)}${equivalentNote(main)} by the main session`],
       },
     ],
-    cols,
-    p,
+    width,
+    look,
+    true,
   );
 }
 
-/** The kinds of agents. Where each has a single one, the agents above say the same. */
-function kinds(rows: readonly ModeSummaryRow[], cols: number, p: Palette): Group {
-  const several = rows.filter(({ mode }) => mode !== "main");
-  if (!several.some(({ agents }) => agents > 1)) return { title: "Kinds", rows: [] };
-  const state = ({ active, failed }: ModeSummaryRow): string =>
-    active ? `${active} running` : failed ? `${failed} cut short` : "finished";
-  const work = (row: ModeSummaryRow): Work => ({
-    kind: state(row),
-    model: "",
-    turns: String(row.turns),
-    ttftMs: null,
-    effTps: null,
-    input: row.tokens.input,
-    output: row.tokens.output,
-    cache: cacheOf(row.cacheHitPct),
-    costUsd: row.costUsd,
-  });
-  const names = new Map(several.map((row) => [work(row), `${field(row, row.label)} × ${row.agents}`]));
-  return workTable(cols, p, "cache").group("Kinds", [...names.keys()], (row) => p.fg2(names.get(row) ?? ""), false);
-}
-
-function requests({ node, requests: all }: AgentInspection, cols: number, p: Palette): Group {
-  const title = `Requests of ${field(node, node.label)}`;
-  if (!all.length) return group(title, [{ name: "Not known", remarks: ["only the bill was reported"] }], cols, p);
-  const work = (request: AgentRequestView): Work => ({
-    ...request,
-    kind: field(request, request.stopReason ?? ""),
-    model: field(request, request.model ?? ""),
-    turns: "",
-    cache: request.cacheRead === null ? "" : fmtTok(request.cacheRead),
-  });
-  const names = new Map(all.map((request, i) => [work(request), `${i + 1}  ${field(request, request.state)}`]));
-  return workTable(cols, p, "cached").group(title, [...names.keys()], (row) => p.fg2(names.get(row) ?? ""));
-}
-
-/** What the totals do not hold. */
-function leftOut({ agents }: DashboardSnapshot, cols: number, p: Palette): Group {
-  return group(
-    "Left out",
-    [
-      agents.unresolvedOverlap && {
-        name: "Marked ?",
-        remarks: [p.warn("! may be in the main session already"), "not in the totals"],
-      },
-      agents.rejectedEvents > 0 && {
-        name: "Reports",
-        value: String(agents.rejectedEvents),
-        tone: "warn",
-        remarks: ["! refused, they fit no request"],
-      },
-    ],
-    cols,
-    p,
-  );
-}
-
+/** Who works for the session, as a tree, and the requests of each agent. */
 export class Agents implements Tab {
   readonly label = "Agents";
-  readonly short = "Agt";
-  readonly hints: readonly Hint[] = [
-    ["↑↓", "select"],
-    ["Space", "fold"],
-    ["Enter", "requests"],
-    ["Esc", "back"],
-    ["q", "close"],
-  ];
-
-  readonly #selection = new Selection();
-  readonly #collapsed = new Set<string>();
+  readonly about = "who works, how fast and at what cost";
+  readonly beside = 200;
+  readonly #look: Look;
   readonly #detail: Detail<{ kind: "agent"; agentKey: string }>;
-  #nodes: readonly AgentNode[] = [];
-  #rows: FlattenedAgentRow[] = [];
+  readonly #glance = new Glance();
+  readonly #folded = new Set<string>();
+  readonly #bodies = new WeakMap<AgentInspection, Reading["body"]>();
+  readonly #list: List<Row>;
+  #snap: DashboardSnapshot | undefined;
+  #rows: readonly Row[] = [];
 
-  constructor(host: DashboardHost) {
-    this.#detail = new Detail(host);
+  constructor(around: Surroundings) {
+    this.#look = around.look;
+    this.#detail = new Detail(around);
+    this.#list = new List<Row>(around, {
+      title: this.label,
+      items: () => this.#rows,
+      id: ({ node }) => node.agentKey,
+      columns: agentColumns(around.look),
+      empty: "None yet.",
+      detail: (row) => this.#read(row),
+      actions: (row) => (row?.isOpen === undefined ? [] : [foldAction(row.isOpen, () => this.press("space"))]),
+    });
   }
 
-  badge({ agents }: DashboardSnapshot) {
+  get actions(): readonly Action[] {
+    return this.#list.actions;
+  }
+
+  badge({ agents }: DashboardSnapshot): string {
     return agents.activeAgents && agents.totalAgents > 1 ? ` ●${agents.activeAgents}` : "";
   }
 
-  receive({ snapshot }: Update) {
-    const { nodes } = snapshot.agents;
-    if (this.#nodes === nodes) return;
-    const selected = this.#rows[this.#selection.index]?.node.agentKey;
-    this.#nodes = nodes;
-    this.#rows = flattenAgentTree(nodes, this.#collapsed);
-    const at = selected === undefined ? -1 : this.#rows.findIndex((row) => row.node.agentKey === selected);
-    this.#selection.index = at < 0 ? this.#selection.at(this.#rows.length) : at;
+  receive({ snapshot, delta }: Update): void {
+    if (delta.type === "snapshot") this.#detail.forget();
+    if (this.#snap?.agents.nodes !== snapshot.agents.nodes) this.#rows = treeRows(snapshot.agents.nodes, this.#folded);
+    this.#snap = snapshot;
   }
 
-  #inspect(node: AgentNode) {
-    this.#detail.open = true;
-    this.#detail.load({ kind: "agent", agentKey: node.agentKey });
+  press(key: string, text = ""): boolean {
+    const row = this.#list.selected;
+    const open = row?.isOpen === undefined ? undefined : folds(key, row.isOpen);
+    if (row && open !== undefined) {
+      if (open) this.#folded.delete(row.node.agentKey);
+      else this.#folded.add(row.node.agentKey);
+      this.#rows = treeRows(this.#snap?.agents.nodes ?? [], this.#folded);
+      return true;
+    }
+    if (key === "left" && row?.node.parentAgentKey) this.#list.select(row.node.parentAgentKey);
+    return key === "left" || this.#list.press(key, text);
   }
 
-  press(key: string) {
-    if (this.#selection.move(key, this.#rows.length)) return;
-    if (key === "escape") this.#detail.open = false;
-    const row = this.#rows[this.#selection.index];
-    if (!row) return;
-    if (key === "enter") return this.#inspect(row.node);
-    if (!row.hasChildren || !["space", "left", "right"].includes(key)) return;
-    if (key === "left" || (key === "space" && !row.collapsed)) this.#collapsed.add(row.node.agentKey);
-    else this.#collapsed.delete(row.node.agentKey);
-    this.#rows = flattenAgentTree(this.#nodes, this.#collapsed);
+  scroll(rows: number): void {
+    this.#list.scroll(rows);
   }
 
-  draw(frame: Frame): Row[] {
-    const { snap, cols, p } = frame;
-    const table = workTable(cols, p, "cache");
-    const inspection = this.#detail.open ? this.#detail.value : null;
-    return page(
-      frame,
-      [...agentTiles(snap, cols, p), ""],
-      {
-        head: table.head("Agents"),
-        items: this.#rows,
-        selection: this.#selection,
-        minimum: 6,
-        empty: "None yet.",
-        render: (row) => table.row(agentName(row, p), workOf(row.node)),
-        click: (index, row) => {
-          if (this.#selection.index === index) this.#inspect(row.node);
-          this.#selection.index = index;
-        },
-      },
-      [
-        ...(inspection ? [requests(inspection, cols, p)] : []),
-        kinds(snap.agents.byMode, cols, p),
-        leftOut(snap, cols, p),
-      ],
+  draw(width: number, rows: number, look: Look): Line[] {
+    const snap = this.#snap;
+    return belowFigures((room) => (snap ? agentFigures(snap, room, look) : []), this.#list, width, rows, look);
+  }
+
+  preview(): Preview | undefined {
+    return previewOf(
+      this.#list,
+      this.#glance,
+      ({ node }) => node.agentKey,
+      (row) => this.#read(row),
     );
+  }
+
+  #read({ node }: Row): Reading {
+    const { tokens } = node;
+    const [color] = SIGNS[node.status];
+    const head = (width: number, look: Look): string[] => [
+      ...flow(
+        [
+          [color, WORDS[node.status] + (node.exitCode ? ` with exit code ${node.exitCode}` : "")],
+          node.mode !== "main" && node.mode,
+          clean(providerPrefix(node.provider) + (node.model ?? "")),
+        ],
+        width,
+        look,
+      ),
+      ...flow(
+        [
+          [
+            "text",
+            `${fmtUsd(node.costUsd)}${equivalentNote({ cost: node.costUsd, equivalentCost: tokens.equivalentCost })}`,
+          ],
+          plural(node.turns, "turn"),
+          node.effTps !== null && fmtRate(node.effTps),
+          node.ttftMs !== null && `TTFT ${fmtMs(node.ttftMs)}`,
+          `${fmtTok(tokens.input)} in, ${fmtTok(tokens.output)} out`,
+          tokens.cacheRead > 0 && `${fmtTok(tokens.cacheRead)} cached`,
+          node.cacheHitPct !== null && `${fmtPct(node.cacheHitPct)} hit`,
+        ],
+        width,
+        look,
+      ),
+      ...flow(
+        [
+          node.mode !== "main" && node.agentId !== node.label && `ID: ${clean(node.agentId)}`,
+          node.toolCallId && `Call: ${clean(node.toolCallId)}`,
+          node.childSessionId && node.childSessionId !== node.agentId && `Session: ${clean(node.childSessionId)}`,
+        ],
+        width,
+        look,
+      ),
+      ...(node.unresolvedOverlap
+        ? flow(
+            [["warning", "! It may be in the main session's bill already, so the totals leave it out."]],
+            width,
+            look,
+          )
+        : []),
+    ];
+    return { title: clean(node.label), head: [head], body: this.#body(node) };
+  }
+
+  #body(node: AgentNode): Reading["body"] {
+    if (node.mode === "main") return "Its requests are the steps of the Trajectory.";
+    const answer = this.#detail.of({ kind: "agent", agentKey: node.agentKey }, `${node.requests} ${node.status}`);
+    if (answer === undefined) return "Reading…";
+    if (!answer?.requests.length) return "Its requests are not known: only the bill was reported.";
+    const known = this.#bodies.get(answer);
+    if (known) return known;
+    const requests = answer.requests.map((request, at) => ({ ...request, number: at + 1 }));
+    const body = tableBlocks(requestColumns(this.#look), requests);
+    this.#bodies.set(answer, body);
+    return body;
   }
 }

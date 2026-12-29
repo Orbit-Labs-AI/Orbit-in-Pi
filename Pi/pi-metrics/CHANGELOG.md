@@ -4,6 +4,49 @@ English | [简体中文](./CHANGELOG.zh-CN.md)
 
 User-visible changes to Pi Metrics. Measurement schema versions are independent of package release versions.
 
+## 0.1.11 — 2026-12-29
+
+### Speed
+
+- **Speed figures you can rely on.** Providers hold the start of a reply back and send it in one piece, which used to read as thousands of tokens per second. Metrics now leaves out the first 100 ms and gives a rate only if the reply streams for at least another half second. A failed request no longer hides the speed of the whole activity, and `TTFT` in the footer is the wait of the current request instead of the first one.
+- Live speed counts a Chinese, Japanese or Korean character as one token. It used to show about a quarter of the real speed.
+- Going back to a reply with `/tree` keeps its timing and that of its scripts.
+
+### Dashboard
+
+- **A dashboard for every window.** All six tabs work from 32 columns by 10 rows up, in Rex and over Pi, by keys, mouse and touch. What you open appears beside the list, below it or in its place, depending on the room, and a resized window keeps your place. Tabs and keys without room are behind **More**, and numbers are never cut.
+- **The Inspector follows the conversation.** It starts at the latest turn and moves on with new ones until you go elsewhere or open a turn. Tool results appear in the open turn as they arrive.
+- **Labels say what is counted.** An estimated context is marked `≈`, skills are no longer listed as tools, Pi's own section about the model belongs to the system prompt, and a turn of the main session is a reply. “Waiting” appears only while a request waits. Before the first request, each text shows its estimated size instead of 0. Overview also says how many requests were replies; the others kept the cache warm or wrote a summary.
+- Codemode keeps counting while a script waits for a slow call. Its times used to stand still until the next call began or ended.
+- Overview keeps the time spent on compactions after a reload or a resume.
+- An open dashboard is sent only what changed. A script with 20 calls takes 0.1 MB instead of 2 to 6.
+
+### Footer and reports
+
+- **The context stays in view.** The footer keeps the percentage of the context in use at any width. Below 20 rows it folds to one line, which now has the cost too. A tap on **More** opens a report with everything that does not fit.
+- `/metrics details` opens that report as text to scroll, from the top, instead of an editor that stood at its end. The summary of `/metrics` is shorter.
+- An agent whose source measures no times, such as one of a Swarm, no longer fills the footer with dashes. The report and the dashboard list it as before.
+- With Radius, the footer says who pays: `(sub)` for the membership, `(payg)` for pay-as-you-go. Overview names the thinking level that was sent, without a token limit that adaptive models do not have.
+- Long words of the thinking indicator stay on one line.
+
+### Cost and records
+
+- **What your plan covers.** The footer and reports separate metered cost (`COST`) from the estimated API price of work covered by a plan (`PLAN`). The dashboard shows both parts of a mixed total. The Agents tab keeps `on plan` next to a fully covered total even at 40 columns.
+- **Translations count.** Their tokens and cost are part of the session's totals, and Agents lists them as Translator. This needs Translator from this release or later. The separate section “Translator reported usage” is gone, and receipts of earlier versions are no longer read.
+- New work of background runs and Swarm agents counts after you restart Pi. A report that arrives twice counts once.
+- Kimi K3.2 Flash on a plan shows what it would cost at API prices. New prices of a provider apply at once instead of leaving estimates at the old ones.
+- **Smaller sessions.** Metrics writes about a tenth of what it did: 12 MB instead of 145 over 289 real sessions. Existing sessions still open, with their speeds calculated by the new rule. An earlier version of Pi Metrics cannot read the new timings.
+
+### Shared by the Orbit plugins
+
+- **Settings at every window size.** `/metrics settings` and `/metrics help` fit any window from 32 columns by 10 rows up, by keys, mouse or touch. Enter or a tap switches a setting or lists its choices, `→` explains it and shows its full value, and a value you have to type comes into the input field with its command. A choice that is cut off opens in full before you can take it.
+- **Updates.** Before you agree, the update command shows highlights for each plugin and offers **All notes** (`v`) for a long release. The first new session after an update shows what changed since your last version, once, whether you used `/metrics update`, `pi update` or `pi install` with a version. `/metrics update` also updates a second copy, such as one for a project, leaves a newer one alone, and says what it did after Pi has reloaded. In Orbit in Pi, `update.check` now looks for a newer bundle; it did nothing there before. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If Pi Metrics is installed on its own and in Orbit in Pi, `/metrics uninstall` removes only the copy in use and leaves settings and data to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. On a short screen you can read the question to its end, as that of an update, before Enter agrees.
+- **After a Rex restart.** An open `/metrics pane` dashboard returns in place when you resume the same Pi session in its original pane. Pi leaves a shell you have started using alone.
+- **Rex panes.** A pane opens about 60 ms sooner, and beside Pi even if you moved an earlier one to another tab. Closing panes while Rex quits no longer starts a second Rex server that takes over your sessions.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+- **Quitting Pi.** Pi waits up to two seconds for all Orbit plugins to stop, even if `rex` no longer answers. Before, an open dashboard pane could keep it for 20 seconds and more.
+
 ## 0.1.0 — 2026-12-24
 
 ### Added

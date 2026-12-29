@@ -11,6 +11,12 @@ import { noisePng } from "../support/visual-fixtures.mjs";
 
 const tty = { skip: !TERMINAL_PLATFORM };
 const panel = /│ .*\bClose\b/;
+const WIDTH = 180;
+async function closeViewer(ui) {
+  ui.clickOn("Close");
+  await ui.see((view) => !panel.test(view) && view.includes("─".repeat(WIDTH)), "the editor fills the chat again");
+}
+
 async function openAndClose(ui, match, what, offset = 1) {
   const rows = ui.rows;
   const row = rows.findIndex((line) => match.test(line));
@@ -18,12 +24,12 @@ async function openAndClose(ui, match, what, offset = 1) {
   const col = rows[row].search(match) + offset;
   ui.click(col, row);
   await ui.see(
-    (view) => panel.test(view) && view.split("\n").some((line) => line.includes("│") && line.includes(what)),
-    `${match} opens ${what}`,
-    5000,
+    (view) =>
+      /│.*\u{10eeee}/u.test(view) &&
+      view.split("\n").some((line) => panel.test(line) && line.slice(line.indexOf("│")).includes(what)),
+    `${match} displays ${what} beside the chat`,
   );
-  ui.clickOn("Close");
-  await ui.see((view) => !panel.test(view), "the viewer closes", 3000);
+  await closeViewer(ui);
 }
 
 test(
@@ -32,7 +38,7 @@ test(
   async (t) => {
     const pi = await richPi(t, { env: graphics, respond: (_req, n) => "Received " + n + "." });
     const pdf = writePdf(join(pi.home, "draft one.pdf"));
-    const ui = pi.terminal(t, { columns: 180, session: "docs" });
+    const ui = pi.terminal(t, { columns: WIDTH, session: "docs" });
     await ui.see("Fixture ready");
     ui.type("Read ");
     paste(ui, pdf);
@@ -70,7 +76,7 @@ test("reload keeps the sent PDF clickable and the draft PDF attached to its own 
   const pi = await richPi(t, { env: graphics, extensions: [reload], respond: (_, turn) => "Received " + turn + "." });
   const sent = writePdf(join(pi.project, "sent.pdf"));
   const draft = writePdf(join(pi.project, "draft.pdf"));
-  const ui = pi.terminal(t, { columns: 180, rows: 60, session: "reload" });
+  const ui = pi.terminal(t, { columns: WIDTH, rows: 60, session: "reload" });
   await ui.see(/fixture/i);
   ui.type("First ");
   paste(ui, sent);
@@ -107,7 +113,7 @@ test(
       model: { input: ["text", "image"] },
       respond: (_, n) => "Seen " + n + ".",
     });
-    const ui = pi.terminal(t, { columns: 180, rows: 66, session: "pictures" });
+    const ui = pi.terminal(t, { columns: WIDTH, rows: 66, session: "pictures" });
     await ui.see("Fixture ready");
     for (const n of [1, 2, 3]) {
       const path = join(pi.project, "view-" + n + ".png");
@@ -138,8 +144,7 @@ test(
     await check(2);
     ui.clickOn("›");
     await check(3);
-    ui.clickOn("Close");
-    await ui.see((view) => !panel.test(view), "return to the draft");
+    await closeViewer(ui);
     ui.key("Enter");
     await ui.see("Seen 3.");
     ui.send("/reload");
@@ -148,15 +153,16 @@ test(
     await check(3);
     ui.clickOn("›");
     await check(1);
-    ui.clickOn("Close");
-    await ui.see((view) => !panel.test(view), "the viewer closes");
+    await closeViewer(ui);
+    ui.send("/fixture-idle after-viewer");
+    await ui.see("Fixture idle after-viewer", "the editor has the keyboard again");
     await ui.exit();
   },
 );
 
 test("both thumbnails of a draft and a sent prompt open the picture that was clicked", tty, async (t) => {
   const pi = await richPi(t, { env: graphics, model: { input: ["text", "image"] } });
-  const ui = pi.terminal(t, { columns: 180, rows: 60 });
+  const ui = pi.terminal(t, { columns: WIDTH, rows: 60 });
   await ui.see("Fixture ready");
   const names = ["red.png", "blue.png"];
   const paths = names.map((name, i) => {
@@ -185,8 +191,7 @@ test("both thumbnails of a draft and a sent prompt open the picture that was cli
         name + " opens in the viewer",
         4000,
       );
-      ui.clickOn("Close");
-      await ui.see((view) => !panel.test(view), "viewer closes");
+      await closeViewer(ui);
     }
     if (ui.screen.includes("native modifiers")) {
       const modifier = join(pi.project, "modifier");
@@ -228,7 +233,7 @@ test(
     writePdf(join(pi.project, "book.pdf"));
     writeFileSync(join(pi.project, "board.html"), "<p>Board</p>");
     writeFileSync(join(pi.project, "source.ts"), "export {};");
-    const ui = pi.terminal(t, { columns: 180 });
+    const ui = pi.terminal(t, { columns: WIDTH });
     await ui.see("Fixture ready");
     ui.send("List files");
     await ui.see("source.ts");

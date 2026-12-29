@@ -5,6 +5,7 @@ import {
   selectedComponents,
   type CellPlace,
   type DrawnScreen,
+  type Layout,
   type Selection,
   type ShownComponent,
 } from "./selected-rows.ts";
@@ -20,7 +21,7 @@ interface Bounds {
   readonly start: Point;
   readonly end: Point;
 }
-interface MouseReport {
+export interface MouseReport {
   readonly button: number;
   readonly x: number;
   readonly y: number;
@@ -30,6 +31,9 @@ interface MouseReport {
 /** Private members of Pi's fullscreen screen, which selects text with the mouse; checked before the first is replaced. */
 interface SelectingScreen extends DrawnScreen {
   readonly selectionPressActive: boolean;
+  readonly mouseCapture?: unknown;
+  readonly mousePressTarget?: unknown;
+  readonly selectionDragged?: boolean;
   selectionAnchor?: Point | undefined;
   selectionFocus?: Point | undefined;
   getSelectionBounds(): Bounds | undefined;
@@ -46,6 +50,20 @@ interface SelectingScreen extends DrawnScreen {
 interface Rows {
   readonly first: number;
   readonly last: number;
+}
+
+/** Where a passage stands on the screen, also when it is scrolled out of view, and what of the screen the chat takes. */
+export interface ChatPlace {
+  readonly rows: Rows;
+  readonly chat: Rows & { readonly left: number; readonly right: number };
+}
+
+/** Where these rows of the chat's screen part are; the first row in view is 0. */
+export function placeIn({ rect }: NonNullable<ReturnType<typeof chatArea>>, first: number, last: number): ChatPlace {
+  return {
+    rows: { first: rect.y + first, last: rect.y + last },
+    chat: { first: rect.y, last: rect.y + rect.height - 1, left: rect.x, right: rect.x + rect.width },
+  };
 }
 
 /** A text in Markdown that the chat shows, and the message it is part of. */
@@ -65,11 +83,22 @@ export interface Selected {
   copy(from: CellPlace, to: CellPlace): string;
 }
 
+/** What was made of a selection when the button was let go. */
+interface Held<T> {
+  readonly copied: string;
+  readonly bounds: Bounds;
+  readonly value: T;
+}
+
 interface SelectionEvents {
+  /** A gesture owned by a block picker rather than Pi. */
+  pointer?(event: MouseReport): boolean;
   /** The button went down there, and a selection there was is about to go. */
   pressed(x: number, y: number): void;
   /** The user let go there with some text of the chat selected. */
   made(x: number, y: number): void;
+  /** A click there that selected no text, on nothing that takes clicks itself. True for one that was taken. */
+  clicked(x: number, y: number): boolean;
 }
 
 /** Rows left above a passage that is brought into view. */
@@ -81,19 +110,22 @@ export const LINE_END = Number.MAX_SAFE_INTEGER;
 /** What the user selects in the chat with the mouse. Pi has the mouse only in fullscreen mode. */
 export abstract class Selections<T = unknown> {
   protected abstract capture(selected: Selected): T;
+  /** Where something that was selected stands by now. */
+  protected abstract locate(value: T): { readonly from: CellPlace; readonly to: CellPlace } | undefined;
   readonly #patch: MethodPatch | undefined;
-  /** Pi hands extensions a stand-in for its screen; the one that hears the mouse is the screen itself. */
-  #screen: SelectingScreen | undefined;
-  /** What was made of the selection when the button was let go. */
-  #held: { readonly copied: string; readonly bounds: Bounds; readonly value: T } | undefined;
+  readonly #drawing: () => object | undefined;
+  #held: Held<T> | undefined;
   #layout: DrawnScreen["currentLayout"];
+  /** The texts of the layout that was looked at last. Its rows do not change any more. */
+  #read:
+    | { readonly layout: Layout; readonly texts: readonly ShownText[]; readonly content?: readonly string[] }
+    | undefined;
 
-  constructor(events: SelectionEvents) {
+  /** `drawing` gives the screen in use while that is a fullscreen one, also before anybody has touched the mouse. */
+  constructor(events: SelectionEvents, drawing: () => object | undefined) {
+    this.#drawing = drawing;
     // SAFETY: private members of the class; patchMethods replaces the one only when all of them are there.
     const prototype = TuiAltScreen.prototype as unknown as SelectingScreen;
-    const heard = (screen: SelectingScreen): void => {
-      this.#screen = screen;
-    };
     let copied: string | undefined;
     const chosen = (): boolean => this.#hold(copied);
     this.#patch = patchMethods(
@@ -108,12 +140,18 @@ export abstract class Selections<T = unknown> {
           return native.copyTextToClipboard.call(this, text);
         },
         handleMouseEvent(event) {
-          heard(this);
           const selecting = this.selectionPressActive;
+          // Select can open on the press of a native bar. Pi must still receive that bar's release.
+          if (!selecting && !this.mouseCapture && !this.mousePressTarget && events.pointer?.(event)) return;
           if (!event.release && (event.button & MOTION) === 0) events.pressed(event.x, event.y);
           copied = undefined;
           native.handleMouseEvent.call(this, event);
-          if (selecting && event.release && chosen()) events.made(event.x, event.y);
+          if (selecting && event.release) {
+            if (chosen()) events.made(event.x, event.y);
+            // A link or component clears the anchor; an overlay such as Search has no scroll view.
+            else if (this.selectionAnchor?.scrollView && !this.selectionDragged && events.clicked(event.x, event.y))
+              this.resetTextSelection();
+          }
           copied = undefined;
         },
       }),
@@ -126,30 +164,55 @@ export abstract class Selections<T = unknown> {
     return selected;
   }
 
-  get place(): { readonly rows: Rows; readonly chat: Rows & { left: number; right: number } } | undefined {
+  /** Pi knows a selection by its rows. When something above it gets taller, it goes along with its words. */
+  follow(): void {
+    void this.#bounds;
+  }
+
+  get place(): ChatPlace | undefined {
     const bounds = this.#bounds;
     const area = this.#screen && chatArea(this.#screen);
     if (!bounds || !area) return undefined;
-    const { rect, view } = area;
-    const top = rect.y - view.scrollTop;
-    const rows = { first: top + bounds.start.row, last: top + bounds.end.row };
-    const chat = { first: rect.y, last: rect.y + rect.height - 1, left: rect.x, right: rect.x + rect.width };
-    return rows.last >= chat.first && rows.first <= chat.last ? { rows, chat } : undefined;
+    const { scrollTop } = area.view;
+    const place = placeIn(area, bounds.start.row - scrollTop, bounds.end.row - scrollTop);
+    const { chat, rows } = place;
+    return rows.last >= chat.first && rows.first <= chat.last ? place : undefined;
   }
 
-  /** Every text of the chat, whether it is in view or not. */
-  protected texts(): ShownText[] {
-    const scrollView = this.#screen && chatArea(this.#screen)?.view;
-    return scrollView ? this.#textsIn({ start: { row: 0, scrollView }, end: { row: LINE_END } }) : [];
+  /** Every text of the chat in a layout, whether it is in view or not. */
+  texts(layout = this.#screen?.currentLayout): readonly ShownText[] {
+    if (!layout) return [];
+    if (this.#read?.layout !== layout) {
+      const { view: scrollView, content } = chatArea({ currentLayout: layout }) ?? {};
+      const all = { start: { row: 0, scrollView }, end: { row: LINE_END } };
+      const texts =
+        content && content === this.#read?.content ? this.#read.texts : scrollView ? this.#textsIn(layout, all) : [];
+      this.#read = { layout, texts, content };
+    }
+    return this.#read.texts;
+  }
+
+  /** What Pi would copy there, without moving the user's selection. */
+  copy(from: CellPlace, to: CellPlace): string {
+    const screen = this.#screen;
+    const scrollView = screen && chatArea(screen)?.view;
+    if (!screen || !scrollView) return "";
+    const { selectionAnchor, selectionFocus } = screen;
+    try {
+      this.#mark(from, to, scrollView);
+      return screen.getActiveSelectionText() ?? "";
+    } finally {
+      Object.assign(screen, { selectionAnchor, selectionFocus });
+    }
   }
 
   /** Selects what stands between two places of the chat, and brings it into view. */
-  protected select(from: CellPlace, to: CellPlace | undefined, matches: (text: string) => boolean): boolean {
+  protected select(from: CellPlace, to: CellPlace, matches: (text: string) => boolean): boolean {
     const screen = this.#screen;
     const scrollView = screen && chatArea(screen)?.view;
     if (!screen || !scrollView) return false;
     screen.resetTextSelection();
-    if (to) this.#mark(from, to, scrollView);
+    this.#mark(from, to, scrollView);
     const text = screen.getActiveSelectionText();
     const selected = !!text && matches(text) && this.#hold(text);
     if (!selected) this.#clear();
@@ -160,7 +223,12 @@ export abstract class Selections<T = unknown> {
 
   dispose(): void {
     this.#patch?.undo();
-    this.#screen = undefined;
+    this.#read = undefined;
+  }
+
+  get #screen(): SelectingScreen | undefined {
+    // SAFETY: patchMethods found the members there; Pi's stand-in for its screen passes all of them on.
+    return this.#patch && (this.#drawing() as SelectingScreen | undefined);
   }
 
   #clear(): void {
@@ -169,9 +237,9 @@ export abstract class Selections<T = unknown> {
     this.#screen?.requestRender();
   }
 
-  #textsIn(selection: Selection): ShownText[] {
+  #textsIn(layout: Layout, selection: Selection): ShownText[] {
     let message: ShownComponent | undefined;
-    return selectedComponents(this.#screen?.currentLayout?.root, selection).flatMap((shown) => {
+    return selectedComponents(layout.root, selection).flatMap((shown) => {
       const { component, top } = shown;
       if ("messageId" in component) message = shown;
       if (!(component instanceof Markdown)) return [];
@@ -199,32 +267,44 @@ export abstract class Selections<T = unknown> {
       return { row: point.row, column: columns[end] };
     };
     const [from, to] = [place(bounds.start, "start"), place(bounds.end, "end")];
-    const { selectionAnchor, selectionFocus } = screen;
-    const copy = (first: CellPlace, last: CellPlace): string => {
-      this.#mark(first, last, scrollView);
-      return screen.getActiveSelectionText() ?? "";
-    };
-    try {
-      this.#held = { copied: text, bounds, value: this.capture({ copied: text, from, to, texts: this.texts(), copy }) };
-    } finally {
-      Object.assign(screen, { selectionAnchor, selectionFocus });
-    }
+    const copy = (first: CellPlace, last: CellPlace): string => this.copy(first, last);
+    this.#held = { copied: text, bounds, value: this.capture({ copied: text, from, to, texts: this.texts(), copy }) };
     this.#layout = screen.currentLayout;
     return true;
   }
 
-  /** The selection as it was let go of. Once other text stands there, it goes, and what was made of it. */
+  /** Selects the same words again where they stand by now. */
+  #move(screen: SelectingScreen, held: Held<T>): Bounds | undefined {
+    const place = this.locate(held.value);
+    // The same words may have taken this passage's old rows.
+    if (
+      (!place || (place.from.row === held.bounds.start.row && place.to.row === held.bounds.end.row)) &&
+      screen.getActiveSelectionText() === held.copied
+    )
+      return held.bounds;
+    const scrollView = chatArea(screen)?.view;
+    if (!place || !scrollView) return undefined;
+    this.#mark(place.from, place.to, scrollView);
+    const bounds = screen.getSelectionBounds();
+    if (!bounds || screen.getActiveSelectionText() !== held.copied) return undefined;
+    this.#held = { ...held, bounds };
+    screen.requestRender();
+    return bounds;
+  }
+
+  /** The selection as it was let go of. Once its words are not there any more, it goes, and what was made of it. */
   get #bounds(): Bounds | undefined {
     const [screen, held] = [this.#screen, this.#held];
     const bounds = screen?.getSelectionBounds();
     if (!screen?.currentLayout || !held || !bounds) return undefined;
     if (bounds.start.row !== held.bounds.start.row || bounds.end.row !== held.bounds.end.row) return undefined;
     if (this.#layout !== screen.currentLayout) {
+      const before = this.#layout && chatArea({ currentLayout: this.#layout })?.content;
       this.#layout = screen.currentLayout;
-      if (screen.getActiveSelectionText() !== held.copied) {
-        this.#clear();
-        return undefined;
-      }
+      if (before && before === chatArea(screen)?.content) return bounds;
+      const moved = this.#move(screen, held);
+      if (!moved) this.#clear();
+      return moved;
     }
     return bounds;
   }

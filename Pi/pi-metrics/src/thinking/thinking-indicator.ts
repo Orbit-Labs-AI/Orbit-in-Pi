@@ -1,5 +1,7 @@
 import type { AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { clean } from "../format.ts";
+import { clip } from "../kit/layout/cells.ts";
 import { WORDS } from "./words.ts";
 
 /** Pi's own spinner repaints every 80 ms, so this costs less than what it replaces. */
@@ -14,6 +16,7 @@ const LINGER_MS = 1_000;
 
 interface IndicatorSettings {
   enabled(): boolean;
+  columns?(): number | undefined;
   /** The user's own words; none for the built-in ones. */
   words(): readonly string[];
 }
@@ -21,10 +24,10 @@ interface IndicatorSettings {
 const reasons = ({ model, thinkingLevel }: ExtensionContext): boolean =>
   model?.reasoning === true && thinkingLevel !== "off";
 
-function letters(word: string): string[] {
-  const label = `${word.replace(/(?:…|\.{3})$/, "")}…`;
-  const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(label);
-  return Array.from(segments, ({ segment }) => segment);
+const characters = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+function letters(word: string, width: number): string[] {
+  const label = clip(word, Math.max(0, width - 5)) + "…";
+  return Array.from(characters.segment(label), ({ segment }) => segment);
 }
 
 /** Words that change while the model thinks. Each one shows once before any comes again, and none twice in a row. */
@@ -56,7 +59,7 @@ export class ThinkingIndicator {
   /** When the thinking began; undefined while the model does something else. */
   #thinkingSince: number | undefined;
   #restingSince = 0;
-  #word: { letters: readonly string[]; stage: number; since: number } = { letters: [], stage: 0, since: 0 };
+  #word = { text: "", letters: [] as string[], width: -1, stage: 0, since: 0 };
   /** Tools the provider's agent runs by itself inside a request. */
   readonly #agentTools = new Set<string>();
 
@@ -143,7 +146,8 @@ export class ThinkingIndicator {
     const thought = now - (this.#thinkingSince ?? now);
     const stage = own.length ? 0 : WORDS.findLastIndex(({ after }) => thought >= after);
     const words = own.length ? own : (WORDS[stage]?.words ?? []);
-    this.#word = { letters: letters(this.#picker.pick(words)), stage, since: now };
+    const text = clean(this.#picker.pick(words)).replace(/(?:…|\.{3})$/, "");
+    this.#word = { text, letters: [], width: -1, stage, since: now };
   }
 
   #draw(): void {
@@ -158,6 +162,11 @@ export class ThinkingIndicator {
       const { ui, thinkingLevel } = this.#ctx;
       // The color Pi gives its own indicator in the border of the editor.
       const paint = ui.theme.getThinkingBorderColor(thinkingLevel ?? "off");
+      const width = this.#settings.columns?.() ?? process.stdout.columns ?? 32;
+      if (this.#word.width !== width) {
+        this.#word.width = width;
+        this.#word.letters = letters(this.#word.text, width);
+      }
       const { letters: shown, since } = this.#word;
       // The light enters at the end of the word and leaves at its start, a letter with each frame.
       const passed = Math.floor((now - since) / FRAME_MS);

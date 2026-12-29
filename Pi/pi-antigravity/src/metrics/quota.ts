@@ -1,9 +1,9 @@
 import { parseAgyUsageJson, type AgyQuotaGroup, type AgyQuotaReport } from "../agy/quota.ts";
 import { IDENTITY } from "../identity.ts";
+import type { QuotaReport } from "../kit/metrics/contract.ts";
 import type { ModelCatalogEntry } from "../models/types.ts";
 import { Timer } from "../system/timer.ts";
 import { entryFor } from "../values.ts";
-import type { QuotaObservation } from "./contract.ts";
 
 type ListedModel = Pick<ModelCatalogEntry, "id" | "displayName">;
 
@@ -34,7 +34,7 @@ function resetAt(time = ""): string | null {
 export function quotaObservation(
   { groups }: AgyQuotaReport,
   target: { sessionId: string; provider: string; observedAt: Date; catalog?: readonly ListedModel[] },
-): QuotaObservation {
+): QuotaReport {
   const observed = groups.flatMap((group) => {
     const models = modelsOf(group, target.catalog ?? []);
     const buckets = group.buckets.flatMap(({ id, name, window, disabled, remainingFraction = null, resetTime }) =>
@@ -65,7 +65,7 @@ export function quotaObservation(
 
 interface QuotaTrackerOptions {
   readonly fetch: (accountId: string) => Promise<string | undefined>;
-  readonly report: (observation: QuotaObservation) => void;
+  readonly report: (observation: QuotaReport) => void;
   readonly catalog: () => readonly ListedModel[];
   readonly settleMs?: number;
   readonly intervalMs?: number;

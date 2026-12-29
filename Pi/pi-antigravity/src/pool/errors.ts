@@ -1,9 +1,21 @@
+import type { AcpAvailableCommand } from "../acp/types.ts";
+import { notOffered } from "../agy/commands.ts";
+
 /** The turn fails instead of reaching AGY's own prompt and tools, which the user did not choose. */
 export class AcpStrictCarrierError extends Error {
   constructor(reason: string) {
     super(
       `Antigravity's codemode-only carrier could not start (${reason}). The turn was not sent to AGY's own prompt and tools; set acp.strictFallback on to allow that.`,
     );
+  }
+}
+
+export class CommandNotOfferedError extends Error {
+  readonly offered: readonly AcpAvailableCommand[];
+
+  constructor(command: string, offered: readonly AcpAvailableCommand[]) {
+    super(notOffered(`/${command}`));
+    this.offered = offered;
   }
 }
 

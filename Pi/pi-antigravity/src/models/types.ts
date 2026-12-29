@@ -1,13 +1,8 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, ModelCost } from "@earendil-works/pi-ai";
 import type { AgyEffort } from "../agy/types.ts";
 
 /** Dollars for a million tokens at API prices. */
-export interface ModelPricing {
-  readonly input: number;
-  readonly output: number;
-  readonly cacheRead: number;
-  readonly cacheWrite: number;
-}
+export type ModelPricing = Readonly<ModelCost>;
 
 export interface ModelCatalogEntry {
   readonly id: string;

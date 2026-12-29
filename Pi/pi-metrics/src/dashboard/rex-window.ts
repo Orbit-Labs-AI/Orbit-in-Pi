@@ -1,9 +1,10 @@
 import { join } from "node:path";
-import type { RexClient } from "../kit/rex/client.ts";
+import { nodeProgram } from "../kit/programs.ts";
+import type { PaneProgram, RexClient } from "../kit/rex/client.ts";
 import { SideStrip } from "../kit/rex/strip.ts";
 import type { DashboardSource } from "../protocol/questions.ts";
 import type { Appearance } from "../protocol/snapshot.ts";
-import { nodeProgram, PANE_PROGRAM } from "./pane-files.ts";
+import { PANE_PROGRAM } from "./pane-files.ts";
 import { DashboardServer } from "./server.ts";
 import type { DashboardWindow } from "./window.ts";
 
@@ -14,6 +15,8 @@ type First = NonNullable<Parameters<SideStrip["open"]>[1]>;
 
 interface RexWindowOptions {
   readonly rex: RexClient;
+  readonly old?: string | undefined;
+  readonly mark?: PaneProgram["mark"];
   readonly source: DashboardSource;
   /** Where the pane goes when it is the first one beside Pi; the others make room for a later one. */
   readonly first: First;
@@ -76,15 +79,15 @@ export class RexWindow implements DashboardWindow {
     return this.#block === undefined;
   }
 
-  async #open({ source, first, focus, appearance }: RexWindowOptions): Promise<void> {
+  async #open({ source, first, focus, appearance, mark, old }: RexWindowOptions): Promise<void> {
     const node = nodeProgram();
-    if (!node) throw new Error("There is no Node.js to run the dashboard's pane with.");
     // The program ends when the user quits it, and its pane with it.
     const server = await DashboardServer.start(source, () => void this.close().catch(() => undefined));
     this.#server = server;
     const { path, socket } = server.folder;
     const command = [node, PANE_PROGRAM.writeTo(join(path, "program")), socket, appearance];
-    this.#block = await this.#strip.open({ label: "pi-metrics", command, focus }, first);
+    const program = { label: "pi-metrics", command, focus, mark };
+    this.#block = old ? await this.#strip.replace(old, program) : await this.#strip.open(program, first);
     this.#connecting = setTimeout(() => {
       if (!server.served) void this.close().catch(() => undefined);
     }, CONNECT_MS).unref();

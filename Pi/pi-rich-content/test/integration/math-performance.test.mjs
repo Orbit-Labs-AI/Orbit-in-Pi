@@ -5,6 +5,7 @@ import { installAdapter } from "../../src/markdown/adapter.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
 import { typesetCells, geometryCacheStatus } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, plainTheme } from "../support/host.mjs";
+import { capabilities } from "../support/viewer.mjs";
 
 const request = (source) => ({ source, foreground: "#dddddd", emPx: 16 });
 const cells = (source, extra = {}) => ({
@@ -112,8 +113,11 @@ test("closed streaming inline/display formulas asynchronously upgrade without bl
     });
   markdown("Prose, $50 and `$x_i`").render(80);
   const graphics = tui.getCapabilities();
+  // Pi shows a change in its next frame, never in the middle of one.
+  await Promise.resolve();
   tui.setCapabilities({ ...graphics, images: null });
   markdown("$$\\frac{1}{2}").render(80);
+  await Promise.resolve();
   tui.setCapabilities(graphics);
   assert.equal(cache.status().workerStarts, 0);
   markdown("Before $x_i").render(80);
@@ -282,8 +286,7 @@ test("evicted results are not typeset again by repaints, and new formulas always
 
 test("an evicted failed formula keeps its text while another answer is being typeset", async (t) => {
   const { cache, reply } = controlled(t, undefined, { cacheEntries: 1 });
-  const prior = tui.getCellDimensions();
-  tui.setCellDimensions({ widthPx: 9, heightPx: 18 });
+  capabilities(t);
   const adapter = installAdapter(tui, piVersion, {
     enabled: () => true,
     images: () => true,
@@ -292,10 +295,7 @@ test("an evicted failed formula keeps its text while another answer is being typ
     math: (request, visible) => cache.get(request, visible),
     warn: () => assert.fail("native fallback"),
   });
-  t.after(() => {
-    adapter.dispose();
-    tui.setCellDimensions(prior);
-  });
+  t.after(() => adapter.dispose());
   const formula = new tui.Markdown("$$\\sqrt{x}$$", 0, 0, plainTheme);
   const draw = () => formula.render(60);
   draw();
@@ -588,7 +588,7 @@ test("formulas evicted from the cache are typeset again after the terminal chang
   assert.ok(cache.get(request("a^2")));
 });
 
-test("the renderer reports a terminal change so math caches can readmit formulas", (t) => {
+test("the renderer reports a terminal change so math caches can readmit formulas", async (t) => {
   const oldCell = tui.getCellDimensions();
   t.after(() => tui.setCellDimensions(oldCell));
   let changes = 0;
@@ -605,8 +605,10 @@ test("the renderer reports a terminal change so math caches can readmit formulas
   const markdown = new tui.Markdown("$x^2$", 0, 0, plainTheme);
   markdown.render(40);
   const settled = changes;
+  await Promise.resolve();
   markdown.render(40);
   assert.equal(changes, settled, "an unchanged terminal is not a change");
+  await Promise.resolve();
   tui.setCellDimensions({ widthPx: oldCell.widthPx + 1, heightPx: oldCell.heightPx + 2 });
   markdown.render(40);
   assert.equal(changes, settled + 1);

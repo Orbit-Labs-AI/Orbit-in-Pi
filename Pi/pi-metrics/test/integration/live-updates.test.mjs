@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { ENTRY } from "../../src/contract/entries.ts";
-import { AGENT_EVENT_V2 } from "../../src/contract/observation.ts";
-import { TRANSLATOR_USAGE_ENTRY } from "../../src/contract/translator-receipt.ts";
+import { AGENT_EVENT_V2 } from "../../src/kit/metrics/contract.ts";
 import { reportV2 } from "../support/agents.mjs";
 import { MODEL, openEngine } from "../support/engine.mjs";
 import { FREE } from "../support/pricing.mjs";
 import { recordOf, REPLY } from "../support/requests.mjs";
-import { translatorReceipt } from "../support/translator-fixture.mjs";
 
 const save = () => true;
 
@@ -70,7 +68,7 @@ test("the changes a dashboard is sent add up to what the engine knows, whatever 
   s.engine.refreshName(s.ctx);
   s.engine.compactionStarted();
   s.sm.appendCompaction("summary", id, 620);
-  s.engine.compactionEnded();
+  s.engine.compactionEnded(() => true);
   s.sm.appendModelChange("anthropic", "claude-opus-5-5");
   s.reply("after it", { input: 1 }, { model: "claude-opus-5-5", stopReason: "error" });
   s.engine.setWorking(false);
@@ -126,10 +124,10 @@ test("every entry that changes a figure reaches an open dashboard, also when not
   const paid = { ...FREE, input: 5, totalTokens: 5, cost };
   const { grandTotals } = arrives("a tool with a bill of its own", () => s.result("a", "read", { usage: paid }));
   assert.ok(grandTotals.cost >= 1);
-  const { translator } = arrives("a receipt of Translator", () =>
-    s.sm.appendCustomEntry(TRANSLATOR_USAGE_ENTRY, translatorReceipt()),
+  const { nativeTotals } = arrives("a translation", () =>
+    s.sm.appendUsage("translator", MODEL.provider, MODEL.id, paid, "input"),
   );
-  assert.equal(translator.attempts, 1);
+  assert.ok(nativeTotals.cost >= 2);
   const report = reportV2({ sessionId: "session", anchorId });
   const { unattributedChildTotals } = arrives("an agent's request", () =>
     s.sm.appendCustomEntry(AGENT_EVENT_V2, report),
@@ -144,4 +142,18 @@ test("every entry that changes a figure reaches an open dashboard, also when not
   arrives("an error of the provider", () =>
     s.sm.appendCustomEntry(ENTRY.trace, { schemaVersion: 2, kind: "provider_http_error", status: 429 }),
   );
+});
+
+test("a live tick between script starts cannot reverse their order", (t) => {
+  const s = openEngine(t);
+  const { both } = s.dashboard();
+  const start = (toolCallId) => s.engine.toolStarted({ toolName: "codemode", toolCallId, args: {} });
+  start("first");
+  s.engine.toolEnded({ toolCallId: "first", result: {}, isError: false });
+  start("second");
+  s.feed.ticked();
+  const [shown, actual] = both();
+  const ids = (view) => view.codemode.executions.map(({ callId }) => callId);
+  assert.deepEqual(ids(actual), ["first", "second"]);
+  assert.deepEqual(ids(shown), ids(actual));
 });

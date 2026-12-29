@@ -18,6 +18,7 @@ import {
 import { needsTranslation, splitLiterals } from "../shared/literals.mjs";
 import { freshHooks } from "./fixtures/claude-module.mjs";
 import { INPUT_CASES, OUTPUT_CASES, OUTPUT_SKIPS } from "./fixtures/hard-prompts.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
 import { referenceTranslator } from "./fixtures/reference-translator.mjs";
 
 // The corpus runs through every path a prompt takes: the whitelist, the shared
@@ -133,10 +134,15 @@ for (const item of INPUT_CASES) {
     };
     const handle = createInputHandler(
       { appendEntry: (...args) => entries.push(args) },
-      { getConfig: () => ({ ...config, appendLanguageInstruction: true }) },
+      { getConfig: () => ({ ...config, appendLanguageInstruction: true }), calls: modelCalls() },
     );
     const result = await handle({ text: item.source, source: "interactive", images: [] }, ctx);
-    assert.deepEqual(result, { action: "transform", text: `${item.english}\n\n${LANGUAGE_INSTRUCTION}`, images: [] });
+    assert.deepEqual(result, {
+      action: "transform",
+      text: `${item.english}\n\n${LANGUAGE_INSTRUCTION}`,
+      images: [],
+      languageInstruction: LANGUAGE_INSTRUCTION,
+    });
     assert.equal(entries.length, 0, "No card before the transformed input is delivered");
     const message = { role: "user", content: result.text, timestamp: Date.now() };
     handle.messageStart({ message }, ctx);
@@ -339,7 +345,7 @@ for (const item of OUTPUT_CASES) {
     };
     const handle = createOutputHandler(
       { appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) },
-      { getConfig: () => config },
+      { getConfig: () => config, calls: modelCalls() },
     );
     const message = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: item.source }] };
     await handle({ outcome: "completed", message, messageEntryId: "answer" }, ctx);

@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { formatBytes, plainLine, plural } from "../kit/text.ts";
 
 export const ARTIFACT_TOOL = "artifact";
@@ -14,7 +15,23 @@ export interface ArtifactDetails {
   readonly title: string;
   readonly path: string;
   readonly bytes: number;
+  readonly unavailable?: string;
   readonly problems: readonly string[];
+}
+
+/** What a call of the tool ended with, whatever came of it; undefined for every other entry. */
+export const resultIn = (entry: SessionEntry) =>
+  entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === ARTIFACT_TOOL
+    ? entry.message
+    : undefined;
+
+/** What a call of the tool showed; undefined for one that failed, and for every other entry. */
+export function artifactIn(
+  entry: SessionEntry,
+): Required<Pick<ArtifactDetails, "title" | "path" | "generated">> | undefined {
+  const { title, path, generated } = (resultIn(entry)?.details ?? {}) as Partial<ArtifactDetails>;
+  if (typeof title !== "string" || typeof path !== "string") return undefined;
+  return { title, path, generated: generated === true };
 }
 
 export interface ArtifactReport {
@@ -68,11 +85,16 @@ export function reportText({ path, bytes }: ArtifactDetails, report: ArtifactRep
 }
 
 /** What the transcript says about a result: the file, and what is wrong with it. */
-export function resultLines({ path, bytes, problems }: ArtifactDetails) {
+export function resultLines({ path, bytes, problems, unavailable }: ArtifactDetails) {
   const [first] = problems;
   return {
     name: plainLine(basename(path)),
     size: formatBytes(bytes),
-    problem: first === undefined ? undefined : `${plural(problems.length, "problem")} in the page: ${plainLine(first)}`,
+    problem:
+      typeof unavailable === "string"
+        ? plainLine(unavailable)
+        : first === undefined
+          ? undefined
+          : `${plural(problems.length, "problem")} in the page: ${plainLine(first)}`,
   };
 }

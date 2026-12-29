@@ -20,6 +20,7 @@ test("flushing a session delivers each burst once, claims its usage once and ign
       },
     },
     usage: { outOfTurn: (_pi, _agy, steps) => billed.push(steps.length), turnSettled() {} },
+    swarms: { speaker: () => ({ name: "coordinator" }) },
   });
   t.after(() => replies.dispose());
   const say = (delta, conversation = turn) => replies.push(conversation, { type: "text_delta", delta });
@@ -34,7 +35,10 @@ test("flushing a session delivers each burst once, claims its usage once and ign
   assert.deepEqual(claims, Array(2).fill(["pi-1", turn.id, turn.accountId]));
   assert.deepEqual(billed, [1, 0]);
   assert.deepEqual(
-    messages.map(({ message }) => message.details.usage.input),
-    [73, 0],
+    messages.map(({ message }) => [message.details.from.name, message.details.usage.input]),
+    [
+      ["coordinator", 73],
+      ["coordinator", 0],
+    ],
   );
 });

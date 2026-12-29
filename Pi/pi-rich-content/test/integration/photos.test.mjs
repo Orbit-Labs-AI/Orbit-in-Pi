@@ -61,7 +61,13 @@ function viewer(t, item, local = false, tmux = false) {
     assert.fail,
   );
   const changed = t.mock.fn();
-  const stage = stages.make(item, { changed, theme: () => dark });
+  const quotes = [];
+  const stage = stages.make(item, {
+    changed,
+    theme: () => dark,
+    chat: { quote: (reply) => quotes.push(reply) },
+    leave: () => {},
+  });
   t.after(() => stage.dispose());
   const draw = () => stage.render(area).join("");
   const frame = async () => {
@@ -73,7 +79,7 @@ function viewer(t, item, local = false, tmux = false) {
       [...terminal.writes.join("").matchAll(/\x1b_G(?:a=t,|m=)[^;]*;([^\x1b]*)/g)].map((match) => match[1]).join(""),
       "base64",
     );
-  return { stage, changed, screen, writes: terminal.writes, draw, frame, png };
+  return { stage, changed, screen, writes: terminal.writes, draw, frame, png, quotes };
 }
 
 test("a local photo crosses the viewer socket by identity, never by its bytes", async (t) => {
@@ -85,7 +91,7 @@ test("a local photo crosses the viewer socket by identity, never by its bytes", 
   const message = { type: "show", item, count: 1, index: 0 };
   assert.ok(toViewer(message));
   assert.ok(JSON.stringify(message).length < 1024);
-  assert.equal(toViewer({ ...message, item: { ...item, file: undefined } }), false);
+  assert.equal(toViewer({ ...message, item: { ...item, file: undefined } }), undefined);
   assert.equal(showsSame(item, await fileItem(name)), true);
   writeFileSync(name, jpeg(40, 30));
   assert.equal(showsSame(item, await fileItem(name)), false, "same name, other pixels");
@@ -204,6 +210,20 @@ test("a turned JPEG uses Exif coordinates for its preview, GIF and WebP still op
     await f.frame();
     assert.deepEqual(size(f.png()), expected);
     assert.match(f.stage.status(), new RegExp(expected.join("×")));
+    if (mime === "jpeg") {
+      f.stage.select();
+      f.draw();
+      const press = (type, x, y) => f.stage.mouse({ type, x, y, screenX: x, screenY: y, button: "left" });
+      press("press", 8, 10);
+      press("release", 8, 10);
+      assert.match(f.stage.selectionBar(80).text, /Done/, "the margin leaves the selection empty");
+      press("press", 28, 0);
+      press("release", 72, 24);
+      f.stage.key("\r");
+      const [region] = f.quotes[0].passages;
+      assert.match(region.source.place, /upright picture, 60 by 120 pixels/);
+      assert.match(region.text, /x=0, y=0, width=60, height=120/);
+    }
     f.stage.dispose();
   }
 });
@@ -242,13 +262,14 @@ test("a hidden or replaced photo cannot send late pixels, showing it again resum
   old.stage.dispose();
   const hidden = viewer(t, item);
   hidden.draw();
-  hidden.stage.suspend?.();
+  hidden.stage.attach(undefined);
   const other = viewer(t, item);
   await other.frame();
   for (const f of [old, hidden]) {
     assert.equal(f.writes.length, 0);
     assert.equal(f.changed.mock.callCount(), 0);
   }
+  hidden.stage.attach(hidden.screen);
   await hidden.frame();
   assert.match(hidden.stage.status(), /1600×800/);
 });

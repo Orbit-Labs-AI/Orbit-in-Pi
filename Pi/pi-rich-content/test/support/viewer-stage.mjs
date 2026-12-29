@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
 import { stripVTControlCharacters as strip } from "node:util";
 import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
+import { Panel } from "../../src/pane/dock.ts";
 import { Viewer } from "../../src/viewer/viewer.ts";
 import { tui } from "../support/host.mjs";
 import { sessionScope } from "../support/scope.mjs";
@@ -82,6 +83,7 @@ export function viewerFixture(t, { columns = 160, rows = 40, mode = "fullscreen"
   const scope = sessionScope(tempDir(t), { ui, screen, settings: { "keys.viewer": "ctrl+shift+v" } });
   const viewer = new Viewer({
     scope,
+    layout: new Panel(scope),
     chat: { toggle: () => viewer.setVisible(!viewer.isOpen, true) },
     copy: (text) => copied.push(text),
     closed: () => {
@@ -121,7 +123,9 @@ export function viewerFixture(t, { columns = 160, rows = 40, mode = "fullscreen"
         },
         ask(text) {
           stage.question = {
+            title: "The page asks",
             text,
+            yes: "yes",
             answer(accept) {
               stage.answers.push(accept);
               stage.question = undefined;

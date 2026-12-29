@@ -5,7 +5,8 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component, TUI, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import type { MetricsEngine } from "../engine/engine.ts";
-import { layoutFooter, type FooterLayout } from "./footer-layout.ts";
+import type { Act, Line } from "../kit/layout/line.ts";
+import { layoutFooter } from "./footer-layout.ts";
 import { footerState, type HostState } from "./footer-state.ts";
 
 const NOT_OWNED = "Metrics does not own the footer. Use /metrics footer on to enable it first.";
@@ -14,13 +15,20 @@ const NOT_OWNED = "Metrics does not own the footer. Use /metrics footer on to en
 export class MetricsFooter {
   readonly #engine: MetricsEngine;
   readonly #context: () => ExtensionContext | undefined;
+  readonly #more: Act;
+  readonly #fold = () => this.toggle();
   #view: FooterView | undefined;
   #enabled = true;
   #collapsed = false;
 
-  constructor(engine: MetricsEngine, context: () => ExtensionContext | undefined) {
+  constructor(engine: MetricsEngine, context: () => ExtensionContext | undefined, more: Act) {
+    this.#more = more;
     this.#engine = engine;
     this.#context = context;
+  }
+
+  get columns(): number | undefined {
+    return this.#view?.columns;
   }
 
   get collapsed(): boolean {
@@ -66,12 +74,15 @@ export class MetricsFooter {
     return this.#view?.host;
   }
 
-  draw(host: HostState, columns: number): FooterLayout | undefined {
+  draw(host: HostState, columns: number, rows: number): readonly Line[] {
     const ctx = this.#context();
-    if (!ctx) return undefined;
+    if (!ctx) return [];
     this.#engine.setGitBranch(host.branch);
     this.#engine.sync(ctx);
-    return layoutFooter(footerState(this.#engine, ctx, host), ctx.ui.theme, columns);
+    return layoutFooter(footerState(this.#engine, ctx, host), ctx.ui.theme, columns, rows, {
+      more: this.#more,
+      toggle: this.#fold,
+    });
   }
 
   /** Pi or another extension replaced the view, or the session ended. */
@@ -86,7 +97,12 @@ class FooterView implements Component {
   readonly #data: ReadonlyFooterDataProvider;
   readonly #footer: MetricsFooter;
   readonly #unsubscribe: () => void;
-  #button = { start: 0, end: 0, columns: 0 };
+  #lines: readonly Line[] = [];
+  #columns: number | undefined;
+  get columns(): number | undefined {
+    return this.#columns;
+  }
+  #pressed: Act | undefined;
 
   constructor(tui: TUI, data: ReadonlyFooterDataProvider, footer: MetricsFooter) {
     this.#tui = tui;
@@ -108,7 +124,8 @@ class FooterView implements Component {
   }
 
   invalidate(): void {
-    this.#button = { start: 0, end: 0, columns: 0 };
+    this.#lines = [];
+    this.#pressed = undefined;
   }
 
   dispose(): void {
@@ -117,24 +134,22 @@ class FooterView implements Component {
   }
 
   render(columns: number): string[] {
-    const layout = this.#footer.draw(this.host, columns);
-    this.#button = { start: 0, end: 0, ...layout?.button, columns };
-    return layout?.lines ?? [];
+    if (this.#columns !== columns) this.#pressed = undefined;
+    this.#columns = columns;
+    this.#lines = this.#footer.draw(this.host, columns, this.#tui.terminal.rows);
+    return this.#lines.map((line) => line.text);
   }
 
-  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-    if (!this.#isOnButton(event)) return undefined;
-    // Taking the press keeps Pi from selecting text; the button acts once it is released there.
-    if (event.type === "press") return { handled: true, render: false };
-    if (event.type !== "click") return undefined;
-    this.#footer.toggle();
-    return { handled: true, render: true };
-  }
-
-  /** A plain left click where the button was drawn; after a resize that is somewhere else. */
-  #isOnButton({ x, y, width, button, ctrl, alt, shift }: TuiMouseEvent): boolean {
-    const { start, end, columns } = this.#button;
+  handleMouse({ type, button, x, y, width, ctrl, alt, shift }: TuiMouseEvent): TuiMouseEventResult | undefined {
     const plain = button === "left" && !ctrl && !alt && !shift;
-    return this.#tui.mode === "fullscreen" && plain && width === columns && y === 0 && x >= start && x < end;
+    const act = plain && this.#tui.mode === "fullscreen" && width === this.#columns ? this.#lines[y]?.at(x) : undefined;
+    if (type !== "press" && type !== "click") return undefined;
+    const pressed = this.#pressed;
+    this.#pressed = type === "press" ? act : undefined;
+    if (!act) return undefined;
+    if (type === "press") return { handled: true, render: false };
+    if (pressed !== act) return undefined;
+    act();
+    return { handled: true, render: true };
   }
 }

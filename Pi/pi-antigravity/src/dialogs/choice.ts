@@ -3,7 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 type SelectOptions = Parameters<ExtensionContext["ui"]["select"]>[2];
 
 /** The items under labels of their own: Pi gives back only the label the user chose. */
-export function labelled<T>(items: readonly T[], labelOf: (item: T) => string): Map<string, T> {
+function labelled<T>(items: readonly T[], labelOf: (item: T) => string): Map<string, T> {
   const labels = new Map<string, T>();
   items.forEach((item, index) => {
     const base = labelOf(item).trim() || `Option ${index + 1}`;

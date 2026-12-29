@@ -1,9 +1,9 @@
 {
   "layers": [
     { "name": "extension", "modules": ["src/extension.ts"] },
-    { "name": "entry points", "modules": ["src/commands.ts", "src/tools", "src/dashboard"] },
+    { "name": "entry points", "modules": ["src/commands.ts", "src/tools"] },
     { "name": "session", "modules": ["src/session"] },
-    { "name": "features", "modules": ["src/completions", "src/panes"] },
+    { "name": "features", "modules": ["src/completions", "src/panes", "src/dashboard"] },
     { "name": "transcript", "modules": ["src/transcript"] },
     { "name": "tasks", "modules": ["src/tasks"] },
     { "name": "resources", "modules": ["src/output", "src/records", "src/terminal", "src/runner.mjs"] },
@@ -13,7 +13,6 @@
     }
   ],
   "uses": {
-    "src/commands.ts": ["src/dashboard"],
     "src/output": ["src/records"]
   }
 }

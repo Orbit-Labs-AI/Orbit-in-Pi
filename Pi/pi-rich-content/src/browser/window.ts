@@ -1,6 +1,6 @@
 import { isRecord } from "../kit/json.ts";
 import type { UserGestures } from "./gestures.ts";
-import { AIM } from "./page-script.ts";
+import { AIM, IN_OUR_FRAME } from "./page-script.ts";
 import type { PageSession } from "./page-session.ts";
 
 export const WINDOW_INPUT = "__piWindowInput";
@@ -8,6 +8,7 @@ const WORLD = "pi-window";
 
 // Only a browser event in our isolated world can spend a gesture. A page cannot call its binding.
 const INPUT = `(() => {
+  if (${IN_OUR_FRAME}) return;
   const hit = ${AIM};
   const post = globalThis.${WINDOW_INPUT};
   addEventListener("pointerdown", event => {

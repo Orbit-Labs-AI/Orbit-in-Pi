@@ -24,6 +24,7 @@ Finish or cancel translations first. Check the package location and the active c
 - A source checkout keeps `config.json`, `history/` and `claude-sessions/` beside the source. Git does not move these ignored files. When moving to `Pi/translator`, move them with the source and update any link or manual registration that still points to the old directory.
 - Under `node_modules`, data lives in `~/.agents/translator/`. When switching from a clone, move the data there without overwriting existing files, or point `TRANSLATOR_CONFIG` at your existing config in every host.
 - When changing npm prefixes or Node installations, check the target of `~/.agents/hooks/translator`. Remove only the obsolete link and repeat the installer from the new prefix. Use `/reload` in Pi and restart Claude Code.
+- From Translator `0.7.5` or earlier in Pi: Pi does not offer a lower version number as an update. Run `pi remove npm:@orbit-labs-ai/translator`, install the package again and use `/reload`. Settings and history stay.
 - From the old `prompt-translate` package, first remove only its registrations and links. Rename `AGENT_TRANSLATE_` environment variables to `TRANSLATOR_` and move existing data to the new directory. The [rename notes](../CHANGELOG.md#061--2026-10-09) list the old names.
 
 ## Shell commands and automation

@@ -1,108 +1,96 @@
-import { createHash, randomUUID } from "node:crypto";
-import { failureDetail, loadConfig, submittedPrompt, translatePrompt } from "../shared/core.mjs";
-import { displayLabel, TOOL } from "../shared/features.mjs";
-import { CONTRACT } from "../shared/history.mjs";
-import { needsTranslation } from "../shared/literals.mjs";
-import { showPreview } from "./card.mjs";
-import { ENTRY_TYPE, sessionHistory } from "./history.mjs";
-import { translationRequest } from "./model.mjs";
-import { createTraceWriter } from "./trace.mjs";
+import { LANGUAGE_INSTRUCTION, failureDetail, loadConfig, translatePrompt } from "../shared/core.mjs";
+import { TOOL } from "../shared/features.mjs";
+import { displayText } from "../shared/preview.mjs";
+import { unfold } from "../src/kit/prompt.ts";
+import { sentence, showPreview } from "./card.mjs";
+import { ENTRY_TYPE, deliveredKeys, delivers, inputKey, restoredQueue, sessionHistory } from "./history.mjs";
+import { createJob } from "./job.mjs";
+import { createScope } from "./scope.mjs";
+import { submission, wordsOf } from "./words.mjs";
 
 export { ENTRY_TYPE };
 export const QUEUE_KEY = "translation-queue";
+const QUEUE_ROWS = 3;
 
-// Pi may resize images and append notes, so compare their count, not their encoded bytes.
-const promptKey = (text, images) =>
-  createHash("sha256")
-    .update(
-      JSON.stringify([
-        ["text", text],
-        ["images", images],
-      ]),
-    )
-    .digest("hex");
-const inputKey = (text, images) => promptKey(text, images?.length ?? 0);
-const IMAGE_NOTE = /^\[Image[ :].*\]$/u;
-function deliveredKeys(content) {
-  const parts = typeof content === "string" ? [{ type: "text", text: content }] : content;
-  if (!Array.isArray(parts)) return [];
-  const texts = [];
-  let images = 0;
-  for (const part of parts) {
-    if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
-    else if (part?.type === "image") images++;
-    else return [];
-  }
-  if (texts.length !== 1) return [];
-  const [text] = texts,
-    keys = [promptKey(text, images)],
-    at = text.lastIndexOf("\n\n");
-  const notes = at < 0 ? [] : text.slice(at + 2).split("\n");
-  if (notes.length && notes.every((line) => IMAGE_NOTE.test(line))) {
-    keys.push(promptKey(text.slice(0, at), images + notes.filter((line) => line.startsWith("[Image omitted:")).length));
-  }
-  return keys;
-}
-const delivers = (content, item) => deliveredKeys(content).includes(item.key);
-// Pi expands skills and templates later. Other slash-prefixed text can be ordinary prose.
-function expands(pi, text) {
-  if (!text.startsWith("/")) return false;
-  const space = text.indexOf(" "),
-    skill = text.slice(1, space < 0 ? undefined : space),
-    word = /^\/(\S+)/u.exec(text)[1];
-  try {
-    return pi
-      .getCommands()
-      .some(({ source, name }) => (source === "skill" ? name === skill : source === "prompt" && name === word));
-  } catch {
-    return false;
-  }
+// Pi lists what is in its queue itself, so the rows begin with the first prompt still on its way there.
+function queueRows(queued, coming) {
+  const rows = [...queued, ...coming];
+  if (rows.length <= QUEUE_ROWS) return rows;
+  const shown = QUEUE_ROWS - 1;
+  const from = coming.length ? Math.min(queued.length, rows.length - shown) : 0;
+  return [...rows.slice(from, from + shown), `+${rows.length - shown} more`];
 }
 
-export function createInputHandler(pi, { getConfig = () => loadConfig(undefined, "pi"), usage } = {}) {
-  let pending = 0;
-  let disposed = false,
-    generation = 0;
+export function createInputHandler(
+  pi,
+  {
+    getConfig = () => loadConfig(undefined, "pi"),
+    calls,
+    scope = createScope(),
+    composer,
+    parseSkillBlock,
+    interruptKey = () => "esc",
+    queueWidget = (rows) => rows,
+  } = {},
+) {
+  let earlier,
+    heldCount = 0;
+  const held = (ctx) => composer?.held(ctx) ?? [];
   const active = new Set();
   const stores = new Map();
   let waiting = [],
     delivered = [],
     starts = new WeakMap();
   const seen = new WeakSet();
-  const current = (item, ctx) =>
-    !disposed &&
-    item.owner === generation &&
-    ctx.sessionManager === item.sessionManager &&
-    item.sessionManager.getSessionId() === item.sessionId;
+  const current = (item, ctx) => item.owner.current(ctx);
+  // Without a run of its own to stop, Escape is about the prompt.
+  const editable = (job, ctx) => !job.returned && (job.idle || ctx.isIdle?.() === true);
   const showQueue = (ctx) => {
     try {
-      if (!ctx.hasUI) return;
-      const lines = waiting
-        .filter((item) => item.data && !item.ambiguous && current(item, ctx))
-        .map((item) => `${displayLabel("input")}: ${item.data.original.trim().split("\n")[0].slice(0, 120)}`);
-      ctx.ui.setWidget(QUEUE_KEY, lines.length ? lines.slice(-3) : undefined, { placement: "aboveEditor" });
+      if (!ctx.hasUI || ctx.mode !== "tui") return;
+      const first = (text) => displayText(text.trimStart().split("\n", 1)[0]);
+      const next = held(ctx);
+      heldCount = next.length;
+      const queued = waiting
+        .filter((item) => item.queued && !item.ambiguous && current(item, ctx))
+        .map((item) => `Queued: ${first(item.data.original)}`);
+      const coming = [...active]
+        .filter((job) => !job.returned)
+        .map((job) => {
+          const translating = editable(job, ctx) ? "Translating · " + interruptKey() + " to edit" : "Translating";
+          return `${job.retry ?? (job.started ? translating : "Next")}: ${first(job.text)}`;
+        })
+        .concat(next.map((text) => `Next: ${first(text)}`));
+      const rows = queueRows(queued, coming);
+      ctx.ui.setWidget(QUEUE_KEY, rows.length ? queueWidget(rows) : undefined, { placement: "aboveEditor" });
     } catch {
       /* Display only. */
     }
   };
-  // Esc and Alt+Up restore Pi’s queue as English before we can restore the originals.
-  const giveBack = (ctx) => {
+  // Pi puts the queue in the editor before aborting a run. Unfinished translations belong between it and the draft.
+  const restoreDraft = (ctx, jobs = []) => {
     try {
-      if (!waiting.length || ctx.mode !== "tui" || !ctx.hasUI || ctx.hasPendingMessages()) return;
-      let text = ctx.ui.getEditorText();
-      const before = text;
-      waiting = waiting.filter((item) => {
-        const at = item.data && !item.ambiguous && current(item, ctx) ? text.indexOf(item.data.submitted) : -1;
-        if (at < 0) return true;
-        text = text.slice(0, at) + item.data.original + text.slice(at + item.data.submitted.length);
-        return false;
-      });
-      if (text !== before) {
-        ctx.ui.setEditorText(text);
-        showQueue(ctx);
-      }
+      if (ctx.mode !== "tui" || !ctx.hasUI || !ctx.ui.setEditorText) return;
+      const dequeued = waiting.length && !ctx.hasPendingMessages();
+      if (!dequeued && !jobs.length) return;
+      const before = ctx.ui.getEditorText();
+      const { text, through, remaining } = dequeued
+        ? restoredQueue(before, waiting, (item) => current(item, ctx))
+        : { text: before, through: 0, remaining: waiting };
+      // A prompt that failed on its way into a run leaves the ones after it alone.
+      const next = jobs.some((job) => job.idle || job.signal.aborted) ? held(ctx) : [];
+      const draft = jobs.length
+        ? [text.slice(0, through), ...jobs.map((job) => job.text), ...next, text.slice(through ? through + 2 : 0)]
+            .filter((part) => part.trim())
+            .join("\n\n")
+        : text;
+      if (draft !== before) ctx.ui.setEditorText(draft);
+      waiting = remaining;
+      next.length = 0;
+      for (const job of jobs) job.returned = true;
+      if (draft !== before) showQueue(ctx);
     } catch {
-      /* Display only. */
+      /* A stale editor cannot block cancellation. */
     }
   };
   const prune = (ctx) => {
@@ -115,85 +103,97 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
     for (const item of waiting) if (item.key === key) item.ambiguous = true;
     try {
       // A bypassed occurrence must not inherit a later translation with identical text.
-      const sessionManager = ctx.sessionManager,
-        sessionId = sessionManager.getSessionId();
-      waiting.push({ key, ambiguous: true, owner: generation, sessionManager, sessionId, readyAt: Date.now() });
+      waiting.push({ key, ambiguous: true, owner: scope.capture(ctx), readyAt: Date.now() });
     } catch {
       /* A preflight bypass needs neither config nor a live session. */
     }
     return { action: "continue" };
   };
-  const handler = async (event, ctx) => {
+  // Start the model calls together. Only returning to Pi has to wait, even for English or a cache hit.
+  const handler = (event, ctx) => {
+    // A message of another extension is not the user's: it waits for none of their prompts, and holds none up.
+    if (event.source === "extension") return bypass(event, ctx);
+    const result = handle(event, ctx, earlier);
+    earlier = result;
+    void result.then(() => {
+      if (earlier === result) earlier = undefined;
+    });
+    return result;
+  };
+  const handle = async (event, ctx, before) => {
     const receivedAt = new Date().toISOString();
-    const owner = generation;
-    let started = false;
-    const names = {};
-    let writer;
-    let trace;
-    let journalStarted = false;
-    let sessionManager, sessionId, controller, hostSignal;
-
-    const assertCurrent = () => {
-      if (
-        disposed ||
-        owner !== generation ||
-        !sessionManager ||
-        ctx.sessionManager !== sessionManager ||
-        sessionManager.getSessionId() !== sessionId
-      ) {
-        throw new Error("Session changed while translating");
-      }
-    };
-    const startTrace = () => {
-      assertCurrent();
-      if (!trace) {
-        writer = createTraceWriter(sessionManager);
-        trace = {
-          schemaVersion: 2,
-          contract: CONTRACT,
-          requestId: randomUUID(),
-          receivedAt,
-          source: event.source,
-          streamingBehavior: event.streamingBehavior ?? null,
-          original: event.text,
-          imageCount: event.images?.length ?? 0,
-          traceFile: writer.path,
-        };
-      }
-      if (!journalStarted) {
-        writer.append({ ...trace, status: "started" });
-        journalStarted = true;
-      }
-    };
+    const branch = scope.signal;
+    let job, record;
+    const assertCurrent = () => job.owner.assertCurrent();
     const saveOutcome = (outcome) => {
-      startTrace();
-      const data = {
-        ...trace,
-        ...outcome,
-        model: names.model,
-        ...(names.fallbackFrom && { fallbackFrom: names.fallbackFrom }),
-        thinkingLevel: names.thinkingLevel,
-        completedAt: new Date().toISOString(),
-      };
-      writer.append(data);
+      const data = record.save(outcome);
       // Failures have no user row to wait for.
       if (data.status !== "translated") pi.appendEntry(ENTRY_TYPE, data);
       return data;
     };
+    const takeBack = () => {
+      if (job.returned) return;
+      const stopped = (other) => other.signal.aborted && !other.returned;
+      restoreDraft(ctx, job.signal?.aborted ? [...active].filter(stopped) : [job]);
+    };
+    const fail = (status, reason) => {
+      let error = "Prompt NOT sent: " + sentence(reason);
+      try {
+        assertCurrent();
+        // Pi goes on to print the answer before this one, so a script can only tell by the exit code.
+        if (!ctx.hasUI) process.exitCode = 1;
+        takeBack();
+        if (job.returned) error += " It is back in the editor.";
+        showPreview(saveOutcome({ status, error }), ctx);
+      } catch {
+        // The card itself can fail, for example if the journal is not writable.
+        try {
+          assertCurrent();
+          if (ctx.hasUI) ctx.ui.notify(error, "warning");
+          else process.stderr.write(`[${TOOL}] ${error}\n`);
+        } catch {
+          /* A replaced UI must never let the original through Pi's fail-open input hook. */
+        }
+      }
+      return { action: "handled" };
+    };
 
     try {
       if (waiting.length) prune(ctx);
-      // Pi runs ! via Enter before this hook, but Alt+Enter can send it as a prompt.
-      if (
-        event.source === "extension" ||
-        expands(pi, event.text) ||
-        handler.nested?.(ctx, event) ||
-        !needsTranslation(event.text)
-      )
-        return bypass(event, ctx);
-      sessionManager = ctx.sessionManager;
-      sessionId = sessionManager.getSessionId();
+      const prompt = handler.nested?.(ctx, event) ? undefined : unfold(event.text);
+      const input = prompt && wordsOf(pi, prompt, ctx);
+      if (input || (before && prompt)) {
+        job = createJob(scope.capture(ctx), ctx.signal);
+        job.text = prompt.typed;
+        job.idle = !event.streamingBehavior;
+        active.add(job);
+      }
+      if (!input) {
+        if (job) showQueue(ctx);
+        if (before) await before;
+        if (branch.aborted) return { action: "handled" };
+        if (!job?.signal.aborted) return bypass(event, ctx);
+        takeBack();
+        return { action: "handled" };
+      }
       assertCurrent();
+      record = job.translation(
+        calls,
+        "input",
+        {
+          receivedAt,
+          source: event.source,
+          streamingBehavior: event.streamingBehavior ?? null,
+          original: job.text,
+          imageCount: event.images?.length ?? 0,
+        },
+        (retry) => {
+          if (job.started && job.retry === retry) return;
+          job.started = true;
+          job.retry = retry;
+          showQueue(ctx);
+        },
+      );
       const config = getConfig(ctx);
       const history = config.cacheEnabled
         ? sessionHistory(ctx, stores, (error) => {
@@ -208,57 +208,45 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
             }
           })
         : undefined;
-      controller = new AbortController();
-      active.add(controller);
-      // Idle input has no Pi operation signal.
-      hostSignal = ctx.signal;
-      const signal = hostSignal ? AbortSignal.any([hostSignal, controller.signal]) : controller.signal;
-      const ask = translationRequest(ctx, names, {
-        assertCurrent,
-        usage,
-        direction: "input",
-        onRequest: () => {
-          if (!started) pending++;
-          started = true;
-          if (ctx.hasUI)
-            ctx.ui.setStatus(
-              ENTRY_TYPE,
-              `${TOOL} · Input: translating to English…${ctx.mode === "tui" ? " (Ctrl+Alt+C to cancel)" : ""}`,
-            );
-        },
-      });
-      let result = await translatePrompt(event.text, {
+      const signal = job.signal;
+      const { names, completion } = record;
+      let result = await translatePrompt(input.words, {
+        spans: input.spans,
         config,
-        history,
+        history:
+          history && input.prefix
+            ? {
+                get() {
+                  const saved = history.get(job.text);
+                  if (saved?.translated?.startsWith(input.prefix))
+                    return { ...saved, translated: saved.translated.slice(input.prefix.length) };
+                },
+              }
+            : history,
         source: event.source,
         signal,
-        onStart: startTrace,
-        complete: ask(false),
-        fallback: ask(true),
+        onStart: record.start,
+        ...completion,
       });
+      if (before && !job.started) showQueue(ctx);
+      if (before) await before;
       assertCurrent();
-      if (signal.aborted) result = { status: "cancelled", error: "translation cancelled" };
+      if (signal.aborted)
+        result = {
+          status: "cancelled",
+          error: !job.controller.signal.aborted
+            ? "the run stopped while it was being translated."
+            : "translation cancelled.",
+        };
       if (result.status === "skipped") return bypass(event, ctx);
-      if (result.status === "cancelled" || result.status === "failed") {
-        const returned = hostSignal?.aborted && !controller.signal.aborted && ctx.mode === "tui" && ctx.hasUI;
-        if (returned) giveBack(ctx);
-        if (returned)
-          ctx.ui.setEditorText([ctx.ui.getEditorText(), event.text].filter((text) => text?.trim()).join("\n\n"));
-        const data = saveOutcome({
-          status: result.status,
-          error: returned
-            ? "Prompt NOT sent: the run stopped while it was being translated; it is back in the editor."
-            : `Prompt NOT sent: ${result.error || "translation cancelled"}`,
-        });
-        showPreview(data, ctx);
-        return { action: "handled" };
-      }
+      if (result.status === "cancelled" || result.status === "failed")
+        return fail(result.status, result.error || "translation cancelled.");
       names.model ??= result.model;
       names.thinkingLevel ??= result.thinkingLevel;
-      const submitted = submittedPrompt(result.text, config);
+      const { translated, submitted, sent, expanded } = submission(prompt, input, result.text, config, parseSkillBlock);
       const data = saveOutcome({
         status: "translated",
-        translated: result.text,
+        translated,
         submitted,
         languageInstruction: config.appendLanguageInstruction,
         reused: result.reused === true,
@@ -266,41 +254,27 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
         usage: result.usage,
       });
       history?.put(data);
-      const key = inputKey(submitted, event.images);
+      const key = inputKey(sent, event.images);
       const matches = waiting.filter((item) => item.key === key);
       // Pi exposes no queue item ID. Hide ambiguous originals rather than guessing.
       const ambiguous = matches.some((item) => item.ambiguous || item.data?.original !== data.original);
       if (ambiguous) for (const item of matches) item.ambiguous = true;
-      waiting.push({ key, data, ambiguous, owner, sessionManager, sessionId, readyAt: Date.now() });
-      if (event.streamingBehavior) showQueue(ctx);
-      return { action: "transform", text: submitted, images: event.images };
+      const queued = ctx.isIdle ? !ctx.isIdle() : Boolean(event.streamingBehavior);
+      waiting.push({ key, sent, expanded, data, ambiguous, queued, owner: job.owner, readyAt: Date.now() });
+      return {
+        action: "transform",
+        text: sent,
+        images: event.images,
+        // The expander must tell the added instruction from the last reply's comment before the card exists.
+        ...(config.appendLanguageInstruction && { languageInstruction: LANGUAGE_INSTRUCTION }),
+      };
     } catch (error) {
-      // An uncaught exception would let Pi send the untranslated prompt.
+      if (before) await before;
       const reason = failureDetail(error?.message);
-      const message = `Prompt NOT sent: translation failed${reason && ` (${reason})`}.`;
-      try {
-        saveOutcome({ status: "failed", error: message });
-      } catch {
-        /* Storage may be unavailable. */
-      }
-      try {
-        assertCurrent();
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-        else process.stderr.write(`[${TOOL}] ${message}\n`);
-      } catch {
-        /* An invalidated UI must not cause the input hook to throw. */
-      }
-      return { action: "handled" };
+      return fail("failed", `translation failed${reason && ` (${reason})`}.`);
     } finally {
-      active.delete(controller);
-      if (started && --pending === 0) {
-        try {
-          assertCurrent();
-          if (ctx.hasUI) ctx.ui.setStatus(ENTRY_TYPE, undefined);
-        } catch {
-          /* Never fail open or clear a replacement session's status. */
-        }
-      }
+      active.delete(job);
+      if (!branch.aborted && (job?.started || event.streamingBehavior)) showQueue(ctx);
     }
   };
   // message_end precedes persistence. Flush only at a later ordered event.
@@ -319,7 +293,6 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
           continue;
         const data = { ...item.data, userMessageId: row.id, deliveredAt: new Date().toISOString() };
         pi.appendEntry(ENTRY_TYPE, data);
-        handler.onDelivered?.(data);
         showPreview(data, ctx);
       } catch {
         // Submission already happened: a display error is NOT "Prompt NOT sent".
@@ -344,7 +317,7 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
     seen.add(message);
     try {
       waiting = waiting.filter((item) => current(item, ctx));
-      const keys = deliveredKeys(message.content);
+      const keys = deliveredKeys(message.content, waiting);
       const index = waiting.findIndex((item) => keys.includes(item.key) && message.timestamp >= item.readyAt);
       if (index < 0) return;
       // An apparent image note may also be part of another prompt.
@@ -369,11 +342,28 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
     if (delivers(event.message.content, item)) delivered.push(item);
   };
   handler.afterKey = (ctx) => {
-    if (waiting.length) setImmediate(() => giveBack(ctx));
+    if (!active.size && !waiting.length) return;
+    const branch = scope.signal;
+    setImmediate(() => {
+      if (branch.aborted) return;
+      if (waiting.length) restoreDraft(ctx);
+      if (!active.size) return;
+      composer?.runCommands(ctx);
+      if (held(ctx).length !== heldCount) showQueue(ctx);
+    });
+  };
+  handler.started = (_event, ctx) => {
+    // Pi's main loop takes no further prompt until the run of its own is over. After any other prompt it goes on by itself.
+    if (waiting.some(({ data, queued }) => data && !queued && !data.streamingBehavior)) void composer?.steer(ctx);
+  };
+  handler.takeBack = (ctx) => {
+    if (![...active].some((job) => editable(job, ctx))) return false;
+    handler.cancel(ctx);
+    return true;
   };
   handler.settled = (_event, ctx) => {
     handler.flush(ctx);
-    giveBack(ctx);
+    restoreDraft(ctx);
     try {
       if (!ctx.hasPendingMessages()) waiting = [];
     } catch {
@@ -381,23 +371,23 @@ export function createInputHandler(pi, { getConfig = () => loadConfig(undefined,
     }
     showQueue(ctx);
   };
-  handler.cancel = () => {
-    const count = active.size;
-    for (const controller of active) controller.abort(new Error("Prompt translation cancelled"));
-    return count;
+  handler.cancel = (ctx) => {
+    const jobs = [...active].filter((job) => !job.controller.signal.aborted);
+    for (const job of jobs) job.controller.abort(new Error("Prompt translation cancelled"));
+    if (ctx) restoreDraft(ctx, jobs);
+    return jobs.length;
   };
-  handler.invalidate = (ctx) => {
-    generation++;
+  scope.onLeave((ctx, ending) => {
+    handler.cancel(ctx);
+    earlier = undefined;
+    active.clear();
     waiting = [];
     delivered = [];
     starts = new WeakMap();
-    handler.cancel();
     if (ctx) showQueue(ctx);
-  };
-  handler.dispose = (ctx) => {
-    disposed = true;
-    handler.invalidate(ctx);
-    stores.clear();
-  };
+    if (ending) stores.clear();
+  });
+  handler.invalidate = scope.move;
+  handler.dispose = scope.dispose;
   return handler;
 }

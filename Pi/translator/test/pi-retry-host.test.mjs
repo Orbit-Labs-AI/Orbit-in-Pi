@@ -28,9 +28,9 @@ const textOf = (row) =>
         .filter((part) => part.type === "text")
         .map((part) => part.text)
         .join("\n");
-for (const failure of ["http400", "http503", "empty", "truncated", "transport", "deadline"])
+for (const failure of ["http503", "empty", "truncated", "transport", "deadline"])
   test(
-    `real Pi SDK: ${failure} recovers once in both directions without display in context`,
+    `real Pi SDK: ${failure} recovers in both directions without display in context`,
     {
       skip: !sdkPath || !existsSync(sdkPath) ? "Pi SDK not installed; set PI_SDK_PATH" : false,
       timeout: 20000,
@@ -130,7 +130,7 @@ for (const failure of ["http400", "http503", "empty", "truncated", "transport", 
           },
         ],
       });
-      const settings = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } });
+      const settings = SettingsManager.inMemory({ retry: { baseDelayMs: 10 }, compaction: { enabled: false } });
       const loader = new DefaultResourceLoader({
         cwd: dir,
         agentDir: join(dir, "agent"),

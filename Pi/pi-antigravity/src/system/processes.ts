@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
 import type { ExecResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { probeProcess } from "../kit/programs.ts";
 import { errorMessage } from "../kit/text.ts";
 import { delay, Timer } from "./timer.ts";
 
@@ -11,25 +10,10 @@ const MAX_OUTPUT = 512 * 1024;
 const GRACE_MS = 750;
 const LOOK_EVERY_MS = 25;
 
-/** Whether there is a process, or with a negative number any of a group. */
-function answers(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // It runs, but belongs to another user.
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-export function isRunning(pid: number): boolean {
-  return Number.isSafeInteger(pid) && pid > 0 && answers(pid);
-}
-
 /** Whether a child still runs, or with `group` anything it started. */
 function isLeft(child: ChildProcess, group: boolean): boolean {
   if (!child.pid) return false;
-  if (group && process.platform !== "win32") return answers(-child.pid);
+  if (group && process.platform !== "win32") return probeProcess(-child.pid) === "alive";
   return child.exitCode === null && child.signalCode === null;
 }
 
@@ -59,27 +43,6 @@ export async function endChild(child: ChildProcess, options: { group?: boolean; 
     signal(child, name, group);
     if (await isGoneInTime(child, group)) return;
   }
-}
-
-/** Where spawn finds a program: a path as given, a bare name on PATH. */
-export function locateExecutable(binary: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (/[\\/]/.test(binary)) return resolve(binary);
-  return (env.PATH ?? "")
-    .split(delimiter)
-    .filter(Boolean)
-    .map((folder) => join(folder, binary))
-    .find((candidate) => {
-      try {
-        accessSync(candidate, constants.X_OK);
-        return statSync(candidate).isFile();
-      } catch {
-        return false;
-      }
-    });
-}
-
-export function shellQuote(argument: string): string {
-  return `'${argument.replaceAll("'", "'\\''")}'`;
 }
 
 export interface RunOptions {

@@ -1,9 +1,11 @@
+import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import { displayName } from "../files/names.ts";
+import { isRecord } from "../kit/json.ts";
 import { processState } from "../kit/process-state.ts";
+import { hasReplyHead, takeApart, unfold, type Reply } from "../kit/prompt.ts";
 import { referenceLine, splitReferences, uniqueChips, type Reference } from "../messages/chips.ts";
 import type { SentImage } from "../messages/content.ts";
-import type { Quote } from "../replies/quote.ts";
-import { withoutPassages, type Replied } from "../replies/replied.ts";
+import { withoutHints, type Replied } from "../replies/replied.ts";
 import {
   decodedSize,
   isImage,
@@ -20,28 +22,64 @@ export interface SentPrompt {
   readonly body: string;
   readonly text: string;
   readonly items: readonly Attachment[];
+  readonly history?: string;
+  readonly typed?: string;
+  submitted?: string;
+  instruction?: string;
 }
 
 /** As many prompts as Pi's own history. The pictures of a running session are shared with it. */
 const MAX_PROMPTS = 100;
 const MAX_BYTES = 64 * 1024 * 1024;
 
+export const matches = (prompt: SentPrompt, text: string): boolean =>
+  prompt.body === text ||
+  prompt.text === text ||
+  prompt.typed === text ||
+  prompt.submitted === text ||
+  prompt.history === text;
+
 function bytesOf({ items }: SentPrompt): number {
-  const held = items.map((item) => (isImage(item) ? item.base64 : isReply(item) && item.quote.text) || "");
-  return held.reduce((total, { length }) => total + length, 0);
+  return items.reduce((total, item) => {
+    if (isImage(item)) return total + item.base64.length;
+    if (isReply(item))
+      return total + item.comment.length + item.passages.reduce((size, passage) => size + passage.text.length, 0);
+    return total;
+  }, 0);
 }
 
-/**
- * The prompts sent lately with attachments, for one that is taken back into the editor. Pi loads the extension anew for
- * every session but keeps the input history, so the process holds them.
- */
+interface SentState {
+  prompts: SentPrompt[];
+  sources: WeakMap<SentImage, ImageAttachment>;
+  /** Pi fills the editor with this message after /tree or /fork. */
+  expected?: SentPrompt;
+  /** The editor and its undo stack survive /reload. */
+  draft?: { session: string; entries: readonly Kept[] };
+}
+
+// Share only data: keeping the class instance here would also keep the first extension and run its old methods.
+const state = processState<SentState>(
+  "orbit.pi-rich-content.sent-prompts.v2",
+  () => ({ prompts: [], sources: new WeakMap() }),
+  (value): value is SentState => isRecord(value) && Array.isArray(value.prompts) && value.sources instanceof WeakMap,
+);
+
 class SentPrompts {
-  #prompts: SentPrompt[] = [];
-  #sources = new WeakMap<SentImage, ImageAttachment>();
-  /** The very message the user goes back to with /tree or /fork: its text is what Pi puts into the editor next. */
-  expected: SentPrompt | undefined;
-  /** Pi keeps the editor, including its undo stack, while it reloads extensions. */
-  draft: { session: string; entries: readonly Kept[] } | undefined;
+  get expected(): SentState["expected"] {
+    return state.expected;
+  }
+
+  set expected(prompt: SentState["expected"]) {
+    state.expected = prompt;
+  }
+
+  get draft(): SentState["draft"] {
+    return state.draft;
+  }
+
+  set draft(draft: SentState["draft"]) {
+    state.draft = draft;
+  }
 
   /** The latest prompt with a text counts, as in Pi's history. */
   add(prompt: SentPrompt): void {
@@ -55,20 +93,20 @@ class SentPrompts {
         // The same pixels may come from two files.
         return isReply(item) || isReply(next) || item.path === next.path;
       });
-    this.#prompts = [...this.#prompts.filter((known) => !same(known)), prompt];
-    while (this.#prompts.length > MAX_PROMPTS || this.#bytes > MAX_BYTES) this.#prompts.shift();
+    state.prompts = [...state.prompts.filter((known) => !same(known)), prompt];
+    while (state.prompts.length > MAX_PROMPTS || this.#bytes > MAX_BYTES) state.prompts.shift();
   }
 
   /** Adds a prompt that was sent before all of these, unless a later one has its text. False when there is no room. */
   addOlder(prompt: SentPrompt): boolean {
-    if (!prompt.items.length || this.find(prompt.body)) return true;
-    if (this.#prompts.length >= MAX_PROMPTS || this.#bytes + bytesOf(prompt) > MAX_BYTES) return false;
-    this.#prompts.unshift(prompt);
+    if (!prompt.items.length || this.find(prompt.text)) return true;
+    if (state.prompts.length >= MAX_PROMPTS || this.#bytes + bytesOf(prompt) > MAX_BYTES) return false;
+    state.prompts.unshift(prompt);
     return true;
   }
 
   find(text: string): SentPrompt | undefined {
-    return this.#prompts.findLast((prompt) => prompt.body === text || prompt.text === text);
+    return state.prompts.findLast((prompt) => matches(prompt, text));
   }
 
   /** Pi keeps the image blocks of the message. Identical bytes need not come from the same file. */
@@ -77,59 +115,59 @@ class SentPrompts {
     if (pictures?.length !== images.length) return;
     images.forEach((image, index) => {
       const item = pictures[index];
-      if (item?.base64 === image.data) this.#sources.set(image, item);
+      if (item?.base64 === image.data) state.sources.set(image, item);
     });
   }
 
   picture(image: SentImage): ImageAttachment | undefined {
-    const source = this.#sources.get(image);
+    const source = state.sources.get(image);
     if (source) return source;
     // Pi can also reconstruct a message, or another extension can rewrite it. Never guess between two files.
-    const same = this.#prompts
+    const same = state.prompts
       .flatMap((prompt) => prompt.items.filter(isImage))
       .filter((item) => item.base64 === image.data);
     return same.every((item) => item.path === same[0]?.path) ? same.at(-1) : undefined;
   }
 
   clear(): void {
-    this.#prompts = [];
-    this.#sources = new WeakMap();
+    state.prompts = [];
+    state.sources = new WeakMap();
     this.expected = undefined;
     this.draft = undefined;
   }
 
   get #bytes(): number {
-    return this.#prompts.reduce((total, prompt) => total + bytesOf(prompt), 0);
+    return state.prompts.reduce((total, prompt) => total + bytesOf(prompt), 0);
   }
 }
 
-/** The prompts this process sent, whichever load of the extension sent them. */
-export const sentPrompts = (): SentPrompts =>
-  processState(
-    "orbit.pi-rich-content.sent-prompts",
-    () => new SentPrompts(),
-    // Another load made it with another copy of the class; its methods are the same.
-    (value): value is SentPrompts => typeof (value as SentPrompts | undefined)?.remember === "function",
-  );
+const current = new SentPrompts();
+export const sentPrompts = (): SentPrompts => current;
 
 interface AttachmentSources {
   known(image: SentImage): Pick<ImageAttachment, "path" | "original"> | undefined;
   dimensions(image: SentImage): ImageDimensions | undefined;
   file(path: string, id: number): Attachment | undefined;
+  warn(message: string): void;
 }
 
 interface SentParts {
   readonly body: string;
   readonly references: Reference[];
-  readonly quotes: ReadonlyMap<number, Quote>;
+  readonly replies: ReadonlyMap<number, Reply>;
+}
+
+export function skillInvocation(text: string): string {
+  const skill = text.startsWith("<skill ") ? parseSkillBlock(text) : undefined;
+  return skill?.userMessage ? `/skill:${skill.name} ${skill.userMessage}` : text;
 }
 
 /** A sent message taken apart: the prompt as the user wrote it, the files it names and the passages it answers to. */
-export function partsOf(text: string, replied?: Replied): SentParts {
-  const { body: sent, references } = splitReferences(text);
-  const body = withoutPassages(sent, replied);
-  // A message that another extension changed is shown as the model got it.
-  return { body, references, quotes: replied && body !== sent ? replied.quotes : new Map() };
+export function partsOf(text: string, replied?: Replied, instruction?: string): SentParts {
+  const { body: said, references } = splitReferences(withoutHints(text, replied));
+  const body = instruction && said.endsWith("\n\n" + instruction) ? said.slice(0, -instruction.length - 2) : said;
+  const parts = replied && takeApart(body, replied.replies);
+  return { body: parts?.prompt ?? body, references, replies: parts?.replies ?? new Map() };
 }
 
 /**
@@ -141,8 +179,17 @@ export function promptOf(
   images: readonly SentImage[],
   replied: Replied | undefined,
   sources: AttachmentSources,
+  original?: string,
 ): SentPrompt {
-  const { body, quotes, references } = partsOf(text, replied);
+  let input = skillInvocation(text);
+  if (original !== undefined) {
+    try {
+      input = hasReplyHead(original) ? original : unfold(withoutHints(input, replied)).restore(original);
+    } catch {
+      sources.warn("The saved translation no longer matches its reply chips. Using the message as sent.");
+    }
+  }
+  const { body, replies, references } = partsOf(input, replied);
   const chips = uniqueChips(body);
   const pictures = chips.filter(({ kind }) => kind === "image");
   const items: Attachment[] =
@@ -167,7 +214,7 @@ export function promptOf(
           };
         })
       : [];
-  for (const [id, quote] of quotes) items.push({ id, kind: "reply", quote });
+  for (const [id, reply] of replies) items.push({ id, kind: "reply", ...reply });
   const found = new Set(items.map(({ id }) => id));
   for (const { id, kind, path } of references) {
     if (found.has(id) || !chips.some((chip) => chip.id === id && chip.kind === kind)) continue;
@@ -178,5 +225,10 @@ export function promptOf(
   }
   // A line whose chip did not come back stays in the text: it is all the model gets of that file.
   const kept = references.filter(({ id }) => !found.has(id)).map(referenceLine);
-  return { body: kept.length ? `${body}\n\n${kept.join("\n")}` : body, text, items };
+  return {
+    body: kept.length ? `${body}\n\n${kept.join("\n")}` : body,
+    text,
+    items,
+    ...(original === undefined ? {} : { typed: original }),
+  };
 }

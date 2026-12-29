@@ -5,10 +5,11 @@ import { Alert } from "../../src/alert.ts";
 import { IDENTITY } from "../../src/identity.ts";
 import { SettingsStore } from "../../src/kit/settings/store.ts";
 import { SETTINGS } from "../../src/settings.ts";
-import { DONE } from "../support/notify.mjs";
+import { DONE, onSystem } from "../support/notify.mjs";
 
 /** An alert that records what it would do, with these settings. */
 function alert(t, settings = {}) {
+  onSystem(t);
   const store = new SettingsStore(SETTINGS, { agentDir: tempDir(t), identity: IDENTITY, env: {} }).load();
   for (const [key, value] of Object.entries(settings)) store.set(key, value);
   const seen = { words: undefined, rings: 0 };
@@ -65,6 +66,7 @@ test("a sound is found however it is typed", () => {
 });
 
 test("a failed bell does not prevent a requested banner or escape settlement", async (t) => {
+  onSystem(t);
   const settings = new SettingsStore(SETTINGS, { agentDir: tempDir(t), identity: IDENTITY }).load();
   settings.set("alert.bell", true);
   let count = 0;

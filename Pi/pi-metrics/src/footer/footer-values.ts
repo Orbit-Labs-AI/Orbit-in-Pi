@@ -2,7 +2,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { agentRate } from "../contract/observation.ts";
 import { clean, formatHit, formatRate, formatTime, formatTokens } from "../format.ts";
 import { effectiveRate } from "../requests/throughput.ts";
-import { equivalentNote } from "../usage/totals.ts";
+import { formatCost } from "../usage/totals.ts";
 import type { FooterState } from "./footer-state.ts";
 
 type Color = Parameters<Theme["fg"]>[0];
@@ -12,55 +12,62 @@ function chip(theme: Theme, icon: string, label: string, value: string, color: C
   return `${theme.fg(color, icon)} ${theme.fg("muted", label)} ${theme.fg("text", theme.bold(value))}`;
 }
 
+/** As Pi's own footer says it. */
+export const BILLING = { plan: " (sub)", payg: " (payg)" } as const;
+
 /** The model in use, and the one that answered last when that was another. */
-export function modelName({ model, isSubscription, thinking, request, latest }: FooterState): string {
-  const used = clean(`${model}${isSubscription ? " (sub)" : ""}${thinking ? ` · ${thinking}` : ""}`);
+export function modelName({ model, billing, thinking, request, latest }: FooterState): string {
+  const used = clean(`${model}${billing ? BILLING[billing] : ""}${thinking ? ` · ${thinking}` : ""}`);
   const last = latest && `${latest.provider}/${latest.responseModel ?? latest.model}`;
   return !request && last && last !== model ? `${used} (last: ${clean(last)})` : used;
 }
 
 function failure({ run, request, latest }: FooterState): string {
-  if (run?.aborted) return " · aborted";
-  const own = !run || (latest?.schemaVersion === 2 && latest.runId === run.runId);
+  if (run?.aborted) return "aborted";
+  const own = !run || latest?.run === run.run;
   const stop = !request && own ? latest?.stopReason : undefined;
-  if (stop === "error" || stop === "aborted" || stop === "deferred") return ` · ${stop}`;
-  return run?.state === "interrupted" ? " · incomplete" : "";
+  if (stop === "error" || stop === "aborted" || stop === "deferred") return stop;
+  return run?.state === "interrupted" ? "incomplete" : "";
 }
 
 export function performance(state: FooterState): {
   ttft: string;
   rate: number | null;
-  qualifier: string;
+  qualifier: "last" | "so far" | "";
   failure: string;
 } {
   const { run, latest, request, retainedRate } = state;
-  const waiting = run?.state === "running" && run.ttftMs === null && run.elapsedMs !== null;
+  const waiting = request?.ttftMs === null ? request.responseMs : null;
   const rate = run ? run.effectiveTps : latest ? effectiveRate(latest) : null;
-  let qualifier = "";
-  if (rate === null && retainedRate !== null) qualifier = " · last";
-  else if (request) qualifier = " · pending";
-  else if (run?.state === "running") qualifier = " · so far";
+  const qualifier = rate === null ? (retainedRate !== null ? "last" : "") : run?.state === "running" ? "so far" : "";
   return {
-    ttft: waiting ? `… ${formatTime(run.elapsedMs)}` : formatTime(run?.ttftMs ?? null),
+    ttft: waiting !== null ? `… ${formatTime(waiting)}` : formatTime(request?.ttftMs ?? latest?.ttftMs ?? null),
     rate: rate ?? retainedRate,
     qualifier,
     failure: failure(state),
   };
 }
 
+/** The agent that reported last, with the figures its source can measure; a finished one without any says nothing. */
 export function agentChip({ latestAgent: agent }: FooterState, theme: Theme): string[] {
   if (!agent) return [];
+  const rate = agentRate(agent);
+  const figures = [
+    ...(agent.ttftMs === null ? [] : [`TTFT ${formatTime(agent.ttftMs)}`]),
+    ...(rate === null ? [] : [`TPS ${formatRate(rate)}`]),
+  ];
+  if (!figures.length && agent.state === "complete") return [];
   const name = `AGENT ${clean(agent.source)}/${clean(agent.agentId)}`;
-  const value = `TTFT ${formatTime(agent.ttftMs)} · TPS ${formatRate(agentRate(agent))} · ${agent.state}`;
-  return [chip(theme, "◇", name, value)];
+  return [chip(theme, "◇", name, [...figures, agent.state].join(" · "))];
 }
 
-export function performanceChips(state: FooterState, theme: Theme): string[] {
-  const { ttft, rate, qualifier, failure: failed } = performance(state);
+export const note = (text: string): string => (text ? ` · ${text}` : "");
+export function performanceChips(state: FooterState, theme: Theme, measured: ReturnType<typeof performance>): string[] {
+  const { ttft, rate, qualifier, failure: failed } = measured;
   const observed = state.request?.liveTps;
   return [
-    chip(theme, "◷", "TTFT", `${ttft} obs${failed}`),
-    chip(theme, "↯", "EFF TPS", formatRate(rate) + qualifier, "success"),
+    chip(theme, "◷", "TTFT", `${ttft} obs${note(failed)}`),
+    chip(theme, "↯", "EFF TPS", formatRate(rate) + note(qualifier), "success"),
     ...(observed ? [chip(theme, "⋯", "OBS TPS", `≈${formatRate(observed)}`)] : []),
     ...agentChip(state, theme),
   ];
@@ -103,15 +110,22 @@ function contextChip(state: FooterState, theme: Theme): string {
   return `${theme.fg(color, "◫")} ${theme.fg("muted", "CTX")} ${theme.fg(color, bar)} ${theme.fg("text", theme.bold(text))}`;
 }
 
-export function usageChips(state: FooterState, theme: Theme): string[] {
-  const { totals, agentTotals, unresolvedOverlap, cacheHit, quota } = state;
-  const { cost } = agentTotals;
-  const agents = cost > 0 ? ` (+$${cost.toFixed(3)}${equivalentNote(agentTotals)})` : "";
+const price = (value: number): string => (value < 0.0005 ? "$0" : "$" + value.toFixed(3));
+
+export function costOf({ totals, agentTotals, unresolvedOverlap }: FooterState): string {
   const overlap = unresolvedOverlap ? " · overlap?" : "";
+  const equivalentCost = (totals.equivalentCost ?? 0) + (agentTotals.equivalentCost ?? 0);
+  if (equivalentCost) return formatCost({ cost: totals.cost + agentTotals.cost, equivalentCost }, price) + overlap;
+  const agents = agentTotals.cost > 0 ? ` (+$${agentTotals.cost.toFixed(3)})` : "";
+  return `$${totals.cost.toFixed(3)}${agents}${overlap}`;
+}
+
+export function usageChips(state: FooterState, theme: Theme): string[] {
+  const { totals, cacheHit, quota } = state;
   const cache = `R ${formatTokens(totals.cacheRead)} · W ${formatTokens(totals.cacheWrite)} · HIT ${formatHit(cacheHit)}`;
   return [
     contextChip(state, theme),
-    chip(theme, "◇", "COST", `$${totals.cost.toFixed(3)}${equivalentNote(totals)}${agents}${overlap}`),
+    chip(theme, "◇", "COST", costOf(state)),
     chip(theme, "◈", "CACHE", cache),
     ...(quota ? [chip(theme, "◔", "QUOTA", quota)] : []),
   ];
@@ -125,12 +139,6 @@ export interface Status {
 }
 
 const WARNING = /\b(?:error|failed|failure|warning|aborted|unavailable)\b|[⚠✖]/i;
-/** Known by their exact words: another "idle" could still ask for attention. */
-const IDLE: ReadonlyMap<string, string> = new Map([
-  ["lsp", "LSP: idle"],
-  ["pi-background-task", "0 bg tasks"],
-]);
-
 /** Problems first, then what the metrics and other extensions have to say. */
 export function statuses({ recordingFailed, rejectedReports, activeAgents, statuses: others }: FooterState): Status[] {
   const say = (when: unknown, text: string, warning: boolean): Status[] =>
@@ -139,7 +147,7 @@ export function statuses({ recordingFailed, rejectedReports, activeAgents, statu
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, value]) => ({ key, text: clean(value) }))
     .filter(({ text }) => text)
-    .map(({ key, text }) => ({ text, warning: WARNING.test(text), idle: IDLE.get(key) === text }));
+    .map(({ key, text }) => ({ text, warning: WARNING.test(text), idle: key === "lsp" && text === "LSP: idle" }));
   const all = [
     ...say(recordingFailed, "Metrics could not be saved", true),
     ...say(rejectedReports, `Metrics: ${rejectedReports} agent events rejected`, true),

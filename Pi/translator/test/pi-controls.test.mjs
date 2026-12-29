@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { CONTROLS, createControls, STATE_TYPE, WIDGET_KEY } from "../pi/controls.mjs";
 import { createToggleWidget } from "../pi/widget.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "translation-controls-"));
 const keys = ["TRANSLATOR_CONFIG", "TRANSLATOR_DISABLE"];
@@ -16,17 +17,15 @@ after(() => {
   }
   rmSync(dir, { recursive: true, force: true });
 });
-// ASCII-only unit fixtures. The real-TUI test also exercises Pi's actual ANSI /
-// terminal-width helpers, renderer, layout and raw mouse protocol.
-const metrics = {
-  visibleWidth: (text) => text.length,
-  truncateToWidth: (text, width) => text.slice(0, Math.max(0, width)),
-};
+const mac = process.platform === "darwin";
+const defaults = mac
+  ? ["ctrl+shift+n", "ctrl+shift+l", "ctrl+shift+y", "ctrl+shift+k"]
+  : ["ctrl+alt+t", "ctrl+alt+l", "ctrl+alt+y", "ctrl+alt+c"];
 
-function harness(mode = "tui") {
+function harness(mode = "tui", config = {}) {
   process.env.TRANSLATOR_CONFIG = join(dir, "config.json");
   process.env.TRANSLATOR_DISABLE = "0";
-  writeFileSync(process.env.TRANSLATOR_CONFIG, "{}");
+  writeFileSync(process.env.TRANSLATOR_CONFIG, JSON.stringify(config));
   const h = {
     entries: [],
     commands: new Map(),
@@ -53,11 +52,6 @@ function harness(mode = "tui") {
       notify: (...args) => h.notices.push(args),
       setStatus: (...args) => h.statuses.push(args),
       setEditorText: () => assert.fail("Do not replace the draft or input history"),
-      custom: async (factory) => {
-        const result = Promise.withResolvers();
-        h.panel = factory(h.tui, h.theme, {}, result.resolve);
-        await result.promise;
-      },
       setWidget: (key, factory, options) => {
         h.widget?.dispose();
         h.widget = factory?.(h.tui, h.theme);
@@ -79,16 +73,24 @@ function harness(mode = "tui") {
     on: (name, handler) => h.events.set(name, handler),
   };
   h.modes = createControls(h.pi, {
-    createPanel: (_tui, _theme, _kb, options) => ({ ...options, update() {}, dispose() {} }),
+    calls: modelCalls(h.pi),
+    cancelTranslations: () => (h.cancelled = true),
+    showSettings: async (_ctx, options) => {
+      const result = Promise.withResolvers();
+      h.panel = { ...options, onClose: result.resolve };
+      options.signal.addEventListener("abort", () => result.resolve(), { once: true });
+      return result.promise;
+    },
     createWidget: (tui, theme, options) => {
       h.toggle = options.onToggle;
-      return createToggleWidget(tui, theme, options, metrics);
+      return createToggleWidget(tui, theme, options);
     },
   });
   h.emit = (name) => h.events.get(name)({}, h.ctx);
   h.text = (width = 80) => h.widget.render(width).join("\n");
   h.target = (field, width = 80) => {
-    const label = CONTROLS.find((control) => control.field === field).label + ":";
+    const control = CONTROLS.find((control) => control.field === field);
+    const label = width < 35 ? control.short + " " : control.label + ":";
     const lines = h.widget.render(width);
     const y = lines.findIndex((line) => line.includes(label));
     assert.ok(y >= 0, `${label} is visible at width ${width}`);
@@ -109,8 +111,9 @@ function harness(mode = "tui") {
     const event = h.target(field, width);
     const before = h.entries.length;
     const press = h.widget.handleMouse({ ...event, type: "press" });
-    assert.equal(press.handled, true);
-    assert.equal(press.focus, undefined);
+    if (field === "enabled" && process.env.TRANSLATOR_DISABLE === "1") assert.equal(press, undefined);
+    else assert.equal(press.handled, true);
+    assert.equal(press?.focus, undefined);
     h.widget.render(width);
     h.widget.handleMouse({ ...event, type: "release" });
     assert.equal(h.entries.length, before, "Press/release alone do not toggle");
@@ -152,7 +155,7 @@ test("Pi commands, shortcuts and read-only status remain synchronized with the b
   assert.deepEqual([...h.commands.keys()], ["translator"]);
   await h.commands.get("translator").handler("instruction on", h.ctx);
   assert.match(h.text(), /Instruction: ON /);
-  await h.shortcuts.get("ctrl+alt+y").handler(h.ctx);
+  await h.shortcuts.get(defaults[2]).handler(h.ctx);
   assert.match(h.text(), /Output: ON /);
   h.click("outputEnabled");
   assert.equal(h.modes.getConfig(h.ctx).outputEnabled, false);
@@ -212,6 +215,29 @@ test("Pi global config changes refresh at input/agent boundaries and environment
   assert.match(h.text(), /Input: ON /);
 });
 
+test("A branch is read once, not once per input, answer, shortcut or refresh", async () => {
+  const h = harness();
+  let reads = 0;
+  h.ctx.sessionManager.getBranch = () => {
+    reads++;
+    return h.entries;
+  };
+  h.emit("session_tree");
+  for (let turn = 0; turn < 3; turn++) {
+    h.emit("input");
+    assert.equal(h.modes.getConfig(h.ctx).enabled, true);
+    h.emit("agent_end");
+    assert.equal(h.modes.getConfig(h.ctx).outputEnabled, false);
+  }
+  await h.commands.get("translator").handler("output on", h.ctx);
+  assert.equal(h.modes.getConfig(h.ctx).outputEnabled, true);
+  assert.equal(reads, 1);
+  h.entries = [];
+  h.emit("session_tree");
+  assert.equal(h.modes.getConfig(h.ctx).outputEnabled, false);
+  assert.equal(reads, 2);
+});
+
 test("Pi config and persistence errors do not leave optimistic or stale clickable state", () => {
   const h = harness();
   const target = h.target("outputEnabled");
@@ -253,19 +279,46 @@ for (const mode of ["rpc", "json", "print"]) {
   });
 }
 
-test("Pi toggle layout fits tiny/narrow terminals and hit testing follows wrapped rows", () => {
+test("Pi keeps each switch on one line from a phone to a desktop in both terminal modes", () => {
   const h = harness();
-  for (const width of [1, 2, 8, 15, 25, 40, 55, 80]) {
-    assert.ok(
-      h.widget.render(width).every((line) => line.length <= width),
-      `Width ${width}`,
-    );
+  for (const mode of ["fullscreen", "regular"]) {
+    h.tui.mode = mode;
+    assert.deepEqual(h.widget.render(0), []);
+    for (let width = 1; width < 128; width++) {
+      const lines = h.widget.render(width);
+      assert.equal(lines.length, 1, `${mode}, width ${width}`);
+      assert.ok(lines[0].length <= width, `Width ${width}`);
+      if (width >= 32) assert.match(lines[0], /In.*Instr.*Out/);
+    }
   }
-  assert.deepEqual(h.widget.render(0), []);
-  const target = h.target("outputEnabled", 25);
-  assert.equal(target.y, 2);
-  h.click("outputEnabled", 25);
-  assert.match(h.text(25), /Output: ON /);
+  h.tui.mode = "fullscreen";
+  for (const { field } of CONTROLS) h.click(field, 32);
+  assert.match(h.text(32), /In ○.*Instr ●.*Out ●/);
+});
+
+test("Pi registers the four platform shortcuts; edits in the config take effect at load and appear in help", async () => {
+  assert.deepEqual([...harness().shortcuts.keys()], defaults);
+  const h = harness("tui", {
+    keys: { input: "ctrl+shift+j", output: "none", instruction: "bad", cancel: "ctrl+shift+u" },
+  });
+  assert.deepEqual([...h.shortcuts.keys()], ["ctrl+shift+j", defaults[1], "ctrl+shift+u"]);
+  assert.equal(h.notices.length, 1);
+  assert.match(h.notices[0][0], /keys.instruction/);
+  await h.shortcuts.get("ctrl+shift+j").handler(h.ctx);
+  assert.equal(h.modes.getConfig(h.ctx).enabled, false);
+  await h.shortcuts.get("ctrl+shift+u").handler(h.ctx);
+  assert.equal(h.cancelled, true);
+  await h.commands.get("translator").handler("help", h.ctx);
+  assert.ok(h.notices.at(-1)[0].includes(mac ? "⌃⇧U" : "Ctrl+Shift+U"));
+  assert.ok(!h.notices.at(-1)[0].includes(mac ? "⌃⇧Y" : "Ctrl+Alt+Y"));
+});
+
+test("Malformed and duplicate shortcuts never silently bind a different action", () => {
+  const h = harness("tui", { keys: { output: defaults[0], cancel: "shift+ctrl+shift+k" } });
+  assert.match(h.notices[0][0], /keys.output/);
+  assert.match(h.notices[0][0], /keys.cancel/);
+  assert.equal(h.shortcuts.get(defaults[0]).description, "Toggle Translator Input");
+  assert.match(harness("tui", { keys: "bad" }).notices[0][0], /keys must be an object/);
 });
 
 test("Pi ignores drag, modified/right clicks, padding, wheel events and stale resize coordinates", () => {
@@ -291,7 +344,7 @@ test("Pi ignores drag, modified/right clicks, padding, wheel events and stale re
 test("Pi regular mode advertises keyboard fallback; switching to fullscreen enables clicking", () => {
   const h = harness();
   h.tui.mode = "regular";
-  assert.match(h.text(), /Ctrl\+Alt\+T\/L\/Y; mouse requires fullscreen/);
+  assert.ok(h.text(110).includes(mac ? "⌃⇧N" : "Ctrl+Alt+T"));
   const target = h.target("outputEnabled");
   assert.equal(h.widget.handleMouse({ ...target, type: "press" }), undefined);
   assert.equal(h.widget.handleMouse({ ...target, type: "click" }), undefined);
@@ -372,6 +425,7 @@ test("Pi ignores malformed state patches and rejects invalid direct syntax witho
   ]) {
     h.entries.push({ type: "custom", customType: STATE_TYPE, data });
   }
+  h.emit("session_tree");
   assert.equal(h.modes.getConfig(h.ctx).model, "plain");
   assert.equal(h.modes.getConfig(h.ctx).thinkingLevel, "medium");
   assert.equal(h.modes.getConfig(h.ctx).enabled, true);
@@ -399,7 +453,7 @@ test("Pi ignores malformed state patches and rejects invalid direct syntax witho
     assert.equal(h.modes.getConfig(h.ctx).thinkingLevel, level);
   }
   await command("help");
-  assert.match(h.notices.at(-1)[0], /Ctrl\+Alt\+C cancels pending input and output/);
+  assert.ok(h.notices.at(-1)[0].includes(mac ? "⌃⇧K" : "Ctrl+Alt+C"));
   assert.doesNotMatch(h.notices.at(-1)[0], /\/translate-cancel|\/translate-language|\/translate-output/);
 });
 
@@ -411,7 +465,7 @@ test("Pi native panel shares live state with commands and shortcuts, without sta
     assert.equal(panel.getState().config.enabled, true);
     assert.equal(panel.getModels().length, 3);
     panel.onChange("thinkingLevel", "max");
-    await h.shortcuts.get("ctrl+alt+y").handler(h.ctx);
+    await h.shortcuts.get(defaults[2]).handler(h.ctx);
     assert.equal(panel.getState().config.outputEnabled, true);
     assert.equal(panel.getState().translator.effective, "high");
     panel.onChange("model", "fixture/plain");
@@ -437,7 +491,7 @@ test("Pi environment lock blocks every input control while leaving other setting
   assert.equal(h.panel.getState().locked, true);
   h.panel.onChange("enabled", "on");
   await command("input on");
-  await h.shortcuts.get("ctrl+alt+t").handler(h.ctx);
+  await h.shortcuts.get(defaults[0]).handler(h.ctx);
   assert.equal(h.entries.length, 0);
   h.panel.onChange("thinkingLevel", "low");
   assert.equal(h.entries.length, 1);
@@ -458,6 +512,7 @@ test("Pi non-terminal no-argument command displays status/help rather than openi
 test("Pi unavailable persisted pins are reported rather than silently replaced by the main model", async () => {
   const h = harness();
   h.entries.push({ type: "custom", customType: STATE_TYPE, data: { provider: "removed", model: "pin" } });
+  h.emit("session_tree");
   await h.commands.get("translator").handler("model", h.ctx);
   assert.match(h.notices.at(-1)[0], /removed\/pin → unavailable/);
   assert.match(h.notices.at(-1)[0], /effective unavailable \(model unavailable\)/);
@@ -467,22 +522,14 @@ test("Pi unavailable persisted pins are reported rather than silently replaced b
   assert.match(h.notices.at(-1)[0], /Follow session → fixture\/session/);
 });
 
-test("Pi delayed native UI factories cannot persist after a session boundary and still resolve", async () => {
+test("Navigating while the settings library loads aborts the panel before it can mount", async () => {
   const h = harness();
-  let mount;
-  h.ctx.ui.custom = (factory) => {
-    const result = Promise.withResolvers();
-    mount = () => {
-      h.panel = factory(h.tui, h.theme, {}, result.resolve);
-    };
-    return result.promise;
-  };
   const pending = h.commands.get("translator").handler("", h.ctx);
   h.emit("session_tree");
-  mount();
   await pending;
+  assert.equal(h.panel.signal.aborted, true);
   h.panel.onChange("model", "fixture/plain");
-  h.panel.onShortcut("ctrl+alt+t");
+  h.panel.onShortcut("input");
   assert.equal(h.panel.getState(), undefined);
   assert.equal(h.entries.length, 0);
 });

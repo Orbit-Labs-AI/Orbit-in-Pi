@@ -1,9 +1,11 @@
 import { accessSync, constants, existsSync, rmSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { notify } from "../command/hub.ts";
 import type { PackageIdentity } from "../package.ts";
 import { errorMessage, plainText } from "../text.ts";
+import { confirmChange, reloadAndSay } from "./interaction.ts";
 import { forgetModels, leaveRemovedModel, ProviderModels } from "./model-references.ts";
 import type { Registrations } from "./registrations.ts";
 import { signOut, storedSignIns } from "./sign-ins.ts";
@@ -32,8 +34,9 @@ interface UninstallOptions {
   readonly agentDir: string;
   readonly identity: PackageIdentity;
   readonly registrations: Registrations;
-  readonly plan: UninstallPlan;
   readonly setModel?: ExtensionAPI["setModel"];
+  plan(): UninstallPlan | Promise<UninstallPlan>;
+  stop?(): Promise<void>;
 }
 
 export function removalTargets(paths: readonly string[]): string[] {
@@ -97,20 +100,29 @@ class Uninstall {
   readonly notes: string[] = [];
   readonly #ctx: ExtensionCommandContext;
   readonly #options: UninstallOptions;
+  readonly #others: readonly Source[];
+  readonly plan: UninstallPlan;
   readonly sources: readonly Source[];
   readonly paths: readonly string[];
-  readonly signIns: readonly string[];
+  readonly #signIns: ReadonlyMap<string, unknown>;
 
-  constructor(ctx: ExtensionCommandContext, options: UninstallOptions) {
+  constructor(ctx: ExtensionCommandContext, options: UninstallOptions, plan: UninstallPlan, others: readonly Source[]) {
     this.#ctx = ctx;
     this.#options = options;
+    this.#others = others;
+    this.plan = plan;
     this.sources = options.registrations.sources;
-    this.paths = removalTargets(options.plan.paths);
-    this.signIns = storedSignIns(options.agentDir, options.plan.signIns);
+    this.paths = removalTargets(plan.paths);
+    this.#signIns = storedSignIns(options.agentDir, plan.signIns);
+  }
+
+  get signIns(): string[] {
+    return [...this.#signIns.keys()];
   }
 
   async run(): Promise<void> {
-    const { plan, registrations } = this.#options;
+    const { plan } = this;
+    const { registrations } = this.#options;
     await this.#check();
     await this.#require(
       "Background processes could not be stopped",
@@ -121,23 +133,37 @@ class Uninstall {
       "Could not unregister the package",
       "its data was kept. Its processes are stopped: run /reload to start it again",
       async () => {
-        await registrations.refresh();
+        await this.#refresh();
         await registrations.unregister();
       },
     );
     plan.freeze?.();
-    await this.#deleteFiles();
+    await this.#deletePackages();
+    if ((this.paths.length || plan.steps?.length) && !(await this.#stillAbsent())) return;
+    for (const path of this.paths)
+      await this.#attempt(`Could not delete ${path}`, () =>
+        rmSync(path, { recursive: true, force: true, maxRetries: 2 }),
+      );
     for (const { label, run } of plan.steps ?? []) await this.#attempt(label, run);
     if (plan.providerPrefixes?.length) {
       if (!(await this.#stillAbsent())) return;
       await this.#forgetModels(plan.providerPrefixes);
     }
-    if (this.signIns.length && (await this.#stillAbsent())) await this.#signOut();
+    if (this.#signIns.size && (await this.#stillAbsent()))
+      await this.#attempt("Could not sign out", () => this.#signOut());
+  }
+
+  /** A copy that is registered meanwhile would run without what is deleted here. */
+  async #refresh(): Promise<void> {
+    const { registrations, identity } = this.#options;
+    await registrations.refresh();
+    if (!isDeepStrictEqual(await registrations.others(identity), this.#others))
+      throw new Error("Package registrations changed; retry the command.");
   }
 
   async #stillAbsent(): Promise<boolean> {
     try {
-      await this.#options.registrations.refresh();
+      await this.#refresh();
       return true;
     } catch (error) {
       this.problems.push(`Cleanup stopped: ${errorMessage(error)}`);
@@ -146,10 +172,10 @@ class Uninstall {
   }
 
   async #check(): Promise<void> {
-    const { agentDir, plan, registrations } = this.#options;
-    await this.#require("settings.json cannot be updated", "nothing was changed", () => registrations.refresh());
+    const { agentDir } = this.#options;
+    await this.#require("settings.json cannot be updated", "nothing was changed", () => this.#refresh());
     const files = [
-      ...(this.sources.length || plan.providerPrefixes?.length ? [join(agentDir, "settings.json")] : []),
+      ...(this.sources.length || this.plan.providerPrefixes?.length ? [join(agentDir, "settings.json")] : []),
       ...(this.sources.some(({ scope }) => scope === "project") ? [join(this.#ctx.cwd, ".pi", "settings.json")] : []),
     ];
     const blocked = unwritable(files);
@@ -172,7 +198,7 @@ class Uninstall {
     }
   }
 
-  async #deleteFiles(): Promise<void> {
+  async #deletePackages(): Promise<void> {
     for (const source of this.sources) {
       await this.#options.registrations.deleteFiles(source).catch((error: unknown) => {
         this.notes.push(
@@ -180,10 +206,6 @@ class Uninstall {
         );
       });
     }
-    for (const path of this.paths)
-      await this.#attempt(`Could not delete ${path}`, () =>
-        rmSync(path, { recursive: true, force: true, maxRetries: 2 }),
-      );
   }
 
   async #forgetModels(prefixes: readonly string[]): Promise<void> {
@@ -199,9 +221,9 @@ class Uninstall {
   }
 
   async #signOut(): Promise<void> {
-    const { failed, manual } = await signOut(this.#options.agentDir, this.signIns);
+    const { failed, manual } = await signOut(this.#options.agentDir, this.#signIns);
     this.problems.push(...failed.map((id) => `Could not sign out ${id}; run pi auth logout ${id}.`));
-    if (manual.length) this.notes.push(`${manual.join(", ")} stay signed in: remove them with /logout.`);
+    if (manual.length) this.notes.push(`Still signed in: ${manual.join(", ")}. Use /logout to sign out.`);
   }
 }
 
@@ -212,20 +234,42 @@ function busy(ctx: ExtensionCommandContext, product: string): boolean {
   return true;
 }
 
-/** Removes the registration, every file, the models and the sign-ins of a package, then reloads Pi without it. */
+/** While Pi loads the plugin from elsewhere too, all but the registration belongs to that copy and stays. */
 export async function uninstallPackage(ctx: ExtensionCommandContext, options: UninstallOptions): Promise<void> {
-  const { product } = options.identity;
+  const { registrations, identity, stop } = options;
+  const { product } = identity;
   if (busy(ctx, product)) return;
-  const uninstall = new Uninstall(ctx, options);
-  const bundled = options.registrations.bundleEntry ? product : undefined;
-  const summary = uninstallSummary(uninstall.sources, uninstall.paths, uninstall.signIns, options.plan, bundled);
-  const after =
-    typeof ctx.reload === "function"
-      ? bundled
-        ? "Pi reloads without this plugin. Other bundled plugins stay installed."
-        : "Pi reloads without the package afterwards."
-      : "Restart Pi afterwards to unload it.";
-  const approved = await ctx.ui.confirm(`Uninstall ${product}?`, plainText(`${summary}\n\n${after}`));
+  const others = await registrations.others(identity);
+  const elsewhere = `${product} also runs from ${others.map(({ source }) => source).join(" and ")}`;
+  if (others.length && !registrations.sources.length) {
+    const stays = `Nothing was removed: ${elsewhere}, with the same data. Stop passing this copy with -e to unload it.`;
+    notify(ctx, stays, "warning");
+    return;
+  }
+  const plan = others.length
+    ? {
+        paths: [],
+        notes: [`${elsewhere}. Its settings and data stay for that copy; to delete them too, uninstall it afterwards.`],
+        ...(stop ? { stop } : {}),
+      }
+    : await options.plan();
+  const uninstall = new Uninstall(ctx, options, plan, others);
+  const bundled = registrations.bundleEntry ? product : undefined;
+  const summary = uninstallSummary(uninstall.sources, uninstall.paths, uninstall.signIns, plan, bundled);
+  const removed = others.length ? `This copy of ${product}` : product;
+  const after = others.length ? "with the other copy" : bundled ? "without this plugin" : "without the package";
+  const approved = await confirmChange(
+    ctx,
+    others.length ? `Remove this copy of ${product}?` : `Uninstall ${product}?`,
+    plainText(
+      [
+        summary,
+        typeof ctx.reload === "function"
+          ? `Pi reloads ${after} afterwards.${bundled ? " Other bundled plugins stay installed." : ""}`
+          : "Restart Pi afterwards to unload it.",
+      ].join("\n\n"),
+    ),
+  );
   if (!approved || busy(ctx, product)) return;
   try {
     await uninstall.run();
@@ -243,13 +287,12 @@ export async function uninstallPackage(ctx: ExtensionCommandContext, options: Un
     );
     return;
   }
-  const said = (what: string): void => notify(ctx, [what, ...notes].join("\n"), "info");
-  if (!sources.length) return said(`${product} data was removed. Stop passing it with -e to unload it.`);
+  const said = (what: string): string => [what, ...notes].join("\n");
+  if (!sources.length)
+    return notify(ctx, said(`${product} data was removed. Stop passing it with -e to unload it.`), "info");
   // Started by a command line flag instead of a command, the context cannot reload.
-  if (typeof ctx.reload !== "function") return said(`${product} was removed. Restart Pi to unload it.`);
-  // Pi's reload clears the chat, and with it what the user still has to read.
-  if (notes.length) return said(`${product} was removed. Run /reload to unload it.`);
-  said(`${product} was removed. Reloading…`);
+  if (typeof ctx.reload !== "function")
+    return notify(ctx, said(`${removed} was removed. Restart Pi to unload it.`), "info");
   await ctx.waitForIdle();
-  await ctx.reload();
+  await reloadAndSay(ctx, said(`${removed} was removed.`), "Run /reload to unload it.");
 }

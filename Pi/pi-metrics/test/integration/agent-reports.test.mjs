@@ -44,6 +44,15 @@ test("an agent's report counts once, whether it comes over the bus, with a tool'
   assert.equal(s.saved(AGENT).length, 1, "nor again after a restart");
 });
 
+test("an agent whose source measures no times, such as one of a Swarm, shows no dashes in their place", async (t) => {
+  const { s, seen } = await sessionWithReply(t);
+  const unmeasured = { timingBasis: "unavailable", elapsedMs: null, ttftMs: null, responseMs: null };
+  s.pi.events.emit(AGENT, seen(unmeasured));
+  assert.equal(s.saved(AGENT).length, 1);
+  assert.doesNotMatch(s.screen.view(), /AGENT|TPS —/);
+  assert.match(await s.details(), /fixture\/worker-1/, "the report still names it");
+});
+
 test("an agent's report belongs to its branch, and one that breaks the contract is counted but never kept", async (t) => {
   const { s, seen } = await sessionWithReply(t);
   const before = s.sm.getLeafId();
@@ -103,39 +112,23 @@ test("a subagent's result keeps its numbers for each of its agents, and the tool
   const result = toolResult({ details, usage });
   await s.emit("tool_execution_update", { toolCallId: "call-1", toolName: "subagent", partialResult: result });
   assert.equal(s.saved(DELEGATION).length, 0, "a partial result is no sum");
-  const stored = s.sm.appendMessage(result);
+  s.sm.appendMessage(result);
   await s.emit("turn_start");
   await s.emit("turn_start");
-  assert.equal(s.saved(DELEGATION).length, 1);
-  assert.deepEqual([s.saved(DELEGATION)[0].results.length, s.saved(DELEGATION)[0].toolResultEntryId], [2, stored]);
-  assert.doesNotMatch(JSON.stringify(s.saved(DELEGATION)), /PRIVATE|ttftMs|responseMs/);
+  assert.equal(s.saved(DELEGATION).length, 0, "Pi already stores this tool's results");
+  assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE|worker-2/);
   assert.match(s.screen.view(), /OUT 80/, "the reply's 40 and the tool's 40");
   const text = await s.details();
   assert.match(text, /breakdown only · usage only, no observed TTFT\/TPS/);
   assert.match(text, /Native totals already include child usage from top-level tool reports/);
-  assert.match(text, /call-1\[2\].*worker-2.*OUT 200/);
+  assert.match(text, /call-1\[2\].*worker-2.*OUT 200.*COST \$0\.2/);
   await s.emit("session_start");
   await s.emit("turn_start");
-  assert.equal(s.saved(DELEGATION).length, 1, "nor saved again after a restart");
+  assert.equal(s.saved(DELEGATION).length, 0);
+  assert.match(await s.details(), /call-1\[2\].*worker-2.*OUT 200/);
   s.sm.resetLeaf();
   await s.emit("session_tree");
   assert.doesNotMatch(await s.details(), /worker-2/);
-});
-
-test("a subagent's numbers that cannot be saved do not cost the request its record", async (t) => {
-  const s = await metricsSession(t);
-  await s.emit("session_start");
-  await s.emit("agent_start");
-  await s.emit("context_with_system", { messages: [] });
-  s.clock.tick(100);
-  await s.delta("text_delta", "fixture");
-  s.clock.tick(1100);
-  await s.finish(reply({ stopReason: "toolUse" }));
-  s.sm.appendMessage(toolResult({ details: subagentDetails() }));
-  s.failSaving((type) => type === DELEGATION);
-  await s.emit("turn_start");
-  assert.deepEqual([s.requests.length, s.requests[0].outputTps, s.requests[0].ttftMs], [1, 40, 100]);
-  assert.equal(s.saved(DELEGATION).length, 0);
 });
 
 test("a subagent that a codemode script ran is counted once, at its final cost, and kept with the session", async (t) => {
@@ -160,11 +153,11 @@ test("a subagent that a codemode script ran is counted once, at its final cost, 
   const result = { content: [], details: subagentDetails() };
   await s.emit("tool_execution_end", { ...nested, result, isError: false });
   await s.emit("tool_execution_end", { ...script, result: { content: [], details: { calls: [] } }, isError: false });
-  assert.match(await s.command(), /\(\+\$0\.2 unattributed child\)/);
+  assert.match(await s.command(), /Other agents \$0\.2 · GRAND \$0\.2/);
   const saved = s.saved(CHILD);
   assert.deepEqual([saved.length, saved[0].children[0].status], [1, "complete"], "Pi keeps no nested results");
   await s.emit("session_tree");
-  assert.match(await s.command(), /\(\+\$0\.2 unattributed child\)/);
+  assert.match(await s.command(), /Other agents \$0\.2 · GRAND \$0\.2/);
 });
 
 test("other extensions learn which reports are understood, when the session starts and whenever they ask", async (t) => {

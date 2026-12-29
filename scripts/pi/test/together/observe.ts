@@ -1,5 +1,5 @@
 import { appendFileSync } from "node:fs";
-import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
+import { InteractiveMode, UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import { Editor, Image, TuiAltScreen } from "@earendil-works/pi-tui";
 
 // An extra run with the actual Pi API. Observe registration *before* Pi can discard a duplicate name.
@@ -7,6 +7,9 @@ export default async function observe(pi) {
   const record = (owner, kind, name) => appendFileSync("claims.jsonl", JSON.stringify({ owner, kind, name }) + "\n");
   const hooks = () => [
     Editor.prototype.handlePaste,
+    Editor.prototype.setText,
+    Editor.prototype.addToHistory,
+    InteractiveMode.prototype.renderSessionEntries,
     Image.prototype.handleMouse,
     UserMessageComponent.prototype.rebuild,
     TuiAltScreen.prototype.handleSelectionMouseEvent,

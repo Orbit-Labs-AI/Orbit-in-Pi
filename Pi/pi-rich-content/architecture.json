@@ -24,9 +24,6 @@
     ],
     "src/settings.ts": [
       "src/identity.ts"
-    ],
-    "src/messages": [
-      "src/files"
     ]
   }
 }

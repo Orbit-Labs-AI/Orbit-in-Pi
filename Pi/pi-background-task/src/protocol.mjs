@@ -9,6 +9,7 @@ import { existsSync, linkSync, renameSync, rmSync, writeFileSync } from "node:fs
 
 export const SCHEMA_VERSION = 1;
 export const MAX_RECORD_BYTES = 1024 * 1024;
+export const MAX_LOG_BYTES = 50 * 1024 * 1024;
 
 export const FILES = Object.freeze({
   meta: "meta.json",
@@ -17,6 +18,9 @@ export const FILES = Object.freeze({
   gate: "start.signal",
   stop: "cancel.json",
 });
+
+/** Is there as soon as the last of the output is in the log. */
+export const endMark = (/** @type {string} */ log) => `${log}.done`;
 
 /** How long the runner waits: for Pi at its gate, between looks at its owner, for Pi at a timeout, for a stopped group. */
 export const RUNNER_LIMITS = Object.freeze({

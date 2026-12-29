@@ -14,7 +14,7 @@ test("the tarball holds the plugin, the command line program and the module for 
   const files = npmPack(PLUGIN).files.map(({ path }) => path);
   const documents = ["README", "CHANGELOG"].flatMap((name) => [`${name}.md`, `${name}.zh-CN.md`]);
   const programs = ["index.ts", "pi_notify.py", "shared/notification.js", "shared/package.json"];
-  const besides = files.filter((path) => !/^(?:src|assets)\//.test(path));
+  const besides = files.filter((path) => !/^(?:assets|dist)\//.test(path));
   assert.deepEqual(besides.toSorted(), ["LICENSE", "package.json", ...documents, ...programs].toSorted());
 });
 

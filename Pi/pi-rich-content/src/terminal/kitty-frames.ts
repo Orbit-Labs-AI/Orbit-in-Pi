@@ -1,8 +1,9 @@
 import { imagesIn, LOSES_IMAGES, PLACEHOLDER } from "./kitty-wire.ts";
 
-export type TerminalWriter = { write(text: string): void };
+export type TerminalWriter = { write(text: string): void; drainInput?(maxMs?: number, idleMs?: number): Promise<void> };
 interface Observer {
   cleared(): void;
+  draining?(): number | undefined;
   drawing?(ids: ReadonlySet<number>): void;
   pixels?(): number;
 }
@@ -15,6 +16,7 @@ class FrameWriter {
   readonly #observers = new Set<Observer>();
   readonly #original: TerminalWriter["write"];
   readonly #observed: TerminalWriter["write"];
+  #restoreDrain?: () => void;
 
   constructor(terminal: TerminalWriter) {
     this.#terminal = terminal;
@@ -39,8 +41,37 @@ class FrameWriter {
     }
   }
 
+  /** A docked viewer hears the host's clears and visible image IDs, not the bytes Pi writes around them. */
+  shown(lines?: readonly string[]): void {
+    if (!lines) {
+      for (const observer of this.#observers) observer.cleared();
+    } else if ([...this.#observers].some((observer) => observer.drawing)) {
+      const ids = imagesIn(lines.join(""));
+      for (const observer of this.#observers) observer.drawing?.(ids);
+    }
+  }
+
+  /** Stop asking for receipts before Pi drains input. A file transfer may outlast Pi's usual 50 ms of silence. */
+  #watchDrain(): void {
+    const terminal = this.#terminal;
+    const drain = terminal.drainInput;
+    if (!drain || this.#restoreDrain) return;
+    const watch = (max?: number, idle?: number) => {
+      for (const observer of this.#observers) {
+        const wait = observer.draining?.();
+        if (wait) idle = Math.max(idle ?? 0, wait);
+      }
+      return drain.call(terminal, max, idle);
+    };
+    terminal.drainInput = watch;
+    this.#restoreDrain = () => {
+      if (terminal.drainInput === watch) terminal.drainInput = drain;
+    };
+  }
+
   listen(observer: Observer) {
     this.#observers.add(observer);
+    if (observer.draining) this.#watchDrain();
     return {
       write: this.#original.bind(this.#terminal),
       otherPixels: () => {
@@ -50,11 +81,16 @@ class FrameWriter {
       },
       dispose: () => {
         if (!this.#observers.delete(observer) || this.#observers.size) return;
+        this.#restoreDrain?.();
         if (this.installed) this.#terminal.write = this.#original;
         if (frames.get(this.#terminal) === this) frames.delete(this.#terminal);
       },
     };
   }
+}
+
+export function drawnInDock(terminal: TerminalWriter, lines?: readonly string[]): void {
+  frames.get(terminal)?.shown(lines);
 }
 
 export function observeFrames(terminal: TerminalWriter, observer: Observer) {

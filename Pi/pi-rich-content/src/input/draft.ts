@@ -1,12 +1,13 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { Markdown, TUI } from "@earendil-works/pi-tui";
+import { confirmChange } from "../kit/lifecycle/interaction.ts";
 import { DraftImages } from "../pictures/draft-images.ts";
 import { parseDraft, isPromptDraft, imageName } from "../pictures/references.ts";
 import type { Drawing } from "./rows.ts";
 
 type Tui = typeof import("@earendil-works/pi-tui");
 interface DraftOptions {
-  ui: Pick<ExtensionUIContext, "getEditorText" | "confirm" | "theme">;
+  ui: ExtensionUIContext;
   host: TUI;
   cwd: string;
   enabled(): boolean;
@@ -123,7 +124,8 @@ class DraftPreview {
     if (this.#disposed || !options.enabled() || !options.showImages()) return;
     this.sync();
     await this.#images.approve(async (names, signal) => {
-      const accepted = await options.ui.confirm(
+      const accepted = await confirmChange(
+        { mode: "tui", ui: options.ui },
         "Allow local draft image previews?",
         names.join("\n") +
           "\n\nRead only these exact files for this draft. Nothing is uploaded or added to the model request by this preview. Removing the reference revokes permission.",

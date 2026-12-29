@@ -22,9 +22,9 @@ pi install npm:@orbit-labs-ai/translator
 
 ### Pi
 
-执行上面的命令，再在 Pi 里运行 `/reload` 和 `/translator status`。需要 macOS 或 Linux、Node.js 22.19 或更高版本，以及已配置可用模型的 Pi。使用符号链接安装时，Pi 至少要达到 1.7.0。Orbit in Pi 整包已包含 Translator，请勿重复加载。
+执行上面的命令，再在 Pi 里运行 `/reload` 和 `/translator status`。需要 macOS 或 Linux、Node.js 22.19 或更高版本，以及已配置可用模型的 Pi 1.8.0 或更高版本。Orbit in Pi 整合包已包含 Translator，请勿重复加载。
 
-如果你用的是 `0.7.5`，Pi 不会把版本号更小的包列为更新。请先运行 `pi remove npm:@orbit-labs-ai/translator`，再执行上面的安装命令并重新加载。保留原有设置和历史记录。后续可用 `pi update npm:@orbit-labs-ai/translator` 更新。
+更新时，在终端运行 `pi update npm:@orbit-labs-ai/translator`，再在每个已打开的 Pi 窗口里运行 `/reload`，设置和历史记录保持不变。如果 Translator 是随 Orbit in Pi 安装的，请更新整合包：`pi update npm:@orbit-labs-ai/orbit-in-pi`。Pi 会跳过锁定了版本的包。这时改用 `pi install npm:@orbit-labs-ai/translator@VERSION`，把 `VERSION` 换成新版本号（整合包用 `orbit-in-pi`，装在项目里时加上 `--local`）。
 
 ### Claude Code
 
@@ -35,7 +35,7 @@ npm install -g @orbit-labs-ai/translator@latest
 translator install --agent claude
 ```
 
-重启 Claude Code，运行 `/translator status`。这样会安装 Claude 插件和终端命令，不会在 Pi 里重复注册。如果已经通过 npm 全局安装，只需执行第一行重新安装，再重启。源码安装、自定义目录和旧数据迁移见[其他安装方式](./docs/installation.md)（英文）。
+重启 Claude Code，运行 `/translator status`。这样会安装 Claude 插件和终端命令，不会在 Pi 里重复注册。更新时，再执行一次第一行命令，然后重启。源码安装、自定义目录和旧数据迁移见[其他安装方式](./docs/installation.md)（英文）。
 
 ## 使用
 
@@ -48,9 +48,9 @@ translator install --agent claude
   <img alt="左边是你的屏幕，右边是主模型读到的内容。两边都有英文问题和英文回答，Translator 的两张中文卡片只在你的屏幕上。" src="./assets/conversation.zh-CN.light.svg" width="840">
 </picture>
 
-点击 Pi 全屏模式下编辑器下方的三个开关，或 Claude Code 输入框上方的三个开关。在 Claude Code 里也可以依次按 Ctrl+X、Tab、Enter。在 Pi 里按 Ctrl+O 展开翻译卡片。
+可以点全屏 Pi 输入框下方的三个开关，或 Claude Code 输入框上方的三个开关。在 Claude Code 里也可以依次按 Ctrl+X、Tab、Enter。在 Pi 里按 Ctrl+O 展开翻译卡片。
 
-要取消翻译，在 Pi 里按 `⌃⌥C`（macOS）或 `Ctrl+Alt+C`（其他平台）。在 Claude Code 里选择 **Cancel translation**，或在设置面板里按 `4`。取消输入翻译会阻止问题进入主对话，但翻译服务商可能已经收到文本并计费，本地也可能已留下记录。取消输出翻译后，原回答照常保留。两种操作都不改变开关状态。
+要取消翻译，在 Pi 里按 `⌃⇧K`（macOS）或 `Ctrl+Alt+C`（其他平台）。在 Claude Code 里选择 **Cancel translation**，或在设置面板里按 `4`。取消输入翻译会阻止问题进入主对话，但翻译服务商可能已经收到文本并计费，本地也可能已留下记录。取消输出翻译后，原回答照常保留。两种操作都不改变开关状态。
 
 ## 命令与设置
 
@@ -58,13 +58,13 @@ translator install --agent claude
 
 | 命令 | Pi 快捷键（macOS · 其他平台） | 作用 |
 | --- | --- | --- |
-| `/translator input` | `⌃⌥T · Ctrl+Alt+T` | 把中文问题翻成英文再发送。关闭时直接发送原文。 |
-| `/translator instruction` | `⌃⌥L · Ctrl+Alt+L` | 只在翻译过的问题后面加一句话，请主模型用英文推理、用简体中文回答。 |
-| `/translator output` | `⌃⌥Y · Ctrl+Alt+Y` | 把完整的英文回答翻成中文供你阅读，关闭 Input 后仍可使用。 |
+| `/translator input` | `⌃⇧N · Ctrl+Alt+T` | 把中文问题翻成英文再发送。关闭时直接发送原文。 |
+| `/translator instruction` | `⌃⇧L · Ctrl+Alt+L` | 只在翻译过的问题后面加一句话，请主模型用英文推理、用简体中文回答。 |
+| `/translator output` | `⌃⇧Y · Ctrl+Alt+Y` | 把完整的英文回答翻成中文供你阅读，关闭 Input 后仍可使用。 |
 | `/translator model follow` | — | 跟随会话模型。可把 `follow` 换成 Pi 的 `provider/model`，或 Claude 的模型别名或完整 ID。 |
 | `/translator thinking medium` | — | 翻译时可选 `low`、`medium`、`high`、`xhigh` 或 `max`。Pi 会按模型支持的档位调整。 |
 | `/translator status`、`/translator help` | — | 查看当前设置或命令帮助。 |
-| `/translator usage` | — | 在 Pi 里单独查看翻译的 token 用量和费用，不计入主对话的统计。 |
+| `/translator usage` | — | 分类查看已计入 Pi 总量的翻译 token 用量和费用。 |
 
 ### 新会话的默认值
 
@@ -76,14 +76,25 @@ translator install --agent claude
 | `appendLanguageInstruction` | `false` | 给新翻译或复用译文的问题追加语言要求。 |
 | `outputEnabled` | `false` | 显示回答的中文译文。 |
 | `cacheEnabled` | `true` | 复用完全相同的输入译文。关闭不会删除旧记录。 |
-| `provider` | `null` | Pi 提供商。与 `model` 一同设置或清空。 |
+| `provider` | `null` | Pi 中的服务商。与 `model` 一同设置或清空。 |
 | `model` | `null` | Pi 翻译模型。两项均为 null 时跟随当前会话，在 Pi 外则用 Pi 的默认模型。 |
 | `claudeBackend` | `native` | 直接用 Claude Code 翻译，或填 `pi` 另起 Pi 进程翻译。 |
 | `claudeModel` | `null` | Claude 原生模型别名或 ID。为 null 时跟随当前会话。 |
 | `thinkingLevel` | `medium` | 翻译的思考强度，与主对话无关。 |
-| `timeoutMs` | `null` | 默认不限时；也可指定每次请求的时限，范围为 1 至 120000 毫秒。 |
+| `timeoutMs` | `null` | 默认不限时；也可将每次尝试的时限设为 1 至 120000 毫秒。 |
 
 安装了全局命令后，运行 `translator --host pi output on` 可更改 Pi 的默认值。运行 `translator --host pi output inherit` 恢复沿用通用设置。这些命令都不会调用模型。
+
+### Pi 快捷键
+
+在配置文件顶层添加 `keys`，例如 `{"keys":{"input":"ctrl+shift+j","output":"none"}}`，然后运行 `/reload`。`none` 停用该快捷键。macOS 上无需把 Option 键设置为 Alt。如果终端将 Ctrl+Shift 和 Ctrl 发送为同一个按键，请改用终端能区分的组合键、开关或 `/translator` 命令。
+
+| 键 | 默认值 | 作用 |
+| --- | --- | --- |
+| `keys.input` | `⌃⇧N · Ctrl+Alt+T` | 切换 Input。 |
+| `keys.instruction` | `⌃⇧L · Ctrl+Alt+L` | 切换 Instruction。 |
+| `keys.output` | `⌃⇧Y · Ctrl+Alt+Y` | 切换 Output。 |
+| `keys.cancel` | `⌃⇧K · Ctrl+Alt+C` | 取消等待中的翻译。 |
 
 ## 工作原理
 
@@ -94,11 +105,11 @@ Translator 先在本地检查文字。纯英文问题，或只有代码里含中
   <img alt="四个步骤：你输入带有 src/parser.ts 的中文；翻译请求里换成占位符 __PT_f7a1b02c_0__；占位符原样返回；主模型收到带文件名的英文。" src="./assets/literals.zh-CN.light.svg" width="840">
 </picture>
 
-需要原样保留的文字请用反引号括起来。Translator 把识别出的代码、路径和链接替换为占位符，确认每个占位符都恰好返回一次后再还原。输入翻译失败时，问题会被拦下，不会悄悄发送原文。输出翻译失败不影响原回答。
+粘贴的代码、日志等不含中文正文的行不会发给翻译模型。连续多行只用一个占位符。行内需要原样保留的文字请用反引号括起来。Translator 把识别出的代码、路径和链接替换为占位符，确认每个占位符都恰好返回一次后再还原。输入翻译失败时，问题会被拦下，不会悄悄发送原文。输出翻译失败不影响原回答。
 
 ## 文件、网络与隐私
 
-翻译请求会发给所选模型的提供商，可能产生额外费用。**仅供显示**指的是译文不会进入主模型的上下文，不代表离线翻译。不要依靠占位符隐藏机密信息。
+翻译请求会发给所选模型的服务商，可能产生额外费用。**仅供显示**指的是译文不会进入主模型的上下文，不代表离线翻译。不要依靠占位符隐藏机密信息。
 
 | 位置 | 以明文保存的内容 |
 | --- | --- |
@@ -111,13 +122,13 @@ Translator 先在本地检查文字。纯英文问题，或只有代码里含中
 ## 限制
 
 - 语言判断可能出错。有歧义的名称和必须照抄的界面文字请用反引号括起来。即使翻译完整，也可能遗漏细微含义。
-- 长回答可能需要多次请求。Pi 只统计提供商返回的用量，缺少用量不代表免费。
+- 服务商临时出错时，Pi 按 `retry` 设置重试。每次尝试和长回答的每个分段都可能计费。Pi 的页脚和 Pi Metrics 对已上报的用量只计一次。缺少用量数据不代表请求免费。
 - 命令、工具和子代理消息经过的钩子不同。具体支持范围见 [Pi](./pi/README.zh-CN.md)、[Claude Code](./claude-code/README.zh-CN.md) 和[架构说明](./docs/architecture.md)（英文）。
 - `TRANSLATOR_DISABLE=1` 强制关闭 Input，不影响 Output。如果自动运行的 Pi 进程不需要任何 Translator 钩子或记录，请用 `TRANSLATOR_PI_BYPASS=1`。
 
 ## 卸载
 
-单独安装的 Pi 插件可用 `pi remove npm:@orbit-labs-ai/translator` 移除，再运行 `/reload`。如果安装了整包，用 `pi config` 停用这个扩展即可，无需移除其他包。
+单独安装的 Pi 插件可用 `pi remove npm:@orbit-labs-ai/translator` 移除，再运行 `/reload`。如果安装的是 Orbit in Pi 整合包，用 `pi config` 停用这个扩展即可，不要移除整合包。
 
 在 Claude Code 中只移除 `~/.claude/skills/translator` 符号链接，然后重启。执行 `npm uninstall -g @orbit-labs-ai/translator` 前，请先[清理安装链接](./docs/installation.md#removing-a-linked-install)（英文）。如果其他宿主还在用共享文件，请保留它们。
 

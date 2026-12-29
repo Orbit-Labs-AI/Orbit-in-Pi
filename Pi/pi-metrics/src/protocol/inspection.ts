@@ -1,5 +1,4 @@
-import type { CacheStatus } from "../usage/cache-health.ts";
-import type { AgentNode, CodemodeModelUsageTokens, CodemodeSpanSummary, TurnTiming, TurnTokens } from "./snapshot.ts";
+import type { TurnTiming, TurnTokens } from "./snapshot.ts";
 
 export interface InspectorSection {
   kind:
@@ -34,55 +33,32 @@ export interface TurnInspection extends TurnTiming {
 }
 
 export interface ContextBlockInspection {
-  blockId: string;
-  categoryKey: string;
-  title: string;
-  badge: string;
-  tokens: number;
-  rawChars: number;
-  isHarness: boolean;
-  isEphemeral: boolean;
-  cacheStatus: CacheStatus;
   content: string;
   sourcePath: string | null;
 }
 
+/** The texts of a script or of one of its calls; the snapshot has the rest. */
 export interface CodemodeInspection {
-  callId: string;
-  spanId: string | null;
-  title: string;
-  status: string;
-  wallMs: number;
-  totalWorkMs: number;
-  peakConcurrency: number;
   scriptCode: string | null;
-  span: CodemodeSpanSummary | null;
   argsText: string | null;
   resultPreview: string | null;
   error: string | null;
-  modelUsageTokens: CodemodeModelUsageTokens | null;
-  costUsd: number | null;
 }
 
 export interface AgentRequestView {
-  requestId: string;
   provider: string | null;
   model: string | null;
   state: string;
   stopReason: string | null;
   ttftMs: number | null;
-  responseMs: number | null;
   effTps: number | null;
   input: number | null;
   output: number | null;
-  reasoning: number | null;
   cacheRead: number | null;
-  cacheWrite: number | null;
   costUsd: number | null;
   equivalentCost?: number;
 }
 
 export interface AgentInspection {
-  node: AgentNode;
   requests: AgentRequestView[];
 }

@@ -1,10 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { loadConfig, translateOutput } from "../shared/core.mjs";
 import { TOOL } from "../shared/features.mjs";
-import { needsTranslation } from "../shared/literals.mjs";
-import { showPreview } from "./card.mjs";
-import { translationRequest } from "./model.mjs";
-import { createTraceWriter } from "./trace.mjs";
+import { analyzeOutput } from "../shared/literals.mjs";
+import { sentence, showPreview } from "./card.mjs";
+import { createJob } from "./job.mjs";
+import { createScope } from "./scope.mjs";
 
 export const OUTPUT_ENTRY_TYPE = "output-translation";
 
@@ -40,13 +39,12 @@ export function waitForOutputDisplay(done, ctx) {
   });
 }
 
-export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined, "pi"), usage } = {}) {
-  let disposed = false,
-    generation = 0,
-    pending = 0,
-    warned = false;
+export function createOutputHandler(
+  pi,
+  { getConfig = () => loadConfig(undefined, "pi"), calls, cancelKey, scope = createScope() } = {},
+) {
+  let warned = false;
   const active = new Map();
-  const claims = new Set();
   const handler = async (event, ctx) => {
     const message = event.message;
     // An answer cut at the token limit ('length') is the answer the person sees.
@@ -57,55 +55,39 @@ export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined
       message.content.some((p) => p.type === "toolCall")
     )
       return;
+    let config;
+    try {
+      config = getConfig(ctx);
+    } catch (error) {
+      // Bad config need not create a card after every answer when Output may be off.
+      if (!warned) {
+        warned = true;
+        try {
+          if (ctx.hasUI) ctx.ui.notify(`${TOOL}: ${error.message}`, "warning");
+          else process.stderr.write(`[${TOOL}] ${error.message}\n`);
+        } catch {
+          /* No UI. */
+        }
+      }
+      return;
+    }
+    if (!config.outputEnabled) return;
+    if (!event.subagent && handler.ownedByParent?.(ctx)) return;
     const original = message.content
       .filter((p) => p.type === "text")
       .map((p) => p.text)
       .join("\n");
-    if (!needsTranslation(original, { output: true }) || (!event.subagent && handler.ownedByParent?.(ctx))) return;
-    const owner = generation;
+    const analysis = analyzeOutput(original);
+    if (!analysis) return;
     const subagent = event.subagent;
     const matches = (data) =>
       subagent
         ? data?.subagent?.toolCallId === subagent.toolCallId && data.subagent.index === subagent.index
         : !data?.subagent && data?.messageEntryId === event.messageEntryId;
-    let manager,
-      sessionId,
-      controller,
-      claim,
-      started = false,
-      config,
-      hasUI,
-      tui;
-    let writer, trace;
-    const names = {};
-    const assertCurrent = () => {
-      if (
-        disposed ||
-        owner !== generation ||
-        !manager ||
-        ctx.sessionManager !== manager ||
-        manager.getSessionId() !== sessionId
-      ) {
-        throw new Error("Session changed while translating output");
-      }
-    };
+    let owner, hasUI, tui;
     const save = (outcome) => {
-      assertCurrent();
-      if (!trace) {
-        writer = createTraceWriter(manager, "output");
-        trace = {
-          schemaVersion: 1,
-          direction: "output",
-          requestId: randomUUID(),
-          receivedAt: new Date().toISOString(),
-          original,
-          ...(subagent ? { subagent } : { messageEntryId: event.messageEntryId }),
-          traceFile: writer.path,
-        };
-        writer.append({ ...trace, status: "started" });
-      }
-      if (!outcome) return;
-      const branch = manager.getBranch?.() || [],
+      owner.assertCurrent();
+      const branch = owner.manager.getBranch?.() || [],
         at = branch.findIndex((e) =>
           subagent
             ? e.type === "message" &&
@@ -114,90 +96,69 @@ export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined
             : e.id === event.messageEntryId,
         );
       const late = at >= 0 && branch.slice(at + 1).some((e) => e.type === "message");
-      const data = {
-        ...trace,
+      const data = record.save({
         ...outcome,
-        model: names.model,
-        ...(names.fallbackFrom && { fallbackFrom: names.fallbackFrom }),
-        thinkingLevel: names.thinkingLevel,
         ...(late && { answerStart: original.trim().split("\n")[0].slice(0, 80) }),
-        completedAt: new Date().toISOString(),
-      };
-      writer.append(data);
+      });
       pi.appendEntry(OUTPUT_ENTRY_TYPE, data); // NEVER sendMessage or replace the assistant's message
       showPreview(data, ctx);
     };
     try {
-      manager = ctx.sessionManager;
-      sessionId = manager.getSessionId();
+      owner = scope.capture(ctx);
+      const { manager } = owner;
       hasUI = ctx.hasUI;
       tui = hasUI && ctx.mode === "tui";
-      assertCurrent();
+      owner.assertCurrent();
       if (
         (manager.getBranch?.() || []).some(
           (e) => e.type === "custom" && e.customType === OUTPUT_ENTRY_TYPE && matches(e.data),
         )
       )
         return;
-      if (
-        [...claims].some(
-          (item) => item.owner === owner && item.manager === manager && item.sessionId === sessionId && matches(item),
-        )
-      )
-        return;
+      if ([...active.keys()].some((job) => job.owner.current(ctx) && matches(job))) return;
     } catch {
       return;
     } // An invalidated context: never touch a replacement session.
-    try {
-      config = getConfig(ctx);
-    } catch (error) {
-      // Bad config need not create a card after every answer when Output may be off.
-      if (!warned) {
-        warned = true;
-        try {
-          if (hasUI) ctx.ui.notify(`${TOOL}: ${error.message}`, "warning");
-          else process.stderr.write(`[${TOOL}] ${error.message}\n`);
-        } catch {
-          /* No UI. */
-        }
-      }
-      return;
-    }
-    controller = new AbortController();
-    claim = { owner, manager, sessionId, subagent, messageEntryId: event.messageEntryId };
-    claims.add(claim);
-    active.set(controller, (why) => {
+    // An ordinary turn abort does not invalidate a completed answer.
+    const job = createJob(owner, event.signal);
+    job.subagent = subagent;
+    job.messageEntryId = event.messageEntryId;
+    const { signal } = job;
+    const { assertCurrent } = owner;
+    const show = () => {
+      if (!hasUI) return;
+      const status = [...active.keys()].findLast((item) => item.status)?.status;
+      ctx.ui.setStatus(OUTPUT_ENTRY_TYPE, status);
+    };
+    const record = job.translation(
+      calls,
+      subagent ? "subagent" : "output",
+      {
+        direction: "output",
+        original,
+        ...(subagent ? { subagent } : { messageEntryId: event.messageEntryId }),
+      },
+      (retry) => {
+        job.status = `${TOOL} · Output: ${retry ?? "translating to Chinese…"}${tui && cancelKey ? ` (${cancelKey} to cancel)` : ""}`;
+        show();
+      },
+    );
+    active.set(job, (why) => {
       try {
-        if (trace)
+        if (record.recorded)
           save({ status: "cancelled", error: `Output translation stopped by ${why}. Original answer retained.` });
       } catch {
         /* Never block the change. */
       }
     });
-    // An ordinary turn abort does not invalidate a completed answer.
-    const signal = AbortSignal.any([controller.signal, event.signal].filter(Boolean));
-    const ask = translationRequest(ctx, names, {
-      assertCurrent,
-      usage,
-      direction: subagent ? "subagent" : "output",
-      onRequest: () => {
-        if (!started) pending++;
-        started = true;
-        if (ctx.hasUI)
-          ctx.ui.setStatus(
-            OUTPUT_ENTRY_TYPE,
-            `${TOOL} · Output: translating to Chinese…${tui ? " (Ctrl+Alt+C to cancel)" : ""}`,
-          );
-      },
-    });
     const done = (async () => {
       try {
         let result = await translateOutput(original, {
+          analysis,
           config,
           signal,
-          onStart: () => save(),
-          complete: ask(false),
-          fallback: ask(true),
+          onStart: record.start,
+          ...record.completion,
         });
         assertCurrent();
         if (signal.aborted) result = { status: "cancelled", error: "translation cancelled" };
@@ -207,7 +168,7 @@ export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined
             ? { status: "translated", translated: result.text, usage: result.usage }
             : {
                 status: result.status,
-                error: `Output translation unavailable: ${result.error}. Original answer retained.`,
+                error: `Output translation unavailable: ${sentence(result.error)} Original answer retained.`,
               },
         );
       } catch {
@@ -225,12 +186,11 @@ export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined
           /* Invalidated context getters must not escape. */
         }
       } finally {
-        active.delete(controller);
-        claims.delete(claim);
-        if (started && --pending === 0) {
+        active.delete(job);
+        if (job.status) {
           try {
             assertCurrent();
-            if (ctx.hasUI) ctx.ui.setStatus(OUTPUT_ENTRY_TYPE, undefined);
+            show();
           } catch {
             /* Never clear a replacement session's status. */
           }
@@ -244,17 +204,14 @@ export function createOutputHandler(pi, { getConfig = () => loadConfig(undefined
     handler({ outcome: "completed", message, subagent: subject, signal }, ctx);
   handler.cancel = () => {
     const count = active.size;
-    for (const controller of active.keys()) controller.abort(new Error("Output translation cancelled"));
+    for (const { controller } of active.keys()) controller.abort(new Error("Output translation cancelled"));
     return count;
   };
-  handler.invalidate = (why = "navigation or a session change") => {
-    for (const stopped of active.values()) stopped(why);
-    generation++;
-    handler.cancel();
-  };
-  handler.dispose = () => {
-    handler.invalidate("a reload or shutdown");
-    disposed = true;
-  };
+  scope.onLeave((_ctx, ending) => {
+    for (const stopped of active.values()) stopped(ending ? "a reload or shutdown" : "navigation or a session change");
+    active.clear();
+  });
+  handler.invalidate = scope.move;
+  handler.dispose = scope.dispose;
   return handler;
 }

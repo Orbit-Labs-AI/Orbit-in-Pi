@@ -12,7 +12,7 @@ const STRIP = Symbol.for("orbit.rex.side-strip.v1");
 const task = (id, name = id.slice(-1)) => ({ taskId: id, name });
 
 /** Task panes in a Rex session of their own; `load` is what another load of the extension sees after a /reload. */
-function inRex(t, { attach } = {}) {
+function inRex(t, { attach, saved } = {}) {
   const forget = () => {
     delete globalThis[PANES];
     delete globalThis[STRIP];
@@ -22,9 +22,16 @@ function inRex(t, { attach } = {}) {
   const rex = new FakeRex();
   const client = new RexClient({ exec: rex.exec(), block: rex.self });
   const warnings = [];
-  const program = async ({ name }) => ({ label: name, command: ["tmux", "attach-session"] });
-  const load = () => new TaskPanes(client, { attach: attach ?? program, warn: (message) => warnings.push(message) });
-  return { rex, client, warnings, load, panes: load() };
+  const changes = [];
+  const program = async ({ name }) => ({ label: name, command: ["/bin/tmux", "attach-session"] });
+  const load = () =>
+    new TaskPanes(client, {
+      attach: attach ?? program,
+      saved,
+      changed: () => changes.push(rex.picture),
+      warn: (message) => warnings.push(message),
+    });
+  return { rex, client, warnings, changes, load, panes: load() };
 }
 
 test("each task gets one pane, and they stack beside Pi in the order the tasks started", async (t) => {
@@ -43,6 +50,19 @@ test("a task pane joins the panes other packages opened beside Pi", async (t) =>
   assert.equal(rex.picture, "pi | (metrics / a)");
   assert.equal(await panes.closeAll(), 1);
   assert.equal(rex.picture, "pi | metrics", "only its own panes close");
+});
+
+test("clicks queue behind an automatic opening, and a missing pane opens again on the first click", async (t) => {
+  const { rex, panes, load, changes } = inRex(t);
+  const job = task(TASK_A);
+  await Promise.all([panes.open(job), panes.toggle(job)]);
+  assert.deepEqual(changes, ["pi | a", "pi"]);
+  assert.equal(rex.picture, "pi");
+  await panes.toggle(job);
+  rex.drop(rex.panes[0]);
+  await load().toggle(job);
+  assert.equal(rex.picture, "pi | a");
+  assert.equal(rex.state.focused, FakeRex.PI);
 });
 
 test("a pane the user closed is forgotten, so the task can get one again", async (t) => {
@@ -64,14 +84,17 @@ test("after a /reload the panes from before are still known", async (t) => {
   assert.deepEqual([await reloaded.closeAll(), rex.picture], [2, "pi"]);
 });
 
-test("at most eight panes open; the ninth says how to stop them", async (t) => {
+test("at most eight panes open, and a click on the ninth requests the panel without an alarm", async (t) => {
   const { rex, panes, warnings } = inRex(t);
   const nine = Array.from({ length: 9 }, (_, n) => task(taskId(n)));
   assert.equal(await panes.openAll(nine), 8);
   assert.equal(rex.panes.length, 8);
-  assert.deepEqual(warnings, [
-    "Task panes: 8 task panes are open; close some, or turn automatic panes off with /bg panes off",
-  ]);
+  assert.deepEqual(warnings, []);
+  assert.equal(await panes.toggle(nine.at(-1)), false);
+  assert.equal(await panes.toggle(nine[0]), true);
+  assert.equal(await panes.toggle(nine.at(-1)), true);
+  assert.equal(rex.panes.length, 8);
+  assert.deepEqual(warnings, []);
 });
 
 test("a task that ended meanwhile gets no pane, and a failure is told without holding up the next pane", async (t) => {
@@ -86,6 +109,27 @@ test("a task that ended meanwhile gets no pane, and a failure is told without ho
   const opened = [TASK_A, TASK_B, taskId("c")].map((id) => panes.open(task(id)));
   assert.deepEqual(await Promise.all(opened), [false, false, true]);
   assert.deepEqual([warnings, rex.picture], [["Task panes: rex went away"], "pi | ok"]);
+});
+
+test("an unreadable task record does not strand this shell or the next one", async (t) => {
+  const closed = [];
+  const saved = {
+    leftovers: async () => [
+      { key: TASK_A, block: "a" },
+      { key: TASK_B, block: "b" },
+    ],
+    discard: async (_rex, block) => closed.push(block),
+  };
+  const { panes, warnings } = inRex(t, { saved });
+  await panes.restore(
+    async (id) => {
+      if (id === TASK_A) throw new Error("unreadable");
+      return undefined;
+    },
+    () => true,
+  );
+  assert.deepEqual(closed, ["a", "b"]);
+  assert.deepEqual(warnings, ["Task panes: unreadable"]);
 });
 
 test("a tmux that hangs holds up no pane of another package", async (t) => {
@@ -108,6 +152,11 @@ test("a queue that an earlier load left with a failure does not block the panes"
 });
 
 test("a pane's label is the task's name on one short line", () => {
-  assert.equal(paneLabel(task(TASK_A, "x".repeat(80))), `bg: ${"x".repeat(47)}…`);
+  const long = paneLabel(task(TASK_A, `${"x".repeat(80)}-server`));
+  assert.equal(long.length, 52);
+  assert.match(long, /^bg: x+…x+-server$/);
+  const title = paneLabel(task(TASK_A, `${"a".repeat(46)}🧑‍💻 updates`));
+  assert.ok(title.isWellFormed());
+  assert.doesNotMatch(title.replace("🧑‍💻", ""), /[🧑💻‍]/u);
   assert.equal(paneLabel(task(TASK_A, "")), `bg: ${TASK_A}`);
 });

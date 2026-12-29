@@ -29,10 +29,10 @@
 <text x="58" y="350.9" font-size="14" fill="#48433b"><tspan fill="#48433b">third is explained in </tspan><tspan class="mono" fill="#335c8f">summary.pdf</tspan><tspan fill="#48433b">.</tspan></text>
 <rect x="44.5" y="392.5" width="323" height="39" rx="7.5" fill="#ffffff" stroke="#e3dfd7"/>
 <rect x="52" y="400" width="76.4" height="24" rx="6" fill="#e8f2fe"/>
-<text x="59" y="416.55" font-size="13" class="mono" fill="#335c8f">[PDF #1]</text>
+<text x="59" y="416.55" font-size="13" class="mono" fill="#335c8f">[PDF #3]</text>
 <text x="136" y="416.9" font-size="14" fill="#211e18">Check appendix 2</text>
 <text x="396" y="162.55" font-size="13" class="mono" font-weight="600" fill="#211e18">annual-report.docx</text>
-<text x="794" y="162.38" text-anchor="end" font-size="12.5" fill="#6e685f">‹ 1/2 ›  Reload  Open  Close</text>
+<text x="794" y="162.38" text-anchor="end" font-size="12.5" fill="#6e685f">‹ 1/2 ›  Select  Open  Dock  More  Close</text>
 <rect x="380" y="176" width="427.5" height="242" fill="#f5f2ec"/>
 <path d="M412 418V200q0-6 6-6h352q6 0 6 6V418" fill="#ffffff" stroke="#e3dfd7"/>
 <text x="440" y="227.6" font-size="16" font-weight="600" fill="#211e18">Harbor Coffee: the year in numbers</text>
@@ -66,7 +66,7 @@
 <circle cx="684" cy="361.7" r="3" fill="#8b857a"/>
 <text x="696" y="366.25" font-size="13" fill="#6e685f">South</text>
 <path d="M380 418L807 418" stroke="#e3dfd7" stroke-width="1"/>
-<text x="396" y="437.2" font-size="12" class="mono" fill="#6e685f">harbor/annual-report.docx</text>
+<text x="396" y="437.2" font-size="12" class="mono" fill="#6e685f">~/harbor/annual-report.docx</text>
 <text x="794" y="437.2" text-anchor="end" font-size="12" fill="#6e685f">Esc back to the chat</text>
 <path d="M380 140L380 447" stroke="#c2bdb1" stroke-width="1.5"/>
 <path d="M380 176L807 176" stroke="#e3dfd7" stroke-width="1"/>

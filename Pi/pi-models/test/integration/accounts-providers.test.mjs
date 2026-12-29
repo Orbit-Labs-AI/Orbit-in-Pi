@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { Alias } from "../../src/accounts/alias.ts";
 import { loadBuiltins } from "../../src/accounts/builtins.ts";
 import { CHANNELS, oauth, ORDERED } from "../support/accounts.mjs";
 import { fakeBase, mirrorOf, openAccounts } from "../support/registered.mjs";
@@ -11,6 +13,48 @@ const USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0
 const reply = (provider) => ({ role: "assistant", provider, api: "x", model: "m", content: [], usage: USAGE });
 /** The providers of the assistant's messages in a context. */
 const repliers = ({ messages }) => messages.map(({ provider }) => provider);
+
+test("loading providers retires the private runtime even if extraction fails", async (t) => {
+  const create = ModelRuntime.create.bind(ModelRuntime);
+  let disposed = 0;
+  let broken = false;
+  t.mock.method(ModelRuntime, "create", async (options) => {
+    const runtime = await create(options);
+    const dispose = runtime.dispose.bind(runtime);
+    if (broken)
+      runtime.getProviders = () => {
+        throw new Error("provider failure");
+      };
+    runtime.dispose = async () => {
+      await dispose();
+      await Promise.resolve();
+      disposed++;
+    };
+    return runtime;
+  });
+  const provider = (await loadBuiltins()).get("deepseek");
+  assert.equal(disposed, 1);
+  assert.ok(provider.getModels().every((model) => model.provider === "deepseek"));
+  broken = true;
+  await assert.rejects(loadBuiltins(), /provider failure/);
+  assert.equal(disposed, 2);
+});
+
+test("a request looks up its sibling accounts once and the next request sees newly added accounts", () => {
+  const siblings = ["fakeco-api-1"];
+  let reads = 0;
+  const alias = new Alias("fakeco-api-1", "fakeco", () => {
+    reads++;
+    return siblings;
+  });
+  const history = { messages: ["fakeco-api-1", "fakeco-api-2", "another"].map(reply) };
+  assert.deepEqual(repliers(alias.context(history)), ["fakeco", "fakeco-api-2", "another"]);
+  assert.equal(reads, 1);
+  siblings.push("fakeco-api-2");
+  assert.deepEqual(repliers(alias.context(history)), ["fakeco", "fakeco", "another"]);
+  assert.equal(reads, 2);
+  assert.deepEqual(repliers(history), ["fakeco-api-1", "fakeco-api-2", "another"]);
+});
 
 test("accounts register in list order under their base's name in /login, then the names the user gave built-ins", async (t) => {
   const { log, provider, accounts } = await openAccounts(t, { channels: CHANNELS, labels: LABELS });

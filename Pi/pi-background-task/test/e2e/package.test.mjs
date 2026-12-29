@@ -35,11 +35,11 @@ test(
     await ui.see((view) => !view.includes("Background Tasks"), "the panel closed");
     ui.send("serve");
     await answered(ui);
-    await ui.see(/^1 bg task$/m, "the running server");
+    await ui.see("● server", "the running server");
     ui.send("/bg uninstall");
     await ui.see(/Uninstall Pi Background Task\?[^]*Task records in each project's/);
     ui.key("Enter");
-    await ui.see((view) => !existsSync(data) && !/^1 bg task$/m.test(view), "Pi reloaded without it");
+    await ui.see((view) => !existsSync(data) && !view.includes("● server"), "Pi reloaded without it");
     assert.deepEqual([pi.settings.packages ?? [], servers()], [[], []]);
     assert.equal(tasks()[0].result.status, "cancelled");
     await ui.exit();
@@ -102,9 +102,9 @@ test("a Pi that runs on while its package is replaced keeps working with the rel
   await ui.see("fixture");
   await replace();
   ui.send("serve");
-  await ui.see(/^1 bg task$/m, "a task of the old release");
+  await ui.see("● server", "a task of the old release");
   ui.send("/bg");
-  await ui.see(/Background Tasks[^]*● server/);
+  await ui.see(/Background Tasks[^]*● +server/);
   ui.key("Escape");
   await ui.see((view) => !view.includes("Background Tasks"), "the panel closed");
   await ui.exit();

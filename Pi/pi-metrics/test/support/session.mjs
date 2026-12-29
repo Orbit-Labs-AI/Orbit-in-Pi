@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { recordingContext, recordingPi } from "../../../../scripts/pi/testkit/extension-api.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import metricsExtension from "../../index.ts";
 import { modelRegistry } from "./pricing.mjs";
 
@@ -32,6 +33,7 @@ export const plain = (lines) => stripVTControlCharacters([lines].flat().join("\n
 
 const ANSI = { error: 31, warning: 33 };
 const theme = {
+  bg: (_color, text) => text,
   fg: (color, text) => `\x1b[${ANSI[color] ?? 36}m${text}\x1b[0m`,
   bold: (text) => `\x1b[1m${text}\x1b[22m`,
   getThinkingBorderColor: () => (text) => theme.fg("border", text),
@@ -69,9 +71,9 @@ class Screen {
   footer;
   renders = 0;
   branchListeners = new Set();
-  editors = [];
   /** What an extension shows over Pi. */
   overlay;
+  terminal = { columns: 110, rows: 40 };
   #working = {};
 
   constructor(ui, { tuiMode = "fullscreen", statuses = new Map() }) {
@@ -79,10 +81,6 @@ class Screen {
     this.statuses = statuses;
     Object.assign(ui, {
       theme: { ...theme },
-      editor: async (title, text) => {
-        this.editors.push({ title, text });
-        return "discard this edit";
-      },
       custom: (factory) =>
         new Promise((resolve) => {
           const done = () => {
@@ -90,20 +88,29 @@ class Screen {
             this.overlay = undefined;
             resolve(undefined);
           };
-          this.overlay = factory({ requestRender: () => void this.renders++ }, theme, {}, done);
+          this.overlay = factory(
+            { terminal: this.terminal, requestRender: () => void this.renders++ },
+            theme,
+            { matches: () => false },
+            done,
+          );
         }),
       setWorkingIndicator: (indicator) => void (this.#working.indicator = indicator),
       setWorkingMessage: (message) => void (this.#working.message = message),
       setFooter: (factory) => {
         this.footer?.dispose?.();
-        this.footer = factory?.({ mode: tuiMode, requestRender: () => void this.renders++ }, theme, {
-          onBranchChange: (listener) => {
-            this.branchListeners.add(listener);
-            return () => this.branchListeners.delete(listener);
+        this.footer = factory?.(
+          { mode: tuiMode, terminal: this.terminal, requestRender: () => void this.renders++ },
+          theme,
+          {
+            onBranchChange: (listener) => {
+              this.branchListeners.add(listener);
+              return () => this.branchListeners.delete(listener);
+            },
+            getGitBranch: () => "feature/test",
+            getExtensionStatuses: () => this.statuses,
           },
-          getGitBranch: () => "feature/test",
-          getExtensionStatuses: () => this.statuses,
-        });
+        );
       },
     });
   }
@@ -147,7 +154,7 @@ export async function metricsSession(t, options = {}) {
     ...options.pi,
   });
   const mode = options.mode ?? "tui";
-  const { ctx, record } = recordingContext(sm.getCwd(), {
+  const { ctx, record, expire } = recordingContext(sm.getCwd(), {
     mode,
     hasUI: mode === "tui" || mode === "rpc",
     signal: options.signal,
@@ -175,6 +182,7 @@ export async function metricsSession(t, options = {}) {
     ...host,
     sm,
     ctx,
+    expire,
     clock,
     screen,
     notices: record.notices,
@@ -183,7 +191,7 @@ export async function metricsSession(t, options = {}) {
     saved,
     bus,
     get requests() {
-      return saved("orbit.pi-metrics.v2");
+      return saved("orbit.pi-metrics.v3");
     },
     failSaving: (when) => void (failSaving = typeof when === "function" ? when : () => when),
     /** Types `/metrics <args>`; returns what the user was told last. */
@@ -193,8 +201,15 @@ export async function metricsSession(t, options = {}) {
     },
     /** The text `/metrics details` opens. */
     async details() {
-      await session.command("details");
-      return screen.editors.at(-1).text;
+      const done = session.command("details");
+      const panel = await until(() => screen.overlay, "the details reader");
+      const size = screen.terminal.rows;
+      screen.terminal.rows = 500;
+      const text = plain(panel.render(480)).replace(/ +/g, " ");
+      screen.terminal.rows = size;
+      panel.handleInput("\x1b");
+      await done;
+      return text;
     },
     /** A piece of the reply; `counted` is what its provider said of the usage so far. */
     delta: (type, delta, counted) =>
@@ -215,9 +230,9 @@ export async function metricsSession(t, options = {}) {
       sm.appendMessage({ role: "user", content: "a prompt that is not copied", timestamp: 1 });
       await emit("context_with_system", { messages: [{ role: "user", content: "a prompt that is not copied" }] });
       clock.tick(start + 700);
-      await session.delta("thinking_delta", "abcd");
+      await session.delta("thinking_delta", "a");
       clock.tick(start + 1000);
-      await session.delta("toolcall_delta", '{"x":1}');
+      await session.delta("toolcall_delta", "[1, 2]");
       clock.tick(start + 1400);
       const id = await session.finish(message);
       clock.tick(start + 30_000);

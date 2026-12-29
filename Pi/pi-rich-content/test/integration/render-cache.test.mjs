@@ -4,7 +4,9 @@ import { stripVTControlCharacters as strip } from "node:util";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { paintBackground } from "../../src/markdown/background.ts";
-import { panel, table } from "../../src/markdown/layout.ts";
+import { panel } from "../../src/markdown/layout.ts";
+import { CopyRoles } from "../../src/markdown/selection.ts";
+import { table } from "../../src/markdown/tables.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
 import { typeset, typesetCells } from "../../src/pictures/math-typeset.mjs";
 import { tui, piVersion, styledTheme } from "../support/host.mjs";
@@ -106,6 +108,111 @@ test("a paragraph with formulas is drawn once, and asks for each formula once", 
   // At this width a line ends within the second formula.
   new tui.Markdown("其中其中 $a+b$ 是其中 $c+d$ 与 $e+f$ 之和", 0, 0, styledTheme).render(30);
   assert.deepEqual(asked, ["a+b", "c+d", "e+f"]);
+});
+
+test("the terminal is asked once for all answers of a drawing, and again before pictures are sent", async (t) => {
+  capabilities(t, "kitty");
+  const asked = {};
+  const ask = (name, answer) => () => {
+    asked[name] = (asked[name] ?? 0) + 1;
+    return answer;
+  };
+  let sent = 0;
+  let live = true;
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => live,
+    images: ask("images", true),
+    placeholders: ask("placeholders", true),
+    surface: ask("surface", "fullscreen"),
+    columns: ask("columns", 80),
+    foreground: () => "#dddddd",
+    math: (request) => typesetCells({ ...request, ...request.cells }),
+    sequence: () => sent++,
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => adapter.dispose());
+  const answers = Array.from(
+    { length: 30 },
+    (_, n) => new tui.Markdown("$a$ and $b$ ".repeat(9) + n, 0, 0, styledTheme),
+  );
+  const draw = () => {
+    for (const name of Object.keys(asked)) asked[name] = 0;
+    answers.forEach((answer) => answer.render(80));
+    return { ...asked };
+  };
+  asked.images = 0;
+  assert.deepEqual(draw(), { images: 1, surface: 1, columns: 1, placeholders: 1 });
+  live = false;
+  await Promise.resolve();
+  assert.equal(sent, 0, "turned off since it was drawn");
+  live = true;
+  assert.deepEqual(
+    draw(),
+    { images: 0, surface: 1, columns: 1, placeholders: 0 },
+    "unchanged answers have no question",
+  );
+});
+
+test("a width change keeps Pi's code colors where Pi wraps again, but never across a change of theme", async (t) => {
+  let columns = 80;
+  let color = "#dddddd";
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => true,
+    images: () => false,
+    columns: () => columns,
+    foreground: () => color,
+    math: () => assert.fail("no math"),
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => adapter.dispose());
+  const code = "```js\nconst state = 'visible';\n```";
+  const answer = new tui.Markdown(code, 0, 0, styledTheme);
+  const other = new tui.Markdown("in view", 0, 0, styledTheme);
+  const draw = () => {
+    const rows = answer.render(columns);
+    assert.ok(rows.every((row) => tui.visibleWidth(row) <= columns));
+    return answer.blocks.deref().get(code).highlightedCode;
+  };
+  const before = draw();
+  await Promise.resolve();
+  columns = 16;
+  assert.equal(draw(), before);
+  await Promise.resolve();
+  color = "#222222";
+  other.render(columns);
+  await Promise.resolve();
+  columns = 70;
+  assert.notEqual(draw(), before, "the colors also change in an answer that was out of sight");
+});
+
+test("only the first formula that could use picture cells checks whether Pi keeps them together", async (t) => {
+  capabilities(t, "kitty");
+  const width = t.mock.fn(tui.visibleWidth);
+  const wrap = t.mock.fn(tui.wrapTextWithAnsi);
+  let ready = false;
+  const adapter = installAdapter({ ...tui, visibleWidth: width, wrapTextWithAnsi: wrap }, piVersion, {
+    enabled: () => true,
+    images: () => true,
+    placeholders: () => ready,
+    foreground: () => "#dddddd",
+    math: () => undefined,
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => adapter.dispose());
+  const checks = () =>
+    [width, wrap].map((fn) => fn.mock.calls.filter(({ arguments: [text] }) => text.includes(PLACEHOLDER)).length);
+  assert.deepEqual(checks(), [0, 0], "starting Pi");
+  const draw = (text) => new tui.Markdown(text, 0, 0, styledTheme).render(40);
+  draw("plain text");
+  draw("No placeholder support: $a$");
+  assert.deepEqual(checks(), [0, 0]);
+  await Promise.resolve();
+  ready = true;
+  draw("$a$ and $b$");
+  assert.deepEqual(checks(), [1, 1]);
+  await Promise.resolve();
+  draw("$c$");
+  assert.deepEqual(checks(), [1, 1], "the answer lasts for this installation of Pi's renderer");
 });
 
 function previews(t, math) {
@@ -239,6 +346,51 @@ test("an unchanged component returns its identical rows without measuring them a
   const second = components.map((component) => component.render(80));
   second.forEach((rows, index) => assert.equal(rows, first[index], `component ${index} returned a new array`));
   assert.equal(counts.visibleWidth, 0);
+});
+
+test("another width draws an answer without coloring its code again or keeping what its old rows stood for", (t) => {
+  capabilities(t, null);
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => true,
+    images: () => false,
+    foreground: () => "#dddddd",
+    math: () => undefined,
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => adapter.dispose());
+  let colored = 0;
+  const theme = { ...styledTheme, highlightCode: (code) => (colored++, styledTheme.highlightCode(code)) };
+  const { mock } = t.mock.method(CopyRoles.prototype, "clean");
+  const block = (index) => "~~~js\nconst a = " + index + ";\n~~~\n\n> <pre>quoted " + index + "</pre>";
+  const component = new tui.Markdown(Array.from({ length: 20 }, (_, index) => block(index)).join("\n\n"), 0, 0, theme);
+  const first = component.render(80);
+  assert.equal(colored, 40);
+  for (const width of [60, 40, 60, 80]) component.render(width);
+  assert.deepEqual(component.render(80), first);
+  assert.equal(colored, 40);
+  const known = mock.calls.map((call) => call.arguments[1].roles.length);
+  assert.deepEqual(new Set(known), new Set([20 * 5]), "a frame and a line, and in the quote its bar besides");
+});
+
+test("the source of an answer is read as often for hundreds of blocks of code with tabs as for one", (t) => {
+  capabilities(t, null);
+  const adapter = installAdapter(tui, piVersion, {
+    enabled: () => true,
+    images: () => false,
+    foreground: () => "#dddddd",
+    math: () => undefined,
+    warn: () => assert.fail("native fallback"),
+  });
+  t.after(() => adapter.dispose());
+  const reads = [1, 300].map((count) => {
+    const source = Array.from({ length: count }, (_, index) => "~~~\n" + index + "\tvalue\n~~~").join("\n\n");
+    const component = new tui.Markdown(source, 0, 0, styledTheme);
+    let times = 0;
+    Object.defineProperty(component, "text", { get: () => (times++, source) });
+    assert.equal(component.render(80).filter((row) => row.includes("value")).length, count);
+    return times;
+  });
+  assert.equal(reads[1], reads[0]);
 });
 
 test("a finished formula repaints only the components that were waiting for it", (t) => {

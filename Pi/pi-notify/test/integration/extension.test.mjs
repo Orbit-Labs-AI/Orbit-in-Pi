@@ -3,7 +3,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
-import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
+import { readJson, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { DONE, PROGRAM, session } from "../support/notify.mjs";
 
 const failing = (result) => async () => ({ ...DONE, code: 1, ...result });
@@ -25,6 +25,11 @@ for (const [who, options, aborted] of [
   ["a run the user stopped", {}, true],
   ["a run whose signal is aborted", { context: { signal: AbortSignal.abort() } }],
   ["a subagent in a process of its own", { child: "1" }],
+  ["a child with a true flag", { child: "true" }],
+  ["a nested Rex agent", { env: { REX_AGENT_DEPTH: "2" } }],
+  ["a child with a named agent", { env: { PI_SUBAGENT_CHILD_AGENT: "review" } }],
+  ["a child with a parent process", { env: { PI_SUBAGENT_PARENT_PID: "42" } }],
+  ["a child with a run ID", { env: { PI_SUBAGENT_RUN_ID: "run" } }],
   ["a print run", { context: { mode: "print", hasUI: false } }],
   ["a JSON run that claims to have an interface", { context: { mode: "json" } }],
   ["a session without an interface", { context: { hasUI: false } }],
@@ -38,6 +43,7 @@ for (const [who, options, aborted] of [
 }
 
 for (const [who, options] of [
+  ["a top-level Rex session", { env: { REX_AGENT_DEPTH: "0" } }],
   ["an RPC session", { context: { mode: "rpc" } }],
   ["a session whose child marker is off", { child: "0" }],
 ]) {
@@ -102,6 +108,75 @@ test("/notify off and on are the setting, and a test tells what to check when no
   await run("on");
   await settle();
   assert.equal(calls.length, 2);
+});
+
+test("two Pi sessions see each other's alert choices on settlement, not a timer", async (t) => {
+  const first = await session(t);
+  const other = await session(t, { agentDir: first.agentDir, answer: () => new Promise(() => undefined) });
+  await first.run("off");
+  await other.settle();
+  assert.deepEqual(other.calls, []);
+  await first.run("set alert.mode dialog");
+  await first.run("on");
+  await other.settle();
+  assert.deepEqual(other.calls[0].args.slice(1, 3), ["--mode", "dialog"]);
+  await first.run("off");
+  await other.settle();
+  assert.equal(other.calls.length, 1);
+  assert.equal(other.calls[0].options.signal.aborted, true);
+  writeFiles(first.agentDir, { "pi-notify/config.json": "{" });
+  await other.settle();
+  assert.equal(other.calls.length, 1, "an unreadable file does not silently re-enable alerts");
+});
+
+for (const [reason, stop] of [
+  ["the next run starts", (app) => app.start()],
+  ["alerts are switched off", (app) => app.run("off")],
+  ["the setting is disabled", (app) => app.run("set alert.enabled off")],
+]) {
+  test(`when ${reason}, Pi cancels its pending automatic alert without a late warning`, async (t) => {
+    const pending = Promise.withResolvers();
+    const app = await session(t, { answer: () => pending.promise });
+    await app.settle();
+    await stop(app);
+    assert.equal(app.calls[0].options.signal.aborted, true);
+    pending.resolve({ ...DONE, code: 1, stderr: "late" });
+    await nextTurn();
+    assert.equal(
+      app.record.notices.some(({ message }) => message.includes("late")),
+      false,
+    );
+  });
+}
+
+test(
+  "Pi takes messages while a /notify test is open, which a run leaves alone, and hears how it went",
+  { timeout: 5_000 },
+  async (t) => {
+    const pending = Promise.withResolvers();
+    const app = await session(t, { answer: () => pending.promise });
+    await app.run("test");
+    await app.start();
+    assert.equal(app.calls[0].options.signal.aborted, false);
+    assert.deepEqual(app.record.notices, []);
+    pending.resolve(DONE);
+    await nextTurn();
+    assert.match(app.last.message, /macOS was asked/);
+  },
+);
+
+test("outside macOS a run that ends starts no program and brings no warning; the bell rings, and a test says so", async (t) => {
+  const config = { schema: 1, alert: { bell: true } };
+  const app = await session(t, { system: "linux", config, context: { mode: "rpc" } });
+  await app.settle();
+  await app.run("test");
+  assert.deepEqual(app.calls, []);
+  assert.deepEqual(app.record.notices, [
+    {
+      message: "Banners, dialogs and sounds need macOS. The terminal bell works here: /notify set alert.bell on",
+      level: "info",
+    },
+  ]);
 });
 
 test("a test that fails says why", async (t) => {

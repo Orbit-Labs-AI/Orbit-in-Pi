@@ -34,6 +34,7 @@ export interface TaskMeta {
   readonly command: string;
   readonly cwd: string;
   readonly shell: string;
+  readonly runnerPid?: number;
   readonly sessionEnv?: Readonly<Record<string, string>>;
   readonly status: "starting" | "running";
   readonly createdAt: string;
@@ -107,6 +108,9 @@ export const isTaskMeta = shape<TaskMeta>({
   command: text,
   cwd: text,
   shell: text,
+  runnerPid: optional(
+    (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 1 && value <= 0x7fff_ffff,
+  ),
   sessionEnv: optional((value) => isRecord(value) && Object.values(value).every(text)),
   status: oneOf(TASK_STATUSES.filter(isLive)),
   createdAt: text,

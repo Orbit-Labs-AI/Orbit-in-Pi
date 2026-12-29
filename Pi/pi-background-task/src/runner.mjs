@@ -1,7 +1,7 @@
 // The process in a task's terminal: it waits until Pi saves the output, runs the command through the user's shell and
 // records how it ended. A Pi of an earlier release that still runs starts this file too, with the folder alone.
 import { spawn } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -28,13 +28,15 @@ const file = (/** @type {keyof typeof FILES} */ name) => join(folder, FILES[name
 const messageOf = (/** @type {unknown} */ error) => (error instanceof Error ? error.message : String(error));
 
 /** Never through a link and only from a file of this user: it names the command. */
-function readRecord(/** @type {"meta"|"stop"} */ name) {
+function readRecord(/** @type {"meta"|"stop"|"gate"} */ name) {
   const fd = openSync(file(name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.uid !== process.getuid?.()) throw new Error("it is not a regular file of this user");
     if (info.size > MAX_RECORD_BYTES) throw new Error("the task record is too large");
-    return /** @type {unknown} */ (JSON.parse(readFileSync(fd, "utf8")));
+    const text = readFileSync(fd, "utf8");
+    if (name === "gate" && text === "start\n") return undefined;
+    return /** @type {unknown} */ (JSON.parse(text));
   } finally {
     closeSync(fd);
   }
@@ -112,16 +114,29 @@ class Run {
       if (Date.now() >= deadline) throw new Error("Timed out waiting for start signal");
       await delay(GATE_POLL_MS);
     }
+    // The user's prefix stays out of the task's record, which is kept for two weeks.
+    const signal = /** @type {import("./records/record.ts").StartSignal | undefined} */ (readRecord("gate"));
+    unlinkSync(file("gate"));
+    if (
+      signal !== undefined &&
+      (!Array.isArray(signal?.args) ||
+        !signal.args.every((arg) => typeof arg === "string") ||
+        (signal.prefix !== undefined && typeof signal.prefix !== "string"))
+    )
+      throw new Error("invalid start signal");
+    return signal;
   }
 
-  start() {
+  start(/** @type {Awaited<ReturnType<Run["waitForGate"]>>} */ launch) {
     if (requestedStop()) {
       this.#record(null, null);
       process.exit(0);
     }
     this.#startedAt = new Date().toISOString();
     const { shell, command, cwd } = this.#meta;
-    this.#child = spawn(shell, ["-lc", command], { cwd, env: this.#environment(), stdio: "inherit" });
+    const env = this.#environment();
+    const script = launch?.prefix ? `${launch.prefix}\n${command}` : command;
+    this.#child = spawn(shell, [...(launch?.args ?? ["-lc"]), script], { cwd, env, stdio: "inherit" });
     const owner = this.#watchOwner()?.unref();
     this.#enforceTimeout()?.unref();
     this.#child.once("error", (error) => {
@@ -137,11 +152,17 @@ class Run {
   }
 
   /**
-   * This tmux server's environment, with what Pi knew about the session when the task started: the server keeps that of
-   * the Pi that started it, which names another session when an agent's shell started that Pi.
+   * What tmux took from Pi, with what Pi knew about its session when the task started: its own variables name another
+   * session when an agent's shell started that Pi.
    */
   #environment() {
-    const env = { ...process.env };
+    const env = /** @type {NodeJS.ProcessEnv} */ ({
+      ...process.env,
+      PAGER: "cat",
+      GIT_PAGER: "cat",
+      MANPAGER: "cat",
+      SYSTEMD_PAGER: "cat",
+    });
     for (const name of SESSION_VARIABLES) {
       const value = this.#meta.sessionEnv?.[name];
       if (typeof value === "string") env[name] = value;
@@ -229,5 +250,4 @@ try {
   process.exit(1);
 }
 run.handleSignals();
-await run.waitForGate();
-run.start();
+run.start(await run.waitForGate());

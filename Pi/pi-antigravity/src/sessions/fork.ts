@@ -1,11 +1,13 @@
 import type { Message } from "@earendil-works/pi-ai";
 import { boundaryFingerprint } from "../history/messages.ts";
-import { asNonEmptyString, plainObject } from "../values.ts";
+import { asNonEmptyString, asNonNegInt, plainObject } from "../values.ts";
 
 /** Where a Pi reply came from: an AGY conversation, and the message in it that AGY can branch after. */
 export interface AgyMessageRef {
   readonly conversationId: string;
   readonly messageId: string;
+  /** Last billed step at this reply, if AGY has written it. */
+  readonly stepIdx?: number;
   readonly accountId?: string;
 }
 
@@ -22,7 +24,14 @@ function refOf(message: Record<string, unknown> | undefined): AgyMessageRef | un
   const [conversationId, messageId, accountId] = [raw?.conversationId, raw?.messageId, raw?.accountId].map(
     asNonEmptyString,
   );
-  return conversationId && messageId ? { conversationId, messageId, ...(accountId ? { accountId } : {}) } : undefined;
+  const stepIdx = asNonNegInt(raw?.stepIdx);
+  if (!conversationId || !messageId) return undefined;
+  return {
+    conversationId,
+    messageId,
+    ...(accountId ? { accountId } : {}),
+    ...(stepIdx !== undefined ? { stepIdx } : {}),
+  };
 }
 
 /** The last AGY reply before the fork; replies of other models after it reach AGY as history. */

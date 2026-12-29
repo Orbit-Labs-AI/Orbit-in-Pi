@@ -65,7 +65,7 @@ export class PagePointer {
     this.#releasing = pending;
     quietly(
       released.then(async () => {
-        if (!press.dragged && press.count < 2) return;
+        if (page.choosing || (!press.dragged && press.count < 2)) return;
         const text = await page.selection();
         if (text.trim()) this.#host.copy(text);
       }),

@@ -1,9 +1,13 @@
 import { stripVTControlCharacters } from "node:util";
 import type { MarkdownTheme } from "@earendil-works/pi-tui";
-import { PLACEHOLDER } from "../terminal/kitty-wire.ts";
+import { cellWidth, pad, wrapLine } from "../kit/layout/cells.ts";
 import { roleMarker, type RowRole } from "./selection.ts";
+import type { DrawnCode } from "./written-code.ts";
 
-type Tui = Pick<typeof import("@earendil-works/pi-tui"), "visibleWidth" | "truncateToWidth" | "wrapTextWithAnsi">;
+export type Tui = Pick<
+  typeof import("@earendil-works/pi-tui"),
+  "visibleWidth" | "truncateToWidth" | "wrapTextWithAnsi"
+>;
 export interface Token {
   type: string;
   raw: string;
@@ -34,7 +38,7 @@ interface ListItem {
   checked?: boolean;
   tokens: Token[];
 }
-interface Cell {
+export interface Cell {
   text: string;
   tokens?: Token[];
 }
@@ -48,7 +52,7 @@ export interface Paint {
    */
   open?: boolean;
 }
-const RESET = "\x1b[0m";
+export const RESET = "\x1b[0m";
 // Pi cannot split a grapheme, even if its spacing marks alone exceed the row. Trust wrapping only for
 // standalone units of at most two columns. Check the actual rows: HTML and other transforms can add marks.
 const COMPLEX_UNITS = /[^\x07\x1b\x20-\x7e\u2500-\u259f\u4e00-\u9fff\uff01-\uff60]/;
@@ -63,44 +67,47 @@ export function clampRows(tui: Tui, lines: readonly string[], width: number, wra
     if (wrapped && !COMPLEX_UNITS.test(line)) continue;
     if (line.includes("\x1b_G") || line.includes("\x1b]1337;File=") || tui.visibleWidth(line) <= width) continue;
     out ??= lines.slice();
-    out[i] = tui.truncateToWidth(line, Math.max(0, width), "");
+    // Pi cuts between two styles by what stands there alone. In the whole row a mark can join the blank before it.
+    let room = Math.max(0, width);
+    do out[i] = tui.truncateToWidth(line, room, "");
+    while (room-- > 0 && tui.visibleWidth(out[i]!) > width);
   }
   return out ?? lines;
 }
 
-/** Panel options: `roles` collects what each row stands for when copied, `code` marks the content rows as code. */
-interface PanelOptions {
-  center?: boolean;
-  breathingRoom?: boolean;
-  roles?: RowRole[];
-  code?: true | readonly string[];
-}
-
-interface PanelBlock extends PanelOptions {
+/** A framed text; `code` says where it is from if it is code. */
+interface PanelBlock {
   width: number;
   label: string;
   content: string[];
   paint: Paint;
+  center?: boolean;
+  code?: Omit<DrawnCode, "lines">;
 }
 
-function wrapContent(tui: Tui, content: string[], width: number) {
-  return content.flatMap((line, lineIndex) => {
-    const columns = tui.visibleWidth(line);
-    return literalLines(tui, line, width, columns).map((row, index) => ({
-      row,
-      columns: row === line ? columns : tui.visibleWidth(row),
-      continued: index > 0,
-      lineIndex,
-    }));
+/** A row of a panel: a line of its content from one letter to another. */
+interface WrappedRow {
+  row: string;
+  columns: number;
+  line: number;
+  from: number;
+  to: number;
+}
+
+function wrapContent(tui: Tui, content: string[], width: number): WrappedRow[] {
+  return content.flatMap((text, line) => {
+    const columns = tui.visibleWidth(text);
+    let to = 0;
+    return literalRows(tui, text, width, columns).map(({ row, letters }) => {
+      const from = to;
+      to += letters;
+      return { row, columns: row === text ? columns : tui.visibleWidth(row), line, from, to };
+    });
   });
 }
 
-function marker(options: PanelOptions, role: RowRole): string {
-  return options.roles ? roleMarker(options.roles.push(role) - 1) : "";
-}
-
-const withRoles = (options: PanelOptions, paint: Paint): PanelOptions =>
-  options.roles || !paint.roles ? options : { ...options, roles: paint.roles };
+export const mark = (roles: RowRole[] | undefined, role: RowRole): string =>
+  roles ? roleMarker(roles.push(role) - 1) : "";
 
 const SEQUENCES = /(\x1b(?:\[[\x20-\x3f]*[\x40-\x7e]|[\]_][^\x07\x1b]*(?:\x07|\x1b\\)))/;
 const LINK = "\x1b]8;",
@@ -114,18 +121,28 @@ function openStyles(tui: Tui, row: string): string {
     : "";
 }
 
+/** A row of a wrapped line, and how many letters of the line it stands for, with those too wide to be drawn. */
+interface LiteralRow {
+  row: string;
+  letters: number;
+}
+
+export const literalLines = (tui: Tui, line: string, width: number): string[] =>
+  literalRows(tui, line, width, tui.visibleWidth(line)).map(({ row }) => row);
+
 // Wrap code once, preserving indentation and reopening only active styles. Rescanning long lines is quadratic.
-export function literalLines(tui: Tui, line: string, width: number, columns = tui.visibleWidth(line)): string[] {
+function literalRows(tui: Tui, line: string, width: number, columns: number): LiteralRow[] {
   width = Math.max(1, width);
-  if (columns <= width) return [line];
-  const rows: string[] = [];
+  if (columns <= width) return [{ row: line, letters: line.length }];
+  const rows: LiteralRow[] = [];
   let row = "",
-    used = 0;
+    used = 0,
+    letters = 0;
   const wrap = () => {
     const styles = openStyles(tui, row);
-    rows.push(row + (styles.includes(LINK) ? LINK_END : "") + RESET);
+    rows.push({ row: row + (styles.includes(LINK) ? LINK_END : "") + RESET, letters });
     row = styles;
-    used = 0;
+    used = letters = 0;
   };
   line.split(SEQUENCES).forEach((part, index) => {
     if (index % 2) row += part;
@@ -135,6 +152,7 @@ export function literalLines(tui: Tui, line: string, width: number, columns = tu
         const piece = part.slice(at, at + width - used);
         row += piece;
         used += piece.length;
+        letters += piece.length;
         at += piece.length;
       }
     } else {
@@ -144,6 +162,7 @@ export function literalLines(tui: Tui, line: string, width: number, columns = tu
         // A character wider than the whole row leaves it empty.
         if (columns <= width) row += segment;
         used += columns;
+        letters += segment.length;
       }
     }
   });
@@ -171,26 +190,17 @@ export function heading(
     .flatMap((line) => tui.wrapTextWithAnsi(line, Math.max(1, width - indent.length)))
     .map((line, index) => theme.heading(index === 0 ? prefix : indent) + line);
   if (level <= 2 && width >= 4) {
-    lines.push(
-      marker({ roles }, { kind: "rule" }) + theme.heading((level === 1 ? "═" : "─").repeat(Math.min(width, 80))),
-    );
+    lines.push(mark(roles, { kind: "rule" }) + theme.heading((level === 1 ? "═" : "─").repeat(Math.min(width, 80))));
   }
   return lines;
 }
 
-type WrappedRow = ReturnType<typeof wrapContent>[number];
-
-function codeMarker(options: PanelOptions, part: WrappedRow, offset: number): string {
-  if (!options.code || !options.roles) return "";
-  const shown = stripVTControlCharacters(part.row);
-  const raw = options.code === true ? undefined : options.code[part.lineIndex];
-  return marker(options, {
-    kind: "code",
-    text: raw?.replaceAll("\t", "   ") === shown ? raw : shown,
-    continued: part.continued,
-    width: part.columns,
-    offset,
-  });
+/** Marks a row of a panel with the part of the code it shows, `offset` columns further on. */
+function codeMarker({ code, content, paint: { roles } }: PanelBlock): (part: WrappedRow, offset: number) => string {
+  if (!code || !roles) return () => "";
+  const drawn = { ...code, lines: content.map((line) => stripVTControlCharacters(line)) };
+  return ({ columns, from, line, to }, offset) =>
+    mark(roles, { kind: "code", code: drawn, line, from, to, offset, width: columns });
 }
 
 function panelIndent(rows: WrappedRow[], width: number, center?: boolean): number {
@@ -199,51 +209,50 @@ function panelIndent(rows: WrappedRow[], width: number, center?: boolean): numbe
   return Math.floor(Math.max(0, width - columns) / 2);
 }
 
-function openPanel(tui: Tui, options: PanelBlock): string[] {
-  const { width, label, content, paint } = options;
+function openPanel(tui: Tui, block: PanelBlock): string[] {
+  const { width, label, content, paint } = block;
   const wrapped = wrapContent(tui, content, width);
-  const indent = " ".repeat(panelIndent(wrapped, width, options.center));
-  const name = tui.truncateToWidth(label, Math.max(0, width - 4), "…");
-  const top = `── ${name} ${"─".repeat(Math.max(0, width - tui.visibleWidth(name) - 4))}`;
-  const row = (part: WrappedRow) =>
-    codeMarker(options, part, indent.length) + (part.row ? indent + part.row : part.row);
+  const indent = " ".repeat(panelIndent(wrapped, width, block.center));
+  const [name = "", ...rest] = wrapLine(label, width - 4);
+  const top = `── ${name} ${"─".repeat(Math.max(0, width - cellWidth(name) - 4))}`;
+  const rule = mark(paint.roles, { kind: "rule" });
+  const code = codeMarker(block);
   return [
-    marker(options, { kind: "rule" }) + paint.border(top),
-    ...wrapped.map(row),
-    marker(options, { kind: "rule" }) + paint.border("─".repeat(width)),
+    rule + paint.border(top),
+    ...rest.map((row) => rule + paint.border(`   ${row}`)),
+    ...wrapped.map((part) => code(part, indent.length) + (part.row && indent + part.row)),
+    rule + paint.border("─".repeat(width)),
   ];
 }
 
 /** Framed text blocks. Pixel-image reservation rows must never pass here. */
 export function panel(tui: Tui, block: PanelBlock): string[] {
   const { width, label, content, paint } = block;
-  if (width < 8) return content.flatMap((line) => literalLines(tui, line, width));
-  const options = withRoles(block, paint);
-  if (paint.open) return openPanel(tui, { ...block, roles: options.roles });
+  if (width >= 8 && paint.open) return openPanel(tui, block);
+  const code = codeMarker(block);
+  if (width < 8) return wrapContent(tui, content, width).map((part) => code(part, 0) + part.row);
   const inner = width - 4;
   const wrapped = wrapContent(tui, content, inner);
-  const left = panelIndent(wrapped, inner, options.center);
-  const name = tui.truncateToWidth(label, Math.max(0, width - 6), "…");
-  const top = `╭─ ${name} ${"─".repeat(Math.max(0, width - tui.visibleWidth(name) - 5))}╮`;
+  const left = panelIndent(wrapped, inner, block.center);
+  const [name = "", ...rest] = wrapLine(label, width - 5);
+  const top = `╭─ ${name} ${"─".repeat(Math.max(0, width - cellWidth(name) - 5))}╮`;
+  const rule = mark(paint.roles, { kind: "rule" });
+  const side = paint.border("│");
   const row = (part: WrappedRow) => {
     const text = " ".repeat(left) + part.row;
     const padding = " ".repeat(Math.max(0, inner - left - part.columns));
-    const role = codeMarker(options, part, 2 + left);
-    return role + paint.border("│") + paint.background(" " + text + RESET + padding + " ") + paint.border("│");
+    return code(part, 2 + left) + side + paint.background(" " + text + RESET + padding + " ") + side;
   };
-  const blank = () =>
-    marker(options, { kind: "rule" }) + paint.border("│") + paint.background(" ".repeat(width - 2)) + paint.border("│");
   return [
-    marker(options, { kind: "rule" }) + paint.border(top),
-    ...(options.breathingRoom ? [blank()] : []),
+    rule + paint.border(top),
+    ...rest.map((part) => rule + paint.border(`│  ${pad(part, width - 5)} │`)),
     ...wrapped.map(row),
-    ...(options.breathingRoom ? [blank()] : []),
-    marker(options, { kind: "rule" }) + paint.border("╰" + "─".repeat(width - 2) + "╯"),
+    rule + paint.border("╰" + "─".repeat(width - 2) + "╯"),
   ];
 }
 
-/** Prose wraps at words, as in Pi's own lists. Code, tables and quotes are laid out already and are only cut. */
-const PROSE = new Set(["text", "paragraph"]);
+/** Prose wraps at words, as in Pi's own lists, also in HTML. Code, tables and quotes are laid out and only cut. */
+const PROSE = new Set(["text", "paragraph", "html"]);
 
 interface ListContext {
   tui: Tui;
@@ -276,7 +285,10 @@ function listMarker(context: ListContext, position: ItemPosition): string {
 function itemLines(context: ListContext, position: ItemPosition): string[] {
   const { tui, width, theme, render } = context;
   const indent = " ".repeat(Math.min(position.baseIndent, Math.max(0, width - 5)));
-  const prefix = indent + theme.listBullet(listMarker(context, position) + " ");
+  let prefix = indent + theme.listBullet(listMarker(context, position) + " ");
+  // As with the bar of a quote in Pi: a row wider than its place wraps again in every quote around it, and then their
+  // number grows with each level.
+  if (tui.visibleWidth(prefix) >= width) prefix = "";
   const prefixWidth = tui.visibleWidth(prefix);
   const available = Math.max(1, width - prefixWidth);
   const continuation = " ".repeat(prefixWidth);
@@ -315,166 +327,4 @@ function listLines(context: ListContext, token: Token, depth: number, baseIndent
 
 export function list(context: ListContext, token: Token): string[] {
   return listLines(context, token, 0, 0);
-}
-
-interface TableLayout {
-  data: string[][];
-  measured: number[][];
-  widths: number[];
-  align: Token["align"];
-  theme: MarkdownTheme;
-  roles?: RowRole[];
-}
-
-interface TableOptions {
-  width: number;
-  theme: MarkdownTheme;
-  /** Draws the content of a cell, `led` behind a label; its column gets at least this width if it needs it. */
-  inline: (tokens: Token[], width: number, led?: boolean) => string;
-  open?: boolean;
-  roles?: RowRole[];
-}
-
-const tableRole = (layout: TableLayout, role: RowRole) => (layout.roles ? roleMarker(layout.roles.push(role) - 1) : "");
-
-interface CellLine {
-  value: string;
-  columns: number;
-}
-
-function cellLines(tui: Tui, value: string, columns: number, width: number): CellLine[] {
-  if (columns <= width && !/[\r\n]/.test(value)) return [{ value, columns }];
-  return tui.wrapTextWithAnsi(value, width).map((line) => {
-    const clipped = tui.truncateToWidth(line, width, "");
-    return { value: clipped, columns: tui.visibleWidth(clipped) };
-  });
-}
-
-function alignedCell(layout: TableLayout, line: CellLine | undefined, column: number, header: boolean) {
-  const value = line?.value ?? "";
-  const spare = Math.max(0, layout.widths[column]! - (line?.columns ?? 0));
-  const alignment = layout.align?.[column];
-  let left = 0;
-  if (alignment === "right") left = spare;
-  else if (alignment === "center") left = Math.floor(spare / 2);
-  return {
-    left: " ".repeat(left),
-    value: (header ? layout.theme.bold(value) : value) + RESET,
-    right: " ".repeat(spare - left),
-  };
-}
-
-interface TableFrame {
-  /** The columns before the first cell, and between two. */
-  readonly edge: number;
-  readonly gap: number;
-  join(cells: ReturnType<typeof alignedCell>[]): string;
-  separator(): string;
-}
-
-function tableRows(tui: Tui, layout: TableLayout, { edge, gap, join, separator }: TableFrame): string[] {
-  const result: string[] = [];
-  const starts: number[] = [];
-  let next = edge;
-  for (const width of layout.widths) {
-    starts.push(next);
-    next += width + gap;
-  }
-  layout.data.forEach((row, rowIndex) => {
-    const cells = row.map((value, column) =>
-      cellLines(tui, value, layout.measured[rowIndex]![column]!, layout.widths[column]!),
-    );
-    const height = Math.max(...cells.map((cell) => cell.length));
-    for (let line = 0; line < height; line++) {
-      const drawn = cells.map((cell, column) => alignedCell(layout, cell[line], column, rowIndex === 0));
-      const columns = drawn.map(({ left }, column) => {
-        const from = starts[column]! + left.length;
-        return [from, from + (cells[column]![line]?.columns ?? 0)] as const;
-      });
-      result.push(tableRole(layout, { kind: "table", cells: row, columns, continued: line > 0 }) + join(drawn));
-    }
-    if (rowIndex === 0) result.push(separator());
-  });
-  return result;
-}
-
-/** Open tables: columns separated by spaces, so that a copied row is plain text, and one rule below the header: a short one below each title looks like the bar of a fraction. */
-function openTable(tui: Tui, layout: TableLayout): string[] {
-  return tableRows(tui, layout, {
-    edge: 0,
-    gap: 2,
-    join: (cells) =>
-      cells
-        .map((cell, index) => cell.left + cell.value + (index === cells.length - 1 ? "" : cell.right))
-        .join("  ")
-        .trimEnd(),
-    separator: () =>
-      tableRole(layout, { kind: "rule" }) +
-      layout.theme.codeBlockBorder(layout.widths.map((size) => "─".repeat(size)).join("──")),
-  });
-}
-
-function boxedTable(tui: Tui, layout: TableLayout): string[] {
-  const border = (left: string, middle: string, right: string) =>
-    tableRole(layout, { kind: "rule" }) +
-    layout.theme.codeBlockBorder(left + layout.widths.map((size) => "─".repeat(size + 2)).join(middle) + right);
-  const bar = layout.theme.codeBlockBorder("│");
-  return [
-    border("╭", "┬", "╮"),
-    ...tableRows(tui, layout, {
-      edge: 2,
-      gap: 3,
-      join: (cells) => bar + cells.map((cell) => ` ${cell.left}${cell.value}${cell.right} `).join(bar) + bar,
-      separator: () => border("├", "┼", "┤"),
-    }),
-    border("╰", "┴", "╯"),
-  ];
-}
-
-export function table(tui: Tui, token: Token, options: TableOptions): string[] {
-  const { width, theme, inline, open = false } = options;
-  const header = token.header ?? [];
-  const count = header.length;
-  if (!count) return [];
-  const budget = width - 3 * count - 1;
-  const narrow = budget < count * 2;
-  const share = narrow ? width : Math.floor(budget / count);
-  const labels = header.map((cell) => inline(cell.tokens ?? [], share));
-  const data = [
-    labels,
-    ...(token.rows ?? []).map((row) => header.map((_, column) => inline(row[column]?.tokens ?? [], share, narrow))),
-  ];
-  if (narrow) {
-    // A narrow viewport should show structured records, not raw Markdown pipes.
-    const records = data.length > 1 ? data.slice(1) : [new Array<string>(count).fill("")];
-    return records.flatMap((row, index) => [
-      ...(index ? [""] : []),
-      ...row.flatMap((cell, column) =>
-        tui.wrapTextWithAnsi(`${theme.bold(labels[column]!)}: ${cell}`, Math.max(1, width)),
-      ),
-    ]);
-  }
-  // A formula with rows of its own gives its cell several lines.
-  const columnsOf = (cell: string) =>
-    cell.includes(PLACEHOLDER)
-      ? Math.max(...cell.split("\n").map((line) => tui.visibleWidth(line)))
-      : tui.visibleWidth(cell);
-  const measured = data.map((row) => row.map(columnsOf));
-  const natural = header.map((_, column) => Math.max(2, ...measured.map((row) => row[column]!)));
-  const widths = new Array<number>(count).fill(2);
-  let remaining = budget - count * 2;
-  while (remaining > 0) {
-    let grew = false;
-    for (let column = 0; column < count && remaining > 0; column++) {
-      const current = widths[column]!;
-      if (current < natural[column]!) {
-        widths[column] = current + 1;
-        remaining--;
-        grew = true;
-      }
-    }
-    if (!grew) break;
-  }
-  const layout = { data, measured, widths, align: token.align, theme, roles: options.roles };
-  return open ? openTable(tui, layout) : boxedTable(tui, layout);
 }

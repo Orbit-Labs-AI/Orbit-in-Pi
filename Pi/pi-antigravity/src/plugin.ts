@@ -16,6 +16,7 @@ import { PiHost } from "./host.ts";
 import { IDENTITY } from "./identity.ts";
 import { HOST_JSON_BYTES, readJsonRecord } from "./kit/json.ts";
 import { lazy } from "./kit/lazy.ts";
+import type { SavedPanes } from "./kit/rex/saved.ts";
 import { errorMessage } from "./kit/text.ts";
 import { ModelCatalog } from "./models/catalog.ts";
 import type { Runtime } from "./runtime/runtime.ts";
@@ -25,6 +26,7 @@ import { sessionsPath } from "./state/paths.ts";
 import { within } from "./system/timer.ts";
 import { emptyMessage } from "./turns/message.ts";
 
+const savedModule = lazy(() => import("./kit/rex/saved.ts"), "tui");
 const runtimeModule = lazy(() => import("./runtime/runtime.ts"));
 
 /** What every release finds of another in the process, and needs to end it. */
@@ -66,7 +68,7 @@ export class Plugin implements KeptPlugin {
   };
   #runtime: Runtime | undefined;
   #loading: Promise<Runtime> | undefined;
-  #missed: SessionStartEvent | undefined;
+  #missed: { event: SessionStartEvent; saved: SavedPanes | undefined } | undefined;
 
   private constructor(pi: ExtensionAPI) {
     this.host = new PiHost(pi);
@@ -120,9 +122,11 @@ export class Plugin implements KeptPlugin {
 
   async sessionStarted(event: SessionStartEvent, ctx: ExtensionContext): Promise<void> {
     this.host.session.attach(ctx);
-    this.#missed = event;
-    const comesBack = event.reason === "resume" || event.reason === "reload";
-    if (!this.#runtime && !this.accounts.has(ctx.model?.provider) && !(comesBack && this.hasConversations(ctx))) return;
+    const saved =
+      ctx.mode === "tui" && process.env.REX_BLOCK ? (await savedModule()).SavedPanes.for(IDENTITY, ctx) : undefined;
+    this.#missed = { event, saved };
+    if (!this.#runtime && !saved?.pending && !this.accounts.has(ctx.model?.provider) && !this.hasConversations(ctx))
+      return;
     await this.#catchUp(await this.load());
   }
 
@@ -138,6 +142,14 @@ export class Plugin implements KeptPlugin {
   /** Whether a session had conversations with AGY: a Swarm may still work, and usage may wait for it. */
   hasConversations(ctx: ExtensionContext): boolean {
     const id = piSessionIdOf(ctx);
+    // The file has every session's, and most sessions that begin have never asked AGY.
+    const hasAsked = ctx.sessionManager
+      .getEntries()
+      .some(
+        (entry) =>
+          entry.type === "message" && entry.message.role === "assistant" && this.accounts.has(entry.message.provider),
+      );
+    if (!hasAsked) return false;
     const keys = Object.keys(readJsonRecord(sessionsPath(), HOST_JSON_BYTES));
     return keys.some((key) => parseAccountSessionKey(key).piSessionId === id);
   }
@@ -156,9 +168,9 @@ export class Plugin implements KeptPlugin {
 
   /** Tells the runtime of a session that began before it was there. */
   async #catchUp({ events }: Runtime): Promise<void> {
-    const [event, ctx] = [this.#missed, this.host.session.context];
+    const [missed, ctx] = [this.#missed, this.host.session.context];
     this.#missed = undefined;
-    if (event && ctx) await events.started(event, ctx);
+    if (missed && ctx) await events.started(missed.event, ctx, missed.saved);
   }
 
   #stream(model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream {

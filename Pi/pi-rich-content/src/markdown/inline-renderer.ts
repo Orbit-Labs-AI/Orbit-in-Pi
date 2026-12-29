@@ -71,8 +71,8 @@ export class InlineRenderer {
   }
 
   /** Pi's own resolver from the component's theme; components with a plain theme (cards, the input) use the session's. */
-  #resolver(component: NativeMarkdown): LinkResolver {
-    return component.theme.resolveLink ?? this.#host.options.resolveLink ?? (() => undefined);
+  #resolver(component: NativeMarkdown): LinkResolver | undefined {
+    return component.theme.resolveLink ?? this.#host.options.resolveLink;
   }
 
   #inlineHtml(component: NativeMarkdown, tokens: Token[], style?: unknown): string {
@@ -106,12 +106,14 @@ export class InlineRenderer {
   #link(component: NativeMarkdown, link: Token): Token {
     const token = link.tokens ? { ...link, tokens: insideLink(link.tokens) } : link;
     const href = token.href ?? "";
-    const target = linkTarget(href, this.#resolver(component));
+    // Pi looks for the file of a path itself. Only an encoded path has a second spelling, which has to be found first.
+    const looksItself = component.theme.resolveLink !== undefined;
+    const target = linkTarget(href, looksItself && !href.includes("%") ? undefined : this.#resolver(component));
     if (target.kind === "refused") return this.#refusedLink(token);
-    // Pi resolves a path itself; a plain theme knows no working directory and gets the resolved address. The encoded
-    // form of an address is only for the hyperlink: a terminal without them prints it as it was written.
+    // A plain theme knows no working directory and gets the resolved address. The encoded form of an address is only
+    // for the hyperlink: a terminal without them prints it as it was written.
     let next: string | undefined;
-    if (target.kind === "path") next = component.theme.resolveLink ? target.href : target.url;
+    if (target.kind === "path") next = looksItself ? target.href : target.url;
     else if (this.#host.tui.getCapabilities().hyperlinks) next = target.url;
     return next === undefined || next === href
       ? token

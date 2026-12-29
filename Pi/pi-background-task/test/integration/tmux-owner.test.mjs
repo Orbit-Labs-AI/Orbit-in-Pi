@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
@@ -40,6 +40,55 @@ test("a task whose Pi and terminal are gone reads as interrupted, and the next P
   assert.equal((await next.registry.get(task.taskId)).status, "interrupted");
   assert.equal(await next.registry.clear(new Set([task.taskId])), 1);
   await assert.rejects(next.registry.get(task.taskId), /Task not found/);
+});
+
+test("a missing socket does not lose the runner, even on reload, and a stop reaches the verified group", async (t) => {
+  const owner = await tmuxTasks(t);
+  const task = await owner.start("echo ready; exec sleep 30");
+  await owner.output(task, /ready/);
+  const server = new TmuxServer(task.socketName);
+  const runner = await server.terminal(task.sessionName).leader();
+  const socket = join(sockets, task.socketName);
+  renameSync(socket, `${socket}.hidden`);
+  try {
+    const { now } = Date;
+    t.mock.method(Date, "now", () => now() + 61_000);
+    assert.equal((await owner.registry.get(task.taskId)).status, "running");
+    owner.registry.dispose();
+    const next = await tmuxTasks(t, owner);
+    assert.equal((await next.registry.get(task.taskId)).status, "running");
+    assert.equal((await next.registry.stop(task.taskId, { force: true })).status, "cancelled");
+    await until(() => !isAlive(runner), "the runner is gone");
+  } finally {
+    renameSync(`${socket}.hidden`, socket);
+    if (isAlive(runner)) await server.terminal(task.sessionName).close();
+  }
+});
+
+test("a running task whose record somebody cleaned away stays under control, and its log goes on", async (t) => {
+  const { project, registry, start, output } = await tmuxTasks(t);
+  const task = await start("echo before; exec cat");
+  await output(task, /before/);
+  rmSync(join(project, ".pi"), { recursive: true });
+  await until(() => existsSync(task.logPath), "the record is back", { timeoutMs: 5000 });
+  assert.equal((await registry.get(task.taskId)).status, "running");
+  await registry.send(task.taskId, { text: "after", enter: true });
+  await output(task, /after/);
+  assert.equal((await registry.stop(task.taskId)).status, "cancelled");
+  assert.doesNotMatch((await registry.logs(task.taskId)).text, /size limit/);
+});
+
+test("one inspection per server renews all the running tasks after a reload", async (t) => {
+  const first = await tmuxTasks(t);
+  const tasks = await Promise.all(Array.from({ length: 3 }, () => first.start("sleep 30")));
+  first.registry.dispose();
+  const calls = t.mock.method(TmuxServer.prototype, "run");
+  const next = await tmuxTasks(t, first);
+  for (const { taskId } of tasks) assert.equal((await next.registry.get(taskId)).status, "running");
+  assert.deepEqual(
+    calls.mock.calls.map(({ arguments: [args] }) => args.slice(0, 2)),
+    [["list-panes", "-a"]],
+  );
 });
 
 test("closing the server of a Pi ends its tasks and removes its socket", async (t) => {

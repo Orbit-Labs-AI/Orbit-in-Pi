@@ -1,5 +1,6 @@
 /** Documentation figures for Pi Metrics. Draw with: node scripts/pi/figures/draw.mjs pi-metrics */
 import { FULL } from "../../../scripts/pi/figures/grid.mjs";
+import { formatCost } from "../src/usage/totals.ts";
 
 /** One turn, in seconds. */
 const TURN = { firstToken: 0.4, lastToken: 3.4, end: 4.6, tokens: 420 };
@@ -78,7 +79,7 @@ const RUNS = [
   },
   {
     name: { en: "AGY Swarm", zh: "AGY Swarm" },
-    note: { en: "reported per worker", zh: "按工作代理上报" },
+    note: { en: "reported per worker", zh: "按子代理上报" },
     cost: 0.036,
     estimate: true,
   },
@@ -104,7 +105,7 @@ function rollups({ card, pal, rule, text }) {
       bar(x, cy, cost, main ? pal.solid : pal.mid),
       rule({ from: [start, cy + 12], to: [start, cy + 34], color: pal.lineStrong, dashed: true }),
       amount(cy, cost),
-      estimate && text({ x: 756, cy, value: "API-eq", size: 13, color: pal.muted }),
+      estimate && text({ x: 756, cy, value: { en: "on plan", zh: "订阅内" }, size: 13, color: pal.muted }),
     ];
   });
   const [{ cost: main }] = RUNS;
@@ -126,7 +127,7 @@ function rollups({ card, pal, rule, text }) {
         { value: "◇ ", color: pal.solid },
         { value: "COST ", color: pal.muted },
         {
-          value: `${dollars(main)} (+${dollars(TOTAL - main)} (incl. ${dollars(ESTIMATED)} API-eq))`,
+          value: formatCost({ cost: TOTAL, equivalentCost: ESTIMATED }, dollars),
           bold: true,
           color: pal.ink,
         },
@@ -151,8 +152,8 @@ export const figures = [
     height: 432,
     title: { en: "Every child run is counted once in one Grand Total", zh: "主会话与所有子运行的开销汇总为一个总计" },
     subtitle: {
-      en: "Whoever started it: a tool, a shell or a Swarm. API-eq marks an estimate at API rates, not a bill.",
-      zh: "不论由工具、shell 还是 Swarm 启动。API-eq 表示按 API 价格估算，不是实际账单。",
+      en: "The plan covers the Swarm. Its value at API rates is not an extra charge.",
+      zh: "Swarm 的用量在订阅内，按 API 价格折算的金额不会另行收取。",
     },
     render: rollups,
   },

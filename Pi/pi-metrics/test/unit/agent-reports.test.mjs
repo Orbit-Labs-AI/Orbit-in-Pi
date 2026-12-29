@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AGENT_EVENT, AGENT_EVENT_V2, agentRate, readObservation } from "../../src/contract/observation.ts";
+import { agentRate } from "../../src/contract/observation.ts";
+import { AGENT_EVENT, AGENT_EVENT_V2 } from "../../src/kit/metrics/contract.ts";
+import { readObservation } from "../../src/kit/metrics/observation.ts";
 import { agentsFixture, report, reportV2, started } from "../support/agents.mjs";
 
 test("a report holds identifiers and sound measurements, or it is refused", () => {
@@ -69,6 +71,7 @@ test("an agent's rate is what it decoded while it streamed, and without a stream
     started(report()),
     report({ ttftMs: null }),
     report({ ttftMs: 25_000 }),
+    report({ ttftMs: 23_001 }),
     report({ state: "interrupted" }),
     report({ stopReason: "error" }),
     report({ stopReason: "deferred" }),
@@ -157,6 +160,24 @@ test("stored reports are shown on their branch, a running one as interrupted, an
   assert.equal(send(report({ agentId: "new" })), true);
 });
 
+test("swarm and background workers can report new work after a restart, once and on their branch", () => {
+  for (const mode of ["swarm", "background"]) {
+    const { agents, report: send } = agentsFixture();
+    const { observations } = agents;
+    observations.restore({ data: reportV2({ mode }) }, true);
+    const next = reportV2({ mode, requestId: "new-work" });
+    send(next);
+    send(next);
+    assert.deepEqual(
+      observations.requests.map(({ requestId }) => requestId),
+      ["request-1", "new-work"],
+    );
+    assert.equal(observations.rejected, 0);
+    send({ ...next, requestId: "other-branch", anchorId: "absent" });
+    assert.equal(observations.rejected, 1);
+  }
+});
+
 test("after a move in the tree, an agent that still ran reports to nobody", () => {
   const before = agentsFixture();
   before.report(started(report()));
@@ -172,12 +193,12 @@ test("after a move in the tree, an agent that still ran reports to nobody", () =
 test("the requests of an agent are weighted by their streams, and agents beside each other do not add up", () => {
   const { agents, report: send } = agentsFixture();
   send(report());
-  send(report({ requestId: "b", ttftMs: 1000, responseMs: 2000, outputTokens: 100, reasoningTokens: 10 }));
+  send(report({ requestId: "b", ttftMs: 1000, responseMs: 3000, outputTokens: 150, reasoningTokens: 10 }));
   send(started(report(), { requestId: "c" }));
   send(report({ agentId: "worker-2", ttftMs: 100, responseMs: 10_100, outputTokens: 100, reasoningTokens: 0 }));
   const [first, second] = [...agents.observations.agents.values()];
   assert.deepEqual([first.rate, first.covered, first.count, first.running, first.status], [50, 2, 3, 1, "running"]);
   assert.deepEqual([second.rate, second.status], [10, "complete"]);
   send(report({ requestId: "c", stopReason: "error" }));
-  assert.deepEqual([first.running, first.status, first.totals.output], [0, "error", 500]);
+  assert.deepEqual([first.running, first.status, first.totals.output], [0, "error", 550]);
 });

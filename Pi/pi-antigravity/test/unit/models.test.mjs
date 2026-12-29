@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { clampThinkingLevel, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { readJson, setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { ModelCatalog } from "../../src/models/catalog.ts";
@@ -79,6 +80,35 @@ test("lines of agy models that are none are left out", () => {
   assert.deepEqual([...models.keys()], ["gemini-4-neon-high", "odd-model"]);
 });
 
+for (const [provider, id] of [
+  ["google", "gemini-3.5-flash"],
+  ["google", "gemini-2.5-flash"],
+  ["anthropic", "claude-opus-5-6"],
+  ["anthropic", "claude-sonnet-5-6"],
+])
+  test(`AGY uses Pi's exact ${id} chat price before a family guess or an old table`, (t) => {
+    const storePath = join(tempDir(t), "models-store.json");
+    const builtin = getBuiltinModels(provider).find((model) => model.id === id);
+    const agy = resolveModelMetadata(`${provider}/${id}-high`, { storePath, modelEnum: 1535 });
+    assert.deepEqual(agy.pricing, builtin.cost);
+    assert.equal(agy.compactionLimit, provider === "google" ? 512_000 : 840_000);
+    assert.equal(computeUsageCost(id, { input: 0, output: 1_000_000 }).total, builtin.cost.output);
+  });
+
+test("a long input pays the rate of the matching Pi price tier, including the cache surcharge", () => {
+  const pricing = {
+    input: 1,
+    output: 2,
+    cacheRead: 0,
+    cacheWrite: 1,
+    tiers: [{ inputTokensAbove: 100, input: 2, output: 5, cacheRead: 1, cacheWrite: 3 }],
+  };
+  const bill = (input) =>
+    computeUsageCost("claude-example", { input, output: 1, cacheRead: 50, inferredCacheWrite: 5 }, { pricing });
+  isClose(bill(50).total, 52 / 1_000_000);
+  isClose(bill(51).total, 162 / 1_000_000);
+});
+
 test("a price that changes on a day applies from that day on", () => {
   const carbon = (nowMs) => prices(resolveModelMetadata("gemini-4-carbon", { nowMs }));
   assert.deepEqual(carbon(Date.UTC(2026, 10, 30)), [2, 10, 0.1, 0]);
@@ -131,11 +161,34 @@ test("a cost adds up its parts, and cached tokens written to Claude's cache cost
   isClose(known.total, 0.5);
 });
 
+test("a refreshed chat price from the right provider includes its long-context tier", (t) => {
+  const storePath = join(tempDir(t), "models-store.json");
+  const id = "claude-future";
+  const rate = { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 };
+  const cost = { ...rate, tiers: [{ ...rate, inputTokensAbove: 100, output: 5 }] };
+  const save = (cost) => writeFileSync(storePath, JSON.stringify({ anthropic: { models: [{ id, cost }] } }));
+  save(rate);
+  const price = () => resolveModelMetadata(id, { storePath }).pricing;
+  assert.deepEqual(price(), rate);
+  save(cost);
+  assert.deepEqual(price(), cost);
+});
+
 test("a model this package does not know gets price and window from Pi's own list, however long that is", (t) => {
   const storePath = join(tempDir(t), "models-store.json");
   const filler = Array.from({ length: 4000 }, (_, i) => ({ id: `m-${i}`, name: "x".repeat(80) }));
   const model = { id: "gemini-9-xenon", cost: { input: 10, output: 50 }, contextWindow: 2_000_000, maxTokens: 9000 };
-  writeFileSync(storePath, JSON.stringify({ google: { models: [...filler, model] } }));
+  const decoy = { ...model, cost: { input: 1, output: 1 } };
+  writeFileSync(
+    storePath,
+    JSON.stringify({
+      proxy: { models: [decoy] },
+      anthropic: { models: [decoy] },
+      google: {
+        models: [...filler, { ...model, type: "chat" }, { ...decoy, type: "image" }, { ...decoy, type: "classifier" }],
+      },
+    }),
+  );
   const known = resolveModelMetadata("gemini-9-xenon-high", { storePath });
   assert.deepEqual([...prices(known), known.contextWindow, known.maxTokens], [10, 50, 0, 0, 2_000_000, 9000]);
   assert.deepEqual(prices(resolveModelMetadata("claude-next", { storePath })), [3, 15, 0.15, 0], "else a middle one");

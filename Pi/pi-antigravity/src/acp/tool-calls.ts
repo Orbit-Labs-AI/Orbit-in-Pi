@@ -4,10 +4,22 @@ import { asNonEmptyString, asRecord, asString, field, finiteNumber, firstString,
 import type { AcpEditDiff, AcpToolCall, AcpToolCallUpdate } from "./types.ts";
 
 export const SWARM_TOOLS: ReadonlySet<string> = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
+/** What these start are conversations of their own. */
+export const AGENT_TOOLS: ReadonlySet<string> = new Set(["invoke_subagent", "run_workflow"]);
 
-export function isActiveStatus(status: string | undefined): boolean {
-  return ["pending", "in_progress", "started"].includes(status?.toLowerCase() ?? "");
+/** AGY approved the call and then never made it. */
+const NOT_MADE = "not_made";
+
+export type CallState = "running" | "done" | "failed" | "not made";
+
+export function callState(status = ""): CallState {
+  const word = status.toLowerCase();
+  if (word === NOT_MADE) return "not made";
+  if (["pending", "in_progress", "started"].includes(word)) return "running";
+  return word === "failed" || word === "error" ? "failed" : "done";
 }
+
+export const isActiveStatus = (status: string | undefined): boolean => callState(status) === "running";
 
 const items = (content: unknown): JsonRecord[] => (Array.isArray(content) ? content.map(asRecord) : []);
 
@@ -84,41 +96,40 @@ function argumentsOf({ rawInput, args }: JsonRecord): JsonRecord {
   return plainObject(given.arguments) ?? given;
 }
 
-export function parseToolCall(update: JsonRecord): AcpToolCall | undefined {
-  const toolCallId = asNonEmptyString(update.toolCallId);
-  if (!toolCallId) return undefined;
-  const args = argumentsOf(update);
-  const diffs = diffsIn(update.content);
-  const target = targetOf(update, args);
-  return {
-    type: "tool_call",
-    toolCallId,
-    status: asNonEmptyString(update.status) ?? "pending",
-    args,
-    ...field("title", asNonEmptyString(update.title)),
-    ...field("diffs", diffs.length > 0 && diffs),
-    ...target,
-    name: target.name ?? nameFromTitle(update),
-  };
-}
-
-export function parseToolCallUpdate(update: JsonRecord): AcpToolCallUpdate | undefined {
-  const toolCallId = asNonEmptyString(update.toolCallId);
-  const status = asNonEmptyString(update.status) ?? "in_progress";
+function read(update: JsonRecord, given: string) {
+  const id = asNonEmptyString(update.toolCallId);
+  if (!id) return undefined;
   const rawOutput = extractRawOutputText(update.rawOutput);
-  // AGY reports a call it approved and then never made as a failure of its own.
-  if (!toolCallId || (status === "failed" && rawOutput?.includes("approved but never executed"))) return undefined;
+  // It comes as a failure, which it is not; but the call is over, and nobody must wait for it.
+  const status = given === "failed" && rawOutput?.includes("approved but never executed") ? NOT_MADE : given;
   const args = argumentsOf(update);
   const diffs = diffsIn(update.content);
   const output = textIn(update.content) ?? rawOutput ?? (status === "failed" ? "tool failed" : undefined);
+  // AGY puts the conversation of an agent before the calls it hands on for it.
+  const agentId = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}):./i.exec(id)?.[1];
   return {
-    type: "tool_call_update",
-    toolCallId,
+    toolCallId: id,
     status,
+    args,
     ...field("title", asNonEmptyString(update.title)),
-    ...field("args", Object.keys(args).length > 0 && args),
-    ...(output === undefined ? {} : { output }),
+    ...(output === undefined || status === NOT_MADE ? {} : { output }),
     ...field("diffs", diffs.length > 0 && diffs),
+    ...field("agentId", agentId),
     ...targetOf(update, args),
   };
+}
+
+export function parseToolCall(update: JsonRecord): AcpToolCall | undefined {
+  const call = read(update, asNonEmptyString(update.status) ?? "pending");
+  if (!call) return undefined;
+  // A call that begins has no result; the text beside it is what AGY asks a person about it.
+  if (isActiveStatus(call.status)) delete call.output;
+  return { type: "tool_call", ...call, name: call.name ?? nameFromTitle(update) };
+}
+
+export function parseToolCallUpdate(update: JsonRecord): AcpToolCallUpdate | undefined {
+  const news = read(update, asNonEmptyString(update.status) ?? "in_progress");
+  if (!news) return undefined;
+  const { args, ...rest } = news;
+  return { type: "tool_call_update", ...rest, ...field("args", Object.keys(args).length > 0 && args) };
 }

@@ -5,6 +5,7 @@ import { PAGE_FOLDER } from "./page-files.ts";
 /** What the plugin itself serves to a page; no file beside a page is reached under a name that begins with a dot. */
 const OWN = "/.pi/";
 const PACKAGES = [
+  "marked",
   "pdfjs-dist",
   "xlcalc",
   "@silurus/ooxml-legacy-office",

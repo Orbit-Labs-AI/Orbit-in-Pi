@@ -54,6 +54,11 @@ function checkDependency(toolDir, manifest, specifier) {
   packageRoot(toolDir, name);
 }
 
+export function separateEntries(manifest) {
+  const bin = typeof manifest.bin === "string" ? [manifest.bin] : Object.values(manifest.bin ?? {});
+  return [...(manifest.orbit?.entries ?? []), ...bin, ...(manifest.main ? [manifest.main] : [])];
+}
+
 export function runtime(
   toolDir,
   manifest,
@@ -61,13 +66,7 @@ export function runtime(
 ) {
   const link = join(toolDir, KIT);
   const kit = existsSync(link) ? realpathSync(link) : undefined;
-  const bin = typeof manifest.bin === "string" ? [manifest.bin] : Object.values(manifest.bin ?? {});
-  const roots = [
-    ...(manifest.orbit?.entries ?? []),
-    ...(manifest.pi?.extensions ?? []),
-    ...bin,
-    ...(manifest.main ? [manifest.main] : []),
-  ];
+  const roots = [...separateEntries(manifest), ...(manifest.pi?.extensions ?? [])];
   if (isFile(join(toolDir, "index.ts"))) roots.push("index.ts");
   const entries = roots.map((file) => join(toolDir, file));
   const files = new Map();

@@ -1,5 +1,5 @@
 import { closeSync, openSync, readSync } from "node:fs";
-import { locateExecutable, shellQuote } from "../system/processes.ts";
+import { findProgram, shellQuote } from "../kit/programs.ts";
 
 const LOOKED_AT_BYTES = 8_192;
 /** Text that says how something is drawn, which a terminal cannot do. */
@@ -24,8 +24,8 @@ export function isForTerminal(file: string): boolean {
   }
 }
 
-export function pagerCommand(file: string, env?: NodeJS.ProcessEnv): string[] {
-  const [bat, less] = ["bat", "less"].map((name) => locateExecutable(name, env));
+export function pagerCommand(file: string): string[] {
+  const [bat, less] = ["bat", "less"].map((name) => findProgram(name));
   if (bat && less) return [bat, "--paging=always", "--pager", `${less} -R`, "--", file];
   if (less) return [less, "-R", "--", file];
   return ["/bin/sh", "-c", `cat -- ${shellQuote(file)}; printf '\\n[Press Enter to close] '; read _`];

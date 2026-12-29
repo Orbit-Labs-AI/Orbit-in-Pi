@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { sessionEntryToContextMessages, type ContextUsage, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { sessionEntryToContextMessages, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { clipMiddle, contentLength, contentText, estimatedTokens, lengthOf } from "../content.ts";
 import { isRecord, type JsonRecord } from "../kit/json.ts";
 import type { PiView } from "../pi-view.ts";
@@ -9,12 +9,13 @@ import {
   CATEGORY_KEYS,
   type ContextCategoryItem,
   type ContextCategoryRow,
+  type ContextContents,
   type ContextDeferredRow,
   type DashboardContext,
 } from "../protocol/snapshot.ts";
 import { isPlaceholder } from "../usage/billing.ts";
-import type { CacheStatus } from "../usage/cache-health.ts";
 import { BlockIndex, messageBlocks, type ContextBlock } from "./blocks.ts";
+import type { ContextMeter } from "./context-meter.ts";
 import { SystemPrompt, type PromptOptions } from "./system-prompt.ts";
 
 function body({ role, content }: JsonRecord): unknown {
@@ -99,12 +100,6 @@ const DEFAULT_RESERVE = 16_384;
 const MAX_INJECTIONS = 8;
 const INJECTION_CHARACTERS = 4000;
 
-interface PromptCache {
-  readonly tokens: number | null;
-  /** The messages before this one are in the cache. */
-  readonly end: number;
-}
-
 const roomBelow = (limit: number | null, used: number | null): number | null =>
   limit === null || used === null ? null : Math.max(0, limit - used);
 
@@ -116,21 +111,16 @@ function deferredRow(
   const items = entries.map(({ name, badge, description = "" }) => ({
     name,
     badge,
-    tokens: estimatedTokens(name.length + description.length),
+    rawChars: name.length + description.length,
   }));
-  const tokens = items.reduce((sum, item) => sum + item.tokens, 0);
-  return items.length ? [{ key, label, tokens, count: items.length, items }] : [];
-}
-
-function statusOf(items: readonly ContextCategoryItem[]): CacheStatus {
-  if (!items.some(({ cacheStatus }) => cacheStatus === "fresh")) return "cached";
-  return items.some(({ cacheStatus }) => cacheStatus === "cached") ? "mixed" : "fresh";
+  const rawChars = items.reduce((sum, item) => sum + item.rawChars, 0);
+  return items.length ? [{ key, label, rawChars, items }] : [];
 }
 
 /** The latest request, reusing its indexed blocks while the previous messages are unchanged. */
 export class ContextIndex {
   readonly #pi: PiView;
-  readonly #usage: () => ContextUsage | null;
+  readonly #meter: Pick<ContextMeter, "usage" | "reading">;
   #stored: StoredMessages | undefined = new StoredMessages();
   #options: PromptOptions;
   #prompt = new SystemPrompt();
@@ -145,24 +135,28 @@ export class ContextIndex {
   #cacheRead: number | null = null;
   /** Where the messages came from: only those of a request tell what the provider has in its cache. */
   #source: "none" | "session" | "request" = "none";
-  #view: DashboardContext | undefined;
+  #counts: DashboardContext | undefined;
+  #contents: ContextContents | undefined;
 
-  constructor(pi: PiView, options: PromptOptions, usage: () => ContextUsage | null) {
+  constructor(pi: PiView, options: PromptOptions, meter: Pick<ContextMeter, "usage" | "reading">) {
     this.#pi = pi;
     this.#options = options;
-    this.#usage = usage;
+    this.#meter = meter;
   }
 
   get injectionCount(): number {
     return this.#injections.length;
   }
 
+  /** The context has another size; what it consists of is the same. */
   invalidate(): void {
-    this.#view = undefined;
+    this.#counts = undefined;
   }
 
-  follow(entry: SessionEntry): void {
-    if (entry.type === "compaction" || entry.type === "context_edit" || entry.type === "branch_summary") {
+  /** Whether the context consists of other texts since this entry. */
+  follow(entry: SessionEntry): boolean {
+    const rewrites = entry.type === "compaction" || entry.type === "context_edit" || entry.type === "branch_summary";
+    if (rewrites) {
       this.#cacheRead = null;
       this.#stored = undefined;
       this.#clear();
@@ -173,14 +167,17 @@ export class ContextIndex {
     }
     this.#stored?.addEntry(entry);
     this.invalidate();
+    return rewrites;
   }
 
-  prepare(options: PromptOptions): void {
+  /** Whether the prompt of the next request is another one. */
+  prepare(options: PromptOptions): boolean {
     const same = JSON.stringify(options) === JSON.stringify(this.#options);
     this.#options = options;
-    if (same) return;
+    if (same) return false;
     if (this.#source !== "none") this.#describePrompt();
     this.invalidate();
+    return true;
   }
 
   read(messages: readonly unknown[]): void {
@@ -192,10 +189,16 @@ export class ContextIndex {
     this.invalidate();
   }
 
-  get view(): DashboardContext {
+  get counts(): DashboardContext {
     this.#ensureFilled();
-    this.#view ??= this.#build();
-    return this.#view;
+    this.#counts ??= this.#count();
+    return this.#counts;
+  }
+
+  get contents(): ContextContents {
+    this.#ensureFilled();
+    this.#contents ??= { categories: this.#categories(), deferred: this.#deferred() };
+    return this.#contents;
   }
 
   /** What extensions added to the current request alone, for the Inspector. */
@@ -217,9 +220,7 @@ export class ContextIndex {
   inspect(blockId: string): ContextBlockInspection | null {
     this.#ensureFilled();
     const block = this.#messageBlocks.get(blockId) ?? this.#promptBlocks.get(blockId);
-    if (!block) return null;
-    const { name: title, ...item } = this.#item(block, 1);
-    return { ...item, categoryKey: block.category, title, content: block.text(), sourcePath: block.sourcePath ?? null };
+    return block ? { content: block.text(), sourcePath: block.sourcePath ?? null } : null;
   }
 
   #sharedPrefix(messages: readonly unknown[], injected: Set<number>): number {
@@ -242,6 +243,7 @@ export class ContextIndex {
     this.#ephemeral.clear();
     this.#injections = [];
     this.#shared = undefined;
+    this.#contents = undefined;
   }
 
   #fill(messages: readonly unknown[], injected: Set<number>, shared?: number): void {
@@ -249,6 +251,7 @@ export class ContextIndex {
     if (!from) this.#clear();
     this.#ephemeral = injected;
     this.#shared = shared;
+    this.#contents = undefined;
     let promptChanged = !messages.length;
     for (let at = from; at < messages.length; at++) {
       const message = messages[at];
@@ -270,6 +273,7 @@ export class ContextIndex {
 
   #describePrompt(): void {
     this.#promptBlocks = this.#prompt.blocks(this.#pi, this.#options);
+    this.#contents = undefined;
   }
 
   /** Before the first request of a resumed session, its stored messages tell what the context will be. */
@@ -283,31 +287,10 @@ export class ContextIndex {
     this.#fill(messages, new Set());
   }
 
-  get #cache(): PromptCache {
-    const tokens = this.#cacheRead || null;
-    return { tokens, end: this.#shared ?? (tokens ? Math.max(0, this.#messages.length - 1) : 0) };
-  }
-
-  #item(block: ContextBlock, scale: number, cache = this.#cache): ContextCategoryItem {
-    const { id, title, badge, characters, harness = false, ephemeral = false, messageIndex = -1 } = block;
-    const cached = cache.tokens !== null && !ephemeral && messageIndex < cache.end;
-    return {
-      blockId: id,
-      name: title,
-      badge,
-      tokens: Math.round(estimatedTokens(characters) * scale),
-      rawChars: characters,
-      isHarness: harness,
-      isEphemeral: ephemeral,
-      cacheStatus: cached ? "cached" : "fresh",
-    };
-  }
-
-  #build(): DashboardContext {
-    const usage = this.#usage();
+  #count(): DashboardContext {
+    const { usage, reading } = this.#meter;
     const contextWindow = usage?.contextWindow ?? this.#pi.model?.contextWindow ?? null;
     const reserve = this.#pi.reserveTokens ?? DEFAULT_RESERVE;
-    const compactionLimit = contextWindow === null ? null : Math.max(0, contextWindow - reserve);
     const estimate = CATEGORY_KEYS.reduce((sum, key) => sum + estimatedTokens(this.#characters(key)), 0);
     const counted = usage?.tokens ?? null;
     const usedTokens = counted ?? (estimate || null);
@@ -315,14 +298,11 @@ export class ContextIndex {
     return {
       usedTokens,
       contextWindow,
-      compactionLimit,
       remainingTokens: roomBelow(contextWindow, usedTokens),
-      toCompactionTokens: roomBelow(compactionLimit, usedTokens),
+      toCompactionTokens: roomBelow(contextWindow === null ? null : Math.max(0, contextWindow - reserve), usedTokens),
       percent: usage?.percent ?? share,
-      calibrated: counted !== null && estimate > 0,
-      cacheBoundaryTokens: this.#cache.tokens,
-      categories: this.#categories(counted, estimate),
-      deferred: this.#deferred(),
+      isEstimated: usedTokens !== null && (counted === null || reading?.basis === "estimated"),
+      cacheBoundaryTokens: this.#cacheRead || null,
     };
   }
 
@@ -330,35 +310,42 @@ export class ContextIndex {
     return this.#promptBlocks.characters(key) + this.#messageBlocks.characters(key);
   }
 
-  /** The categories that hold anything, scaled so that they add up to what the provider counted. */
-  #categories(counted: number | null, estimate: number): ContextCategoryRow[] {
-    const scale = counted !== null && estimate > 0 ? counted / estimate : 1;
-    const cache = this.#cache;
+  #categories(): ContextCategoryRow[] {
+    // What the first request of a resumed session shares with the one before it is not known, but it adds one message.
+    const end = this.#shared ?? Math.max(0, this.#messages.length - 1);
     return CATEGORY_KEYS.flatMap((key) => {
       const rawChars = this.#characters(key);
       const blocks = [...this.#promptBlocks.blocks(key), ...this.#messageBlocks.blocks(key)];
       if (!rawChars && !blocks.length) return [];
-      const items = blocks.map((block) => this.#item(block, scale, cache));
-      const raw = estimatedTokens(rawChars);
-      const tokens = Math.round(raw * scale);
-      const pct = counted ? (tokens / counted) * 100 : estimate ? (raw / estimate) * 100 : 0;
-      return { key, label: CATEGORIES[key], tokens, rawChars, pct, cacheStatus: statusOf(items), items };
-    }).toSorted((a, b) => b.tokens - a.tokens);
+      const items = blocks.map((block): ContextCategoryItem => {
+        const { id, title, badge, characters, harness = false, ephemeral = false, messageIndex = -1 } = block;
+        return {
+          blockId: id,
+          name: title,
+          badge,
+          rawChars: characters,
+          isHarness: harness,
+          isEphemeral: ephemeral,
+          isShared: !ephemeral && messageIndex < end,
+        };
+      });
+      return { key, label: CATEGORIES[key], rawChars, shared: items.filter(({ isShared }) => isShared).length, items };
+    });
   }
 
-  /** What the model could get but has not: tools that are off, and skills and prompts by name. */
+  /** Tools that are off, and skills and prompts the model knows by name. */
   #deferred(): ContextDeferredRow[] {
     const { tools, activeTools, commands } = this.#pi;
     const inactive = activeTools ? tools.filter(({ name }) => !activeTools.has(name)) : [];
     return [
       ...deferredRow(
         "inactive_tools",
-        "Inactive / Hidden Tools",
+        "Tools",
         inactive.map(({ name, description, exposure }) => ({ name, badge: exposure ?? "inactive", description })),
       ),
       ...deferredRow(
         "deferred_skills",
-        "Deferred Skills & Prompts",
+        "Skills and prompts",
         commands.flatMap(({ name, description, source }) =>
           source === "skill" || source === "prompt" ? { name, badge: source, description } : [],
         ),

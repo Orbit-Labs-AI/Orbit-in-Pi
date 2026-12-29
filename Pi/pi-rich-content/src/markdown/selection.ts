@@ -1,6 +1,7 @@
 import { patchMethods } from "../host/patch.ts";
 import { selectedRows, type Selection, type DrawnScreen } from "../host/selected-rows.ts";
 import { PICTURE_CELLS, PLACEHOLDER, PLACEHOLDER_RUN, placements, unfolded } from "../terminal/kitty-wire.ts";
+import { WrittenCode, type DrawnCode } from "./written-code.ts";
 
 type Tui = Pick<
   typeof import("@earendil-works/pi-tui"),
@@ -10,11 +11,31 @@ type Tui = Pick<
 export type RowRole =
   | { kind: "rule" }
   | { kind: "quote" }
-  | { kind: "code"; text: string; continued: boolean; offset: number; width: number }
-  /** `columns` has where the text of each cell begins and ends in this line of the row. */
-  | { kind: "table"; cells: readonly string[]; columns: readonly (readonly [number, number])[]; continued: boolean };
+  /** A line of code from one letter to another, in so many columns behind `offset` others. */
+  | { kind: "code"; code: DrawnCode; line: number; from: number; to: number; offset: number; width: number }
+  | TableRow;
+interface Cells {
+  readonly cells: readonly string[];
+  /** Where the text of each cell begins and ends in this line of the row, or all of an empty cell. */
+  readonly columns: readonly (readonly [number, number])[];
+}
+interface TableRow extends Cells {
+  readonly kind: "table";
+  readonly continued: boolean;
+  /** A record shows just one column at a time, not a full set of empty positions for every field. */
+  readonly firstColumn?: number;
+  /** The row above this one, where a table without room for its columns has its titles beside the values. */
+  readonly titles?: Cells | undefined;
+}
 type Placed<Kind> = Extract<RowRole, { kind: Kind }> & { column: number };
-type PlacedRole = Exclude<RowRole, { kind: "code" | "table" }> | Placed<"code"> | Placed<"table">;
+type PlacedRole =
+  | Exclude<RowRole, { kind: "quote" | "code" | "table" }>
+  | Placed<"quote">
+  | Placed<"code">
+  | Placed<"table">;
+/** What each row of a component stands for. */
+type Roles = readonly PlacedRole[][];
+type CodeReader = ReturnType<WrittenCode["next"]>;
 
 interface SelectedRow {
   line: string;
@@ -35,8 +56,11 @@ interface SelectedCells {
 }
 
 const MARKER = /\x1b\]5379;(\d+)\x07/g;
-const QUOTE_BARS = /^\s*(?:│ ?)+/;
+/** What Pi draws before each line of a quotation. */
+const BAR = "│ ";
 const PUNCTUATION = /^\s*\p{P}*\s*$/u;
+
+const isCode = (role: PlacedRole): role is Placed<"code"> => role.kind === "code";
 
 /** Adds a row. One that only goes on with a tall formula has at most the punctuation that belongs behind it. */
 function append(out: string[], text: string, goesOn: boolean): void {
@@ -44,21 +68,42 @@ function append(out: string[], text: string, goesOn: boolean): void {
   else out.push(text);
 }
 
+/** What the rows that were drawn of a text stand for. */
+const drawnRoles = new WeakMap<readonly string[], readonly PlacedRole[][]>();
+const originals = new WeakMap<Roles, { source: string; reader: CopyRoles }>();
+export const rolesOf = (rows: readonly string[]): readonly PlacedRole[][] => drawnRoles.get(rows) ?? [];
+
+/** The columns of a row in which its text stands: no rule, no frame and no bar of a quotation. */
+export function textColumns(roles: readonly PlacedRole[], width: number): (readonly [number, number])[] {
+  if (roles.some(({ kind }) => kind === "rule")) return [];
+  const columns: (readonly [number, number])[] = [];
+  let from = 0;
+  for (const role of roles) {
+    if (role.kind === "table") return role.columns.map((ends) => [role.column + ends[0], role.column + ends[1]]);
+    if (role.kind === "code") return [[role.column, role.column + role.width]];
+    if (role.kind !== "quote") continue;
+    if (role.column > from) columns.push([from, role.column]);
+    from = role.column + BAR.length;
+  }
+  return [...columns, [from, Math.max(from, width)]];
+}
+
 /** A zero-width marker that attaches `roles[index]` to the row it starts; removed before the row is displayed. */
 export const roleMarker = (index: number): string => `\x1b]5379;${index}\x07`;
 
 export class CopyRoles {
   readonly #tui: Tui;
-  readonly #rows = new WeakMap<readonly string[], readonly PlacedRole[][]>();
+  readonly #rows = drawnRoles;
   readonly #formulas = new Map<number, { latex: string; tall: boolean }>();
 
   constructor(tui: Tui) {
     this.#tui = tui;
   }
 
+  /** Takes the markers out of the rows drawn of a source, and notes what they say. */
   clean(
     rows: readonly string[],
-    roles: readonly RowRole[],
+    { roles, source }: { roles: readonly RowRole[]; source: string },
     previous?: readonly string[],
     shared = 0,
   ): readonly string[] {
@@ -72,12 +117,14 @@ export class CopyRoles {
           const cleaned = row.replace(MARKER, (_marker, index: string, at: number) => {
             const role = roles[Number(index)];
             if (!role) return "";
-            if (role.kind !== "code" && role.kind !== "table") {
+            if (role.kind === "rule") {
               placed.push(role);
               return "";
             }
-            const before = row.slice(0, at).replace(MARKER, "");
-            const column = this.#tui.visibleWidth(this.#tui.stripTerminalSequences(before));
+            const plain = (part: string): string => this.#tui.stripTerminalSequences(part.replace(MARKER, ""));
+            // Where a quotation has no room for its bar, Pi draws none.
+            if (role.kind === "quote" && !plain(row.slice(at)).startsWith(BAR)) return "";
+            const column = this.#tui.visibleWidth(plain(row.slice(0, at)));
             placed.push({ ...role, column: role.kind === "code" ? column + role.offset : column });
             return "";
           });
@@ -85,7 +132,10 @@ export class CopyRoles {
           return cleaned;
         });
     const result = shared && previous ? previous.slice(0, shared).concat(tail) : tail;
-    if (tagged.length) this.#rows.set(result, tagged);
+    if (tagged.length) {
+      this.#rows.set(result, tagged);
+      originals.set(tagged, { source, reader: this });
+    }
     return result;
   }
 
@@ -102,45 +152,94 @@ export class CopyRoles {
     const drawn = selection ? selectedRows(screen?.currentLayout?.root, selection, this.#rows) : undefined;
     const out: string[] = [];
     const emitted = new Map<number, number>();
+    const readers = new Map<Roles, readonly CodeReader[]>();
     let codeOpen = false;
+    let titles: SelectedCells | undefined;
     let chosen: SelectedCells | undefined;
     for (const row of rows) {
-      const { value: roles = [], left = 0 } = drawn?.get(row.position ?? -1) ?? {};
+      const { value: roles = [], left = 0, values = [], index = 0 } = drawn?.get(row.position ?? -1) ?? {};
       if (!row.text.includes(PLACEHOLDER)) emitted.clear();
       const cells = roles.find((role): role is Placed<"table"> => role.kind === "table");
-      if (chosen && !cells?.continued) {
-        this.#addCells(out, chosen);
-        chosen = undefined;
+      if (!cells?.continued) {
+        this.#addCells(out, titles, chosen);
+        titles = chosen = undefined;
       }
       if (cells || roles.some((role) => role.kind === "rule")) {
-        if (cells) chosen = this.#choose(cells, row, left, chosen);
+        if (cells) {
+          const start = left + cells.column;
+          titles = cells.titles && this.#choose(cells.titles, row, start, titles, cells.firstColumn);
+          chosen = this.#choose(cells, row, start, chosen, cells.firstColumn);
+        }
         codeOpen = false;
         continue;
       }
-      const code = roles.find((role): role is Placed<"code"> => role.kind === "code");
+      const code = roles.find(isCode);
       if (code) {
-        const from = code.column + left;
-        const whole = row.start <= from && row.end >= from + code.width;
-        const piece = whole ? code.text : row.text.slice(Math.max(0, from - row.start));
-        if (code.continued && codeOpen) out[out.length - 1] += piece;
+        if (!readers.has(values)) readers.set(values, this.#readers(values));
+        const piece = readers.get(values)![index]!(code.line, ...this.#letters(code, row, left));
+        if (code.from && codeOpen) out[out.length - 1] += piece;
         else out.push(piece);
         codeOpen = true;
         continue;
       }
       codeOpen = false;
       const quoted = roles.some((role) => role.kind === "quote");
-      this.#addRow(out, quoted ? { ...row, text: row.text.replace(QUOTE_BARS, "") } : row, emitted);
+      this.#addRow(out, quoted ? this.#withoutBars(row, roles, left) : row, emitted);
     }
-    if (chosen) this.#addCells(out, chosen);
+    this.#addCells(out, titles, chosen);
     return out.join("\n");
   }
 
+  /** What is selected of a row between two of its columns. */
+  #selected({ end, line, start }: SelectedRow, from: number, to: number): string {
+    const first = Math.max(from, start);
+    const count = Math.max(0, Math.min(to, end) - first);
+    return this.#tui.stripTerminalSequences(this.#tui.sliceByColumn(line, first, count, true));
+  }
+
+  /** A row of a quotation without its bars, nor the margin before them. */
+  #withoutBars(row: SelectedRow, roles: readonly PlacedRole[], left: number): SelectedRow {
+    const parts = textColumns(roles, this.#tui.visibleWidth(row.line) - left).map(([from, to]) =>
+      this.#selected(row, from + left, to + left),
+    );
+    const text = parts.filter((part, index) => index === parts.length - 1 || part.trim()).join("");
+    return { ...row, text: text.trimEnd() };
+  }
+
+  /** For each row of a component with code, what tells how its line was written. */
+  #readers(roles: Roles): readonly CodeReader[] {
+    const source = new WrittenCode(originals.get(roles)?.source ?? "");
+    let reader: CodeReader;
+    return roles.map((placed) => {
+      const code = placed.find(isCode);
+      if (code && !code.line && !code.from) reader = source.next(code.code);
+      return reader;
+    });
+  }
+
+  /** From which letter of its line to which one a row with code is selected. */
+  #letters({ code, column, from, line, to, width }: Placed<"code">, row: SelectedRow, left: number): [number, number] {
+    const shown = code.lines[line]!.slice(from, to);
+    const before = (end: number): number => this.#tui.sliceByColumn(shown, 0, end - column - left, true).length;
+    return [
+      row.start > column + left ? from + before(row.start) : from,
+      row.end < column + left + width ? from + before(row.end) : to,
+    ];
+  }
+
   /** The cells whose text the selection touches in a line of a row, together with those in its lines before. */
-  #choose(role: Placed<"table">, row: SelectedRow, left: number, before?: SelectedCells): SelectedCells | undefined {
+  #choose(
+    role: Cells,
+    row: SelectedRow,
+    left: number,
+    before: SelectedCells | undefined,
+    firstColumn = 0,
+  ): SelectedCells | undefined {
     let chosen = before;
-    for (const [index, [from, to]] of role.columns.entries()) {
-      const start = Math.max(from + role.column + left, row.start);
-      const end = Math.min(to + role.column + left, row.end);
+    for (const [i, [from, to]] of role.columns.entries()) {
+      const index = firstColumn + i;
+      const start = Math.max(from + left, row.start);
+      const end = Math.min(to + left, row.end);
       if (start >= end) continue;
       chosen ??= { cells: role.cells, parts: new Map(), first: index, last: index, lines: 0 };
       chosen.first = Math.min(chosen.first, index);
@@ -154,23 +253,25 @@ export class CopyRoles {
   }
 
   /** Adds cells with tabs between them. Those of a row with several lines are whole: its lines have parts of them all. */
-  #addCells(out: string[], { cells, first, last, lines, parts }: SelectedCells): void {
+  #addCells(out: string[], ...rows: readonly (SelectedCells | undefined)[]): void {
+    for (const row of rows) if (row) out.push(this.#cellsText(row));
+  }
+
+  #cellsText({ cells, first, last, lines, parts }: SelectedCells): string {
     const textOf = (cell: string, index: number): string => {
-      if (lines > 1) return this.#cellText(cell);
+      if (lines > 1) return this.cellText(cell);
       const text: string[] = [];
       const part = parts.get(first + index);
       if (part) this.#addRow(text, part, new Map());
       return text.join(" ").trim();
     };
-    out.push(
-      cells
-        .slice(first, last + 1)
-        .map(textOf)
-        .join("\t"),
-    );
+    return cells
+      .slice(first, last + 1)
+      .map(textOf)
+      .join("\t");
   }
 
-  #cellText(cell: string): string {
+  cellText(cell: string): string {
     const lines: string[] = [];
     for (const line of unfolded(cell).split("\n")) {
       let goesOn = false;
@@ -212,6 +313,14 @@ export class CopyRoles {
   }
 }
 
+/** The same words as Copy, including a wrapped cell whose lines don't form one terminal selection. */
+export function copiedCell(rows: readonly string[], first: number, column: number, titles = false): string | undefined {
+  const roles = rolesOf(rows);
+  const row = roles[first]?.find((role) => role.kind === "table");
+  const cell = (titles ? row?.titles : row)?.cells[column];
+  return cell !== undefined ? originals.get(roles)?.reader.cellText(cell) : undefined;
+}
+
 type SelectionColumns = (
   line: string,
   row: number,
@@ -247,13 +356,9 @@ export function installSelectionCopy(tui: Tui, roles: CopyRoles) {
         if (text === undefined || !rows.length) return text;
         const lines = text.split("\n");
         if (lines.length !== rows.length) return text;
-        return (
-          roles.text(
-            rows.map((row, index) => ({ ...row, text: lines[index]! })),
-            this,
-            selection,
-          ) || text
-        );
+        const selected = rows.map((row, index) => ({ ...row, text: lines[index]! }));
+        // Of rows that are only drawn there is nothing to copy.
+        return roles.text(selected, this, selection) || undefined;
       } finally {
         capture = outer;
       }

@@ -59,15 +59,6 @@ function makeMockProvider(snap) {
     inspectContextBlock(blockId) {
       if (blockId !== "sys:rex_terminal") return null;
       return {
-        blockId: "sys:rex_terminal",
-        categoryKey: "harness",
-        title: "rex_terminal section",
-        badge: "harness",
-        tokens: 2400,
-        rawChars: 9600,
-        isHarness: true,
-        isEphemeral: false,
-        cacheStatus: "cached",
         content: "Garden map preview.\nLabel each plant in both languages.",
         sourcePath: "/fixture/AGENTS.md",
       };
@@ -75,44 +66,29 @@ function makeMockProvider(snap) {
     inspectCodemodeSpan(callId, spanId) {
       const ex = snap.codemode.executions.find((e) => e.callId === callId);
       if (!ex) return null;
-      const sp = spanId ? (ex.spans.find((s) => s.spanId === spanId) ?? null) : null;
+      const sp = ex.spans.find((s) => s.spanId === spanId);
       return {
-        callId,
-        spanId: sp?.spanId ?? null,
-        title: sp?.name ?? callId,
-        status: sp?.status ?? ex.status,
-        wallMs: ex.wallMs,
-        totalWorkMs: ex.totalWorkMs,
-        peakConcurrency: ex.peakConcurrency,
         scriptCode: "await Promise.all([tools.read('a.ts'), models.classify('x')])",
-        span: sp,
-        argsText: sp?.model ?? '{"path":"a.ts"}',
-        resultPreview: '{"label":"performance"}',
+        argsText: sp && (sp.model ?? '{"path":"a.ts"}'),
+        resultPreview: sp && '{"label":"performance"}',
         error: sp?.error ?? null,
-        modelUsageTokens: ex.modelUsageTokens,
-        costUsd: sp?.costUsd ?? ex.costUsd,
       };
     },
     inspectAgent(agentKey) {
       const node = snap.agents.nodes.find((n) => n.agentKey === agentKey);
       if (!node) return null;
       return {
-        node,
         requests: [
           {
-            requestId: "req-1",
             provider: node.provider,
             model: node.model,
             state: "complete",
             stopReason: "stop",
             ttftMs: 920,
-            responseMs: 3200,
             effTps: 91.5,
             input: 1800,
             output: 700,
-            reasoning: 200,
             cacheRead: 7000,
-            cacheWrite: 0,
             costUsd: 0.021,
           },
         ],
@@ -140,5 +116,7 @@ export function display(snapshot, { ask, look = { theme: "dark", truecolor: true
     close: () => close?.(),
     refresh: () => refresh?.(),
   };
-  return { questions, ...dashboardScreen(host, look, snapshot) };
+  // Pi's theme is the one the dashboard was opened in.
+  const session = snapshot && { ...snapshot.session, appearance: look.theme };
+  return { questions, ...dashboardScreen(host, look, snapshot && { ...snapshot, session }) };
 }

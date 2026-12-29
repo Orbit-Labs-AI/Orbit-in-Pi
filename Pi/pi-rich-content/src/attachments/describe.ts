@@ -1,6 +1,13 @@
 import { formatBytes } from "../kit/text.ts";
-import { describeQuote } from "../replies/quote.ts";
-import type { Attachment, FileAttachment, ImageAttachment, ImageDimensions } from "./attachment.ts";
+import { describePassage } from "../replies/reply.ts";
+import {
+  isReply,
+  type Attachment,
+  type FileAttachment,
+  type ImageAttachment,
+  type ImageDimensions,
+  type ReplyAttachment,
+} from "./attachment.ts";
 
 const pixels = (size: ImageDimensions | undefined): string | undefined => size && `${size.widthPx}×${size.heightPx}`;
 
@@ -31,7 +38,13 @@ export function describeFile({
   return kind === "folder" || sizeBytes === undefined ? name : `${name} · ${formatBytes(sizeBytes)}`;
 }
 
-export function describeAttachment(item: Attachment): string {
-  if (item.kind === "reply") return describeQuote(item.quote);
+/** What a reply is about: its first passage, and how many there are. */
+export function aboutReply({ passages }: Pick<ReplyAttachment, "passages">): string {
+  return (passages.length === 1 ? "" : `${passages.length} passages · `) + describePassage(passages[0]);
+}
+
+/** What stands behind the label of an attachment of the draft: a file or, for a reply, what the user wrote. */
+export function describeDraft(item: Attachment): string {
+  if (isReply(item)) return item.comment || aboutReply(item);
   return item.kind === "image" ? describePicture(item) : describeFile(item);
 }

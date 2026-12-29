@@ -5,7 +5,7 @@ import { Editor } from "@earendil-works/pi-tui";
 import { namedType } from "../files/types.ts";
 import { patchMethods, type MethodPatch } from "../host/patch.ts";
 import type { SessionScope } from "../host/scope.ts";
-import { chipText, hasChip, segmentsWithChips } from "../messages/chips.ts";
+import { chipsIn, chipText, hasChip, segmentsWithChips, type Chip } from "../messages/chips.ts";
 import type { CompletionItem, PromptEditor } from "./editor-contract.ts";
 import { takesChips } from "./paste.ts";
 import type { PromptRecall } from "./recall.ts";
@@ -29,18 +29,28 @@ export class EditorChips {
   readonly #options: EditorChipsOptions;
   readonly #patch: MethodPatch | undefined;
   #inserting = false;
-  /** What `addLine` is about to put into the editor. */
-  #line: string | undefined;
+  #chip: string | undefined;
+  #prompt: PromptEditor | undefined;
+  /** What arrived while Ctrl+G or a dialog held an older copy of the text. */
+  readonly #unseen = new Set<string>();
 
   constructor(options: EditorChipsOptions) {
     this.#options = options;
     // SAFETY: these are private methods of tui.Editor; patchMethods replaces them only when they are all there.
     const prototype = Editor.prototype as unknown as PromptEditor;
     const chipsFor = (editor: PromptEditor, text: string) => this.#chipsFor(editor, text);
-    const lineFor = (editor: PromptEditor) => this.#lineFor(editor);
+    const chipFor = (editor: PromptEditor) => this.#chipFor(editor);
     const insert = (write: () => void) => this.#insert(write);
     const mention = (editor: PromptEditor, item: CompletionItem) => this.#mention(editor, item);
-    const isPrompt = (editor: PromptEditor): boolean => editor instanceof CustomEditor;
+    const isPrompt = (editor: PromptEditor): boolean => {
+      if (!(editor instanceof CustomEditor)) return false;
+      this.#prompt = editor;
+      return true;
+    };
+    const unseen = this.#unseen;
+    const restore = (editor: PromptEditor, before: string): void => {
+      for (const chip of unseen) if (before.includes(chip) && !editor.getText().includes(chip)) this.addChip(chip);
+    };
     const { recall, store } = options;
     this.#patch = patchMethods(
       prototype,
@@ -52,11 +62,13 @@ export class EditorChips {
         },
         render(width: number) {
           const rows = native.render.call(this, width);
-          return isPrompt(this) ? options.linked(this.getText(), rows) : rows;
+          if (!isPrompt(this)) return rows;
+          unseen.clear();
+          return options.linked(this.getText(), rows);
         },
         handlePaste(text: string) {
-          const line = isPrompt(this) ? lineFor(this) : undefined;
-          const shown = line ?? (isPrompt(this) ? chipsFor(this, text) : undefined);
+          const chip = isPrompt(this) ? chipFor(this) : undefined;
+          const shown = chip ?? (isPrompt(this) ? chipsFor(this, text) : undefined);
           if (shown === undefined) {
             native.handlePaste.call(this, text);
             return;
@@ -65,7 +77,6 @@ export class EditorChips {
           this.exitHistoryBrowsing?.();
           this.lastAction = null;
           this.pushUndoSnapshot?.();
-          if (line !== undefined && this.state) this.setCursorCol(this.state.lines[this.state.cursorLine]?.length ?? 0);
           insert(() => native.insertTextAtCursorInternal.call(this, shown));
         },
         insertTextAtCursorInternal(text: string) {
@@ -77,11 +88,15 @@ export class EditorChips {
           if (isPrompt(this)) mention(this, item);
         },
         setText(text: string) {
-          native.setText.call(this, isPrompt(this) ? recall.returned(text) : text);
+          if (!isPrompt(this)) return native.setText.call(this, text);
+          const before = this.getText();
+          native.setText.call(this, recall.returned(text));
+          if (unseen.size) restore(this, before);
         },
         addToHistory(text: string) {
-          native.addToHistory.call(this, text);
-          if (isPrompt(this)) recall.submitted(text, this.getText());
+          if (!isPrompt(this)) return native.addToHistory.call(this, text);
+          unseen.clear();
+          native.addToHistory.call(this, recall.submitted(text, this.getText()));
         },
         navigateHistory(direction: 1 | -1) {
           const navigate = (): void => native.navigateHistory.call(this, direction);
@@ -97,14 +112,65 @@ export class EditorChips {
     return this.#patch !== undefined;
   }
 
-  /** Adds a line below the one the cursor is on, as one step to undo. Pi's own way in leads to the editor in use. */
-  addLine(text: string): void {
-    this.#line = text;
+  addChip(text: string): void {
+    this.#chip = text;
+    this.#unseen.add(text);
     try {
       this.#options.scope.ctx.ui.pasteToEditor(text);
     } finally {
-      this.#line = undefined;
+      this.#chip = undefined;
     }
+  }
+
+  /** The number of the chip the cursor is at or right behind, of any kind or of this one. */
+  atCursor(kind?: Chip["kind"]): number | undefined {
+    const editor = this.#prompt;
+    if (!editor) return;
+    const { line, col } = editor.getCursor();
+    const row = editor.state?.lines[line] ?? "";
+    return chipsIn(row).findLast(
+      (chip) =>
+        (!kind || chip.kind === kind) &&
+        chip.from <= col &&
+        (chip.to >= col || (chip.to === col - 1 && row[chip.to] === " ")) &&
+        this.#options.store.knows(chip),
+    )?.id;
+  }
+
+  edited(): void {
+    this.#prompt?.exitHistoryBrowsing?.();
+    this.#options.recall.edited();
+    this.#options.changed();
+  }
+
+  remove(id: number): void {
+    const { scope } = this.#options;
+    const editor = this.#prompt;
+    const chip = chipText({ id, kind: "reply" });
+    this.#unseen.delete(chip);
+    const text = editor?.getText() ?? scope.ctx.ui.getEditorText();
+    const lines = text.split("\n");
+    const cursor = editor?.getCursor();
+    let column = cursor?.col ?? 0;
+    for (const [i, line] of lines.entries()) {
+      let row = line;
+      for (const match of chipsIn(line).reverse()) {
+        if (match.kind !== "reply" || match.id !== id) continue;
+        const end = match.to + Number(row[match.to] === " ");
+        row = row.slice(0, match.from) + row.slice(end);
+        if (i === cursor?.line) column -= Math.max(0, Math.min(column, end) - match.from);
+      }
+      lines[i] = row;
+    }
+    if (editor && cursor && editor.state) {
+      editor.cancelAutocomplete?.();
+      editor.lastAction = null;
+      editor.pushUndoSnapshot?.();
+      editor.setTextInternal(lines.join("\n"));
+      editor.state.cursorLine = cursor.line;
+      editor.setCursorCol(column);
+    } else scope.ctx.ui.setEditorText(lines.join("\n"));
+    this.edited();
   }
 
   dispose(): void {
@@ -116,10 +182,13 @@ export class EditorChips {
     return scope.enabled && scope.settings.get("attachments.enabled");
   }
 
-  #lineFor({ state }: PromptEditor): string | undefined {
-    const text = this.#line;
-    this.#line = undefined;
-    return text !== undefined && state?.lines[state.cursorLine]?.trim() ? `\n${text}` : text;
+  #chipFor(editor: PromptEditor): string | undefined {
+    const chip = this.#chip;
+    this.#chip = undefined;
+    if (!chip) return;
+    const { line, col } = editor.getCursor();
+    const row = editor.state?.lines[line] ?? "";
+    return (/\S/.test(row.charAt(col - 1)) ? " " : "") + chip + (/\s/.test(row.charAt(col)) ? "" : " ");
   }
 
   #chipsFor(editor: PromptEditor, pasted: string): string | undefined {

@@ -129,7 +129,7 @@ test("a failing part fails the answer, names the part and stops the others", asy
   });
   assert.equal(result.status, "failed");
   assert.equal(result.error, "offline (part 2 of 8)");
-  assert.equal(signals.length, 5, "Only the failing part retries; no new part starts after final failure");
+  assert.equal(signals.length, 4, "No new part starts after a final failure");
   assert.ok(
     signals.every((signal) => signal.aborted),
     "Parts still running are stopped",

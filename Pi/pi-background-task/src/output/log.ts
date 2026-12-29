@@ -1,10 +1,17 @@
-import { orUndefined } from "../async.ts";
+import { existsSync } from "node:fs";
+import { endMark, MAX_LOG_BYTES } from "../protocol.mjs";
 import { openOwnFile } from "../records/files.ts";
 import { endsInsideSequence, plainOutput } from "./plain.ts";
 
-const MIN_BYTES = 4;
+/** Any character fits. */
+export const MIN_BYTES = 4;
 const MAX_BYTES = 64 * 1024;
 const PAGE_BYTES = 16 * 1024;
+/** What is longer goes on from page to page: a progress bar that was drawn a thousand times is one line. */
+const LONG_LINE = 4 * 1024;
+
+/** Otherwise the log of a server just seems to stand still. */
+const FULL = "\n[pi-background-task: output.log is full; the last 64 KiB of the output follow when the task ends]\n";
 
 /** A page of a task's output; sessions keep it as the details of task_logs. */
 export interface LogChunk {
@@ -22,6 +29,8 @@ export interface PageOptions {
   readonly offset?: number | undefined;
   readonly limit?: number | undefined;
   readonly plain?: boolean | undefined;
+  /** Where the page leaves a line that is not whole to its neighbour; the other side is where that one ended. */
+  readonly cut?: "start" | "end" | undefined;
 }
 
 const isContinuation = (byte: number | undefined): boolean => byte !== undefined && (byte & 0xc0) === 0x80;
@@ -53,14 +62,15 @@ function wholeSequences(bytes: Buffer, length: number): number {
   return open ? escape : length;
 }
 
-async function readRange(path: string, offset: number, limit: number) {
+async function readRange(path: string, offset: number, limit: number, atLine: boolean) {
   const handle = await openOwnFile(path);
   try {
     const { size } = await handle.stat();
     const start = offset < 0 ? Math.max(0, size + offset) : Math.min(offset, size);
     const buffer = Buffer.alloc(Math.min(limit, size - start));
     const bytes = buffer.subarray(0, (await handle.read(buffer, 0, buffer.length, start)).bytesRead);
-    const skipped = offset < 0 && start > 0 ? splitStart(bytes) : 0;
+    const line = atLine && start > 0 ? bytes.subarray(0, LONG_LINE).indexOf("\n") + 1 : 0;
+    const skipped = line || (start > 0 && (atLine || offset < 0) ? splitStart(bytes) : 0);
     return { size, start: start + skipped, bytes: bytes.subarray(skipped) };
   } finally {
     await handle.close();
@@ -68,27 +78,25 @@ async function readRange(path: string, offset: number, limit: number) {
 }
 
 export async function readLogChunk(taskId: string, path: string, options: PageOptions = {}): Promise<LogChunk> {
-  const { offset = 0, limit = PAGE_BYTES, plain = true } = options;
+  const { offset = 0, limit = PAGE_BYTES, plain = true, cut } = options;
   if (!Number.isSafeInteger(offset)) throw new Error("offset must be an integer");
   if (!Number.isSafeInteger(limit) || limit < MIN_BYTES || limit > MAX_BYTES)
     throw new Error(`limitBytes must be between ${MIN_BYTES} and ${MAX_BYTES}`);
-  const { size, start, bytes } = await readRange(path, offset, limit);
+  const { size, start, bytes } = await readRange(path, offset, limit, cut === "start");
   const last = start + bytes.length >= size;
-  const length = last ? bytes.length : wholeSequences(bytes, wholeCharacters(bytes));
+  const lines = cut === "end" ? bytes.lastIndexOf("\n") + 1 : 0;
+  const endsLine = lines > 0 && bytes.length - lines < LONG_LINE;
+  const length = last ? bytes.length : endsLine ? lines : wholeSequences(bytes, wholeCharacters(bytes));
   const raw = bytes.subarray(0, length).toString("utf8");
   const nextOffset = start + length;
+  const notice = last && size === MAX_LOG_BYTES && !existsSync(endMark(path)) ? FULL : "";
   return {
     taskId,
     source: "log",
-    text: plain ? plainOutput(raw) : raw,
+    text: (plain ? plainOutput(raw) : raw) + notice,
     offset: start,
     nextOffset,
     endOfLog: nextOffset >= size,
     truncated: nextOffset < size,
   };
-}
-
-export async function readLogTail(path: string, bytes: number): Promise<string> {
-  const chunk = await orUndefined(readLogChunk("", path, { offset: -bytes, limit: bytes }));
-  return chunk?.text ?? "";
 }

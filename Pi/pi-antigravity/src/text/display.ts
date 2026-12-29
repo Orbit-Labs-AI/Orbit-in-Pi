@@ -36,9 +36,11 @@ export function displaySafe<T>(value: T, depth = 0, budget = new Budget()): T {
   if (depth > MAX_DEPTH) return CUT as T;
   if (Array.isArray(value)) return value.slice(0, MAX_ITEMS).map((item) => displaySafe(item, depth + 1, budget)) as T;
   const isMedia = typeof plainObject(value)?.mimeType === "string";
-  const fields = Object.entries(value).map(([name, item]) => [
-    name,
-    isMedia && name === "data" ? item : displaySafe(item, depth + 1, budget),
-  ]);
+  // Of a picture or a file only the size is ever shown.
+  const fields = Object.entries(value).map(([name, item]) =>
+    isMedia && (name === "data" || name === "blob") && typeof item === "string"
+      ? ["bytes", Buffer.byteLength(item, "base64")]
+      : [name, displaySafe(item, depth + 1, budget)],
+  );
   return Object.fromEntries(fields) as T;
 }

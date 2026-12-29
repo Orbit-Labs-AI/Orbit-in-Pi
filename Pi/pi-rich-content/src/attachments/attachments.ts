@@ -2,16 +2,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext, InputEvent, InputEventResult } from "@earendil-works/pi-coding-agent";
 import { Disposal } from "../host/disposal.ts";
 import type { SessionScope } from "../host/scope.ts";
+import { unfold, withReplies, type PromptRun, type Reply, type Passage } from "../kit/prompt.ts";
 import { chipText, referenceLine, withoutReferences } from "../messages/chips.ts";
 import { imagesOf, textOf, type Content } from "../messages/content.ts";
 import { imageSize } from "../pictures/fit-picture.ts";
-import { withPassages, type Quote, type WaitingQuote } from "../replies/quote.ts";
+import { saidIn } from "../replies/chat-passages.ts";
 import { REPLIED, saved } from "../replies/replied.ts";
+import { WaitingReplies } from "../replies/reply.ts";
 import {
   isFile,
   isImage,
   isReply,
-  quotesOf,
+  repliesOf,
   type Attachment,
   type ImageAttachment,
   type ReplyAttachment,
@@ -24,7 +26,7 @@ import { takesChips } from "./paste.ts";
 import { PngCache } from "./png-cache.ts";
 import { EditorChips } from "./prompt-editor.ts";
 import { PromptRecall } from "./recall.ts";
-import { sentPrompts } from "./sent.ts";
+import { sentPrompts, skillInvocation, type SentPrompt } from "./sent.ts";
 import { AttachmentStore } from "./store.ts";
 import { SentChips } from "./transcript.ts";
 import type { WorkingCopies } from "./working-copies.ts";
@@ -32,12 +34,14 @@ import type { WorkingCopies } from "./working-copies.ts";
 /** A send waits this long at most for compression, then sends the pasted bytes. */
 const COMPRESSION_WAIT_MS = 15_000;
 
-interface AttachmentsOptions extends ChipActions {
+function named([first, ...more]: Reply["passages"], change: (passage: Passage) => Passage): Reply["passages"] {
+  return [change(first), ...more.map(change)];
+}
+
+interface AttachmentsOptions extends Omit<ChipActions, "edit"> {
   readonly copies: Pick<WorkingCopies, "note">;
   /** What the model is told with this prompt, whatever is attached to it. */
   note?(): string | undefined;
-  /** Other passages wait at the prompt than before. */
-  waiting?(quotes: readonly WaitingQuote[]): void;
   /** The prompt held a command, and can take passages again. */
   free?(): void;
   readonly compressionWaitMs?: number;
@@ -50,6 +54,7 @@ interface AttachmentsOptions extends ChipActions {
  */
 export class Attachments {
   readonly widget: DraftBar;
+  readonly waiting: WaitingReplies;
   readonly #scope: SessionScope;
   readonly #options: AttachmentsOptions;
   readonly #undo = new Disposal();
@@ -61,6 +66,7 @@ export class Attachments {
   readonly #sent: SentChips;
   #waiting: readonly ReplyAttachment[] = [];
   #free = true;
+  #preparing = 0;
 
   constructor(scope: SessionScope, options: AttachmentsOptions) {
     this.#scope = scope;
@@ -77,22 +83,54 @@ export class Attachments {
     const prompts = sentPrompts();
     const { draft } = prompts;
     prompts.draft = undefined;
-    this.#links = new ChipLinks(scope, options);
+    this.#links = new ChipLinks(scope, { ...options, edit: (id) => this.waiting.open(id) });
     this.#sent = new SentChips({ scope, links: this.#links, pngs: this.#pngs });
     this.#undo.add(() => this.#sent.dispose());
     const store = new AttachmentStore(
       {
+        idle: () => !this.#preparing && scope.ctx.isIdle() && !scope.ctx.hasPendingMessages?.(),
         dimensions: imageSize,
         lastNumber: () => this.#sent.lastNumber,
         maxBytes: () => settings.get("attachments.maxMB") * 1024 * 1024,
         files: () => settings.get("attachments.files"),
         compress: (item) => compressor.compress(item),
       },
-      draft && draft.session === scope.ctx.sessionManager.getSessionId() ? draft.entries : [],
+      draft?.entries.map((kept) => {
+        if (draft.session === scope.ctx.sessionManager.getSessionId() || !isReply(kept.item)) return kept;
+        const { item } = kept;
+        const passages = named(item.passages, (passage) => {
+          const { kind, title } = passage.source;
+          if (kind !== "answer" || !/^(?:your answer|an earlier answer of yours|my message)/.test(title))
+            return passage;
+          return {
+            text: passage.text,
+            source: {
+              kind,
+              title: title === "my message" ? "my message in another chat" : "an answer in another chat",
+            },
+          };
+        });
+        return { item: { ...item, passages } };
+      }),
     );
     this.#store = store;
     this.#recall = new PromptRecall(scope, store, changed);
-    this.widget = new DraftBar({ scope, pngs: this.#pngs, draft: () => this.#draft(scope.ctx.ui.getEditorText()) });
+    this.waiting = new WaitingReplies({
+      list: () => store.active(scope.ctx.ui.getEditorText()).filter(isReply),
+      atCursor: () => this.#editor.atCursor("reply"),
+      add: (reply) => this.#add(reply),
+      change: (id, comment) => {
+        store.change(id, comment);
+        this.#editor.edited();
+      },
+      remove: (id) => this.#editor.remove(id),
+    });
+    this.widget = new DraftBar({
+      scope,
+      pngs: this.#pngs,
+      draft: () => this.#draft(scope.ctx.ui.getEditorText()),
+      atCursor: () => this.#editor.atCursor(),
+    });
     this.#editor = new EditorChips({
       scope,
       store,
@@ -102,6 +140,7 @@ export class Attachments {
     });
     this.#undo.add(() => this.#editor.dispose());
     this.#undo.add(() => {
+      this.waiting.dispose();
       this.widget.dispose();
       compressor.dispose();
       for (const part of [store, this.#pngs, this.#links]) part.clear();
@@ -122,14 +161,11 @@ export class Attachments {
     return draft.length ? draft : this.#sent.latest();
   }
 
-  /**
-   * Puts a passage at the prompt: its chip on a line of its own, and behind it the comment, or room to write one. False
-   * when the prompt holds a command, which has no place for it.
-   */
-  reply({ comment = "", ...quote }: Quote): boolean {
-    const draft = this.#scope.ctx.ui.getEditorText();
+  #add(reply: Reply): boolean {
+    const { ctx } = this.#scope;
+    const draft = ctx.ui.getEditorText();
     if (!takesChips(draft)) return false;
-    this.#editor.addLine(`${chipText(this.#store.addReply(quote, draft))} ${comment}`);
+    this.#editor.addChip(chipText(this.#store.addReply(reply, draft)));
     this.#scope.requestRender();
     return true;
   }
@@ -142,17 +178,34 @@ export class Attachments {
   async input(
     { images: given, source, text }: InputEvent,
     ctx: ExtensionContext,
+    run?: PromptRun,
   ): Promise<InputEventResult | undefined> {
     // Only what the user submits from the editor holding the chips; an extension's or RPC client's text is theirs.
     if (source !== "interactive") return undefined;
     const items = this.#store.active(text);
     const remark = this.#options.note?.();
+    let prompt: SentPrompt | undefined;
+    if (run) {
+      this.#preparing++;
+      run.finished = (answer) => {
+        this.#preparing--;
+        if (!prompt || !this.#scope.live) return;
+        if (answer?.action === "transform") {
+          prompt.submitted = answer.text;
+          this.#store.translated(prompt.text, answer.text);
+          if ("languageInstruction" in answer && typeof answer.languageInstruction === "string")
+            prompt.instruction = answer.languageInstruction;
+        }
+        if (answer?.action === "handled") this.#store.takeBack(this.#store.active(prompt.body));
+      };
+    }
     if (!items.length && !remark) return undefined;
+    this.#store.submit(items, text);
     await this.#compressed(items);
     if (!this.#scope.live) return { action: "handled" };
     const files = items.filter(isFile);
     const pictures = items.filter(isImage);
-    const quotes = quotesOf(items);
+    const replies = repliesOf(items);
     const vision = !ctx.model || ctx.model.input.includes("image");
     const sendBytes = vision && this.#scope.settings.get("attachments.sendImages");
     if (pictures.length && !vision)
@@ -161,12 +214,21 @@ export class Attachments {
     const named = files.filter((item) => item.path && (!isImage(item) || item.mentioned || !sendBytes));
     // Prompts Pi put back from its queue hold the lines of the first time, each below its own text.
     const body = withoutReferences(text, files);
-    const said = quotes.size ? withPassages(body, quotes) : body;
+    const history = replies.size ? withReplies(body, replies) : body;
+    const prepared = replies.size ? this.#atSend(replies) : replies;
+    const said = prepared === replies ? history : withReplies(body, prepared);
     const note = this.#options.copies.note(named);
     const added = [...named.map(referenceLine), ...(note ? [note] : []), ...(remark ? [remark] : [])];
     const sent = added.length ? `${said}\n\n${added.join("\n")}` : said;
-    this.#store.submit(items, sent, body.trim());
-    sentPrompts().add({ body: body.trim(), text: sent.trim(), items: items.map((item) => ({ ...item })) });
+    this.#store.submit(items, sent, prepared);
+    prompt = {
+      body: body.trim(),
+      text: sent.trim(),
+      history: history.trim(),
+      typed: replies.size ? unfold(sent).typed : body.trim(),
+      items: items.map((item) => ({ ...item })),
+    };
+    sentPrompts().add(prompt);
     const blocks = sendBytes
       ? pictures.map(({ base64, mimeType }) => ({ type: "image" as const, data: base64, mimeType }))
       : [];
@@ -174,12 +236,32 @@ export class Attachments {
     return { action: "transform", text: sent, ...(images ? { images } : {}) };
   }
 
+  #atSend(replies: Map<number, Reply>): Map<number, Reply> {
+    const anchored = ({ source }: Passage) =>
+      source.kind === "answer" && source.title === "your answer" && !!source.anchor;
+    if (![...replies.values()].some((reply) => reply.passages.some(anchored))) return replies;
+    const branch = this.#scope.ctx.sessionManager.getBranch();
+    const last = branch.findLast((entry) => entry.type === "message" && entry.message.role === "user");
+    if (last?.type !== "message") return replies;
+    let renamed: Map<number, Reply> | undefined;
+    for (const [id, reply] of replies) {
+      const passages = named(reply.passages, (passage) => {
+        const { source } = passage;
+        if (!anchored(passage) || saidIn(passage) >= last.message.timestamp) return passage;
+        return { ...passage, source: { ...source, title: "an earlier answer of yours" } };
+      });
+      if (passages.some((part, i) => reply.passages[i] !== part))
+        (renamed ??= new Map(replies)).set(id, { ...reply, passages });
+    }
+    return renamed ?? replies;
+  }
+
   messageStart({ content, role }: { role: string; content?: unknown }): void {
     if (role !== "user") return;
     // SAFETY: a user message has text or blocks as its content.
     const said = content as Content;
     const pictures = imagesOf(said);
-    const text = textOf(said);
+    const text = skillInvocation(textOf(said));
     if (pictures.length) sentPrompts().remember(text, pictures);
     const replied = this.#store.delivered(
       text,
@@ -195,16 +277,22 @@ export class Attachments {
   }
 
   sessionEnds(reload = false): void {
-    if (reload) {
-      const session = this.#scope.ctx.sessionManager.getSessionId();
-      sentPrompts().draft = { session, entries: this.#store.snapshot() };
-    } else this.#recall.sessionEnds();
+    const { ctx } = this.#scope;
+    const named = new Set(this.#store.active(ctx.ui.getEditorText()));
+    const entries = this.#store.snapshot().filter(({ item, sent }) => reload || (!sent && named.has(item)));
+    sentPrompts().draft = { session: ctx.sessionManager.getSessionId(), entries };
+    if (!reload) this.#recall.sessionEnds();
   }
 
   clear(): void {
     this.#store.clear();
     sentPrompts().clear();
     this.#scope.requestRender();
+  }
+
+  /** Shows or hides the chips below the messages that are in the chat already. */
+  redrawSent(): void {
+    this.#sent.refresh();
   }
 
   /** Converts every picture anew, also those that were too many and showed as text. */
@@ -230,10 +318,12 @@ export class Attachments {
 
   #await(replies: readonly ReplyAttachment[]): void {
     const known = this.#waiting;
-    if (replies.length === known.length && replies.every(({ quote }, index) => quote === known[index]?.quote)) return;
+    if (replies.length === known.length && replies.every((reply, index) => reply === known[index])) return;
     this.#waiting = replies;
     // Found out while Pi draws.
-    queueMicrotask(() => this.#options.waiting?.(replies.map(({ id, quote }) => ({ ...quote, id }))));
+    queueMicrotask(() => {
+      if (this.#scope.live && this.#waiting === replies) this.waiting.changed();
+    });
   }
 
   async #compressed(items: readonly Attachment[]): Promise<void> {

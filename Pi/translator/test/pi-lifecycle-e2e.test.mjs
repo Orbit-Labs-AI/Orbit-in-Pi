@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readRecords } from "../shared/history.mjs";
+import { EXAMPLE_PARAMETERS } from "./fixtures/pi-example.mjs";
 
 let sdkPath = process.env.PI_SDK_PATH;
 if (!sdkPath) {
@@ -131,8 +132,7 @@ async function fixture(t, { mode = "rpc", batch = false, interruptBefore = false
     `export default function(pi) {
     pi.registerProvider('lifecycle-e2e', { baseUrl: ${JSON.stringify(`http://127.0.0.1:${server.address().port}/v1`)}, api: 'openai-completions', apiKey: 'offline-only',
       models: [{ id: 'local', name: 'Offline lifecycle', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }] });
-    pi.registerTool({ name: 'subagent', label: 'Subagent', description: 'Offline completed-report fixture', parameters: { type: 'object', properties: { tasks: { type: 'array', items: {
-      type: 'object', properties: { agent: { type: 'string' }, task: { type: 'string' } }, required: ['agent', 'task'] } } }, required: ['tasks'] },
+    pi.registerTool({ name: 'subagent', label: 'Subagent', description: 'Offline completed-report fixture', parameters: ${JSON.stringify(EXAMPLE_PARAMETERS)},
       execute: async (_id, params) => ({ content: [{ type: 'text', text: 'Child report one.\\nChild report two.' }], details: { mode: 'parallel', results: params.tasks.map((task, index) => ({
         ...task, exitCode: 0, stopReason: 'stop', messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: index ? 'Child report two.' : 'Child report one.' }] }],
       })) } }) });
@@ -281,13 +281,19 @@ for (const batch of [false, true])
           "Child report one.\nChild report two.",
         );
       } else assert.equal(cards.at(-1).data.answerStart, "First completed answer.");
-      const preview = f.records.findIndex(
-        (row) =>
-          row.type === "extension_ui_request" &&
-          row.method === "notify" &&
-          /第一个完成的回答|子任务报告一/.test(row.message),
+      // The card is in the file before its notice has come through the pipe.
+      const previewAt = () =>
+        f.records.findIndex(
+          (row) =>
+            row.type === "extension_ui_request" &&
+            row.method === "notify" &&
+            /第一个完成的回答|子任务报告一/.test(row.message),
+        );
+      await until(
+        () => previewAt() >= 0,
+        () => f.stderr,
       );
-      assert.ok(preview > firstSettlement, "RPC display arrives even after the producing run has settled");
+      assert.ok(previewAt() > firstSettlement, "RPC display arrives even after the producing run has settled");
       await f.command("prompt", { message: "Verify later model context." });
       await until(
         () => f.records.filter((row) => row.type === "agent_settled").length === 3,

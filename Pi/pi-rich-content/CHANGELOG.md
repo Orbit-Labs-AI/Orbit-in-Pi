@@ -2,6 +2,73 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+- **Run `/reload` in every Pi that was open during this update.** Until then, artifacts, `/rich copy`, `/rich reply`, `/rich status`, `/rich setup` and `/rich preview` fail there with “Cannot find module”, because the old version looks for files that the update has replaced. From this version on, such a window tells you to run `/reload`.
+
+### Replies and comments
+
+- **Reply to several blocks at once.** Press `⌃⇧X` (`Ctrl+Alt+X` outside macOS), run `/rich select` or click **Select**, and take paragraphs, cells, code, formulas or diagrams across answers, or blocks of a web page, Markdown, a Word file, slides, a spreadsheet, a PDF or a picture. Then write one comment on all of them, ask aside or copy them, by mouse, touch or keyboard.
+- **Write a comment beside its passage, and open it again there.** A small box now opens at the selected words of an answer too, and only a chip such as `[Reply #1]` goes into your prompt. Until you send it, the passage stays marked with that number, in answers, pages and documents. Click the words, the number or the chip to change or delete the comment, instead of rewriting it in the input field.
+- **What you write is not lost.** A comment Pi cannot take stays open; after a pause, **Ask aside** used to close the field and send nothing. If you close the viewer, start another session or the viewer stops while you write, your words come to the prompt, as they do when a side conversation cannot start. If they cannot, because the comment is over 128 KiB or its last block is gone, the viewer warns you before it closes. A draft that goes along to another session keeps its quotations.
+- **A page cannot touch your comment.** Before, its scripts could change or read what you were writing, or take the keyboard away. The bar now also works in pages that stop every click, in dialogs and above full-screen parts.
+- **Quotations say exactly what you selected.** When you copy or quote a paragraph with Select, the line breaks added by the chat or a PDF page stay out. Lists, addresses and code keep theirs, as do short labels and aligned equations on a PDF page. Chinese from a PDF has no stray blanks, and no radicals that only look like its characters. A shortened label ends in `…` instead of cutting off a word or part of an emoji without warning. Copy and Reply no longer leave out words of a web page: “Alice did not sign” could become “Alice sign”. Code keeps the indentation you selected. A spreadsheet quote names its cells, such as `A2:C3` even with a blank column A, and an entry of JSON, YAML, TOML or XML its path, such as `$.items[0]["unit.price"]`. Beyond 10,000 filled cells, the quote says where it was cut.
+- **Marks and labels find their passage.** After a change of the file, a mark no longer appears on equal words elsewhere. A label leads back into code, headings, quotations and tables at every width of the chat, and to the view its passage is from, such as **Source**.
+- The model reads your instructions before the replies, so a leading `/skill:name` works. After sending, the transcript shows every comment in full, with a link to each passage.
+- `replies.bar` now lists all three buttons: **Reply**, **Ask aside** and **Select**.
+- A selection in the chat stays with its words when a formula above it arrives or the width changes. A drag in the viewer ends wherever you let go of the button.
+
+### Viewer
+
+- **Move the open viewer between its own pane and Pi.** Press `⌃⇧E` (`Ctrl+Alt+E` elsewhere), click **Dock** or **Pane** in its title bar, or set `viewer.place`. The same page goes along, with form entries, scroll position and zoom, and Pi remembers the choice. The value `auto` is gone: `pane`, the default, does the same.
+- **The viewer comes back with its session.** Leave a page open when you quit, and a resumed session shows it again at the same place, also after a crash or a restart of Rex, without taking the keyboard. If you allow it with `/rich setup rex`, Rex shows the title of the page while it waits for Pi, instead of a shell.
+- **Open the latest artifact with one click.** Its title stands in the row below the input field; another click hides the viewer. Without a mouse, press `↓` in an empty input field.
+- **Hiding gives the terminal its pane back,** also in WezTerm and Kitty, and the dock survives `/reload`. In a window that becomes narrow, a viewer beside the chat steps aside until there is room. On a phone, a new artifact waits below the input field instead of covering the chat.
+- **One viewer for the Mac and the phone.** A viewer you hid in a large window comes back over the chat in a small one, and in its pane in the large one again. One that covers a narrow chat moves beside it as soon as both have room.
+- **Nothing is cut off on a small screen.** **More** in the title bar, or `F1`, has the full title, path, last notice and every command. A question from a page and the address it wants to open can be read to the end before you agree; their end used to be missing.
+- **A new artifact opens where you can see it.** It no longer opens unseen behind a chat that Rex has zoomed. Where the dock is not available, Pi tries a pane before a browser window. After a refused split, a change of another setting no longer closes the viewer.
+- **Artifacts no longer overwrite one another** when their titles differ only in punctuation or capitals or after 60 letters, or when two branches use the same title. After `/tree`, the shortcut and `/rich view` stay with the artifacts of the current branch.
+- The viewer also works with the standalone Pi download, as long as Node.js is on `PATH`.
+- Pictures and diagrams follow the settings of the running Pi at once, and `attachments.transcript` also changes messages you have already sent. A missing `@sample.png` no longer opens `sample.png` instead.
+
+### Documents
+
+- **Word, PowerPoint and PDF files open as text where their pages would be too small to read.** `v` leads back to the pages, and your own choice stays when you resize the window.
+- **Document controls fit a phone.** What has no room is behind `⋯` (or `m`). Long lines of code, logs and trees wrap, a patch puts the old lines above the new ones, password prompts and long error messages fit, and a search survives turning the screen.
+- **Tap a cell to read all of it** below the grid. Numbers in data tables align on the right. A sorted sheet keeps the row numbers of the file, `g` goes to the row with that number, and columns without a name of their own get their letter.
+- Task lists in Markdown files, notebooks and exported answers show each box in front of its words, without a bullet.
+
+### Chat and input field
+
+- **Tables stay readable in a narrow chat.** They turn into lists of fields before a number or a heading breaks apart, and number columns align on the right. Titles of code blocks wrap, also those written as `title="…"`.
+- **Copying keeps every cell and every tab.** Empty cells at either end used to be left out, which moved the others, and empty rows vanished. Code comes back with its tabs and in whole lines at every width, also from quotes, lists and HTML. A line or frame alone copies nothing.
+- **HTML blocks lose nothing.** `&lt;b&gt;` shows as text instead of vanishing, code stays in its quote or list item, formulas work in table cells, and names of pictures may have spaces and brackets. Formulas and pictures in them appear as soon as they are ready.
+- **Text can no longer give your terminal commands.** Escape sequences in answers, pages and files that color what follows, clear the screen or write the clipboard are left out, as are the bell and marks that turn the order of letters around. Hebrew, Arabic and emoji stay as they are.
+- Quotes and lists within each other in a narrow chat, and HTML with thousands of unfinished tags, no longer freeze Pi.
+- Many attachments and replies fold into short labels and **+N more**, and each half of a label that wraps opens its item.
+- You can read the full question before confirming setup, removal or image previews. It lists every host for web images and every path for draft images outside the working directory.
+- `/rich status` opens at the bottom of the chat, like `/rich settings`. Tap **diagnostics** to read the whole report, including long warnings, without a keyboard.
+
+### Speed
+
+- **Long chats redraw less.** With 300 answers, changing the height of the window takes 1 ms instead of 400. While an answer with a Mermaid diagram arrives, drawing it takes half the work, because Pi no longer reads all of it again for every piece. Another width no longer colors the code anew, and 1,200 code blocks with tabs are laid out in 17 ms instead of 263. When you quit fullscreen Pi, Rich Content no longer redraws every formula and picture for the terminal.
+- The viewer opens faster. On an M-series Mac, a click brings the first picture after 0.47 seconds instead of 0.61, and a hidden viewer is back after 33 ms instead of 56.
+- The list of parts to reply to opens at once, also for a very long answer.
+
+### Shared by the Orbit plugins
+
+- **Settings at every window size.** `/rich settings` and `/rich help` fit any window from 32 columns by 10 rows up, by keys, mouse or touch. Enter or a tap switches a setting or lists its choices, `→` explains it and shows its full value, and a value you have to type comes into the input field with its command. A choice that is cut off opens in full before you can take it.
+- **Updates.** Before you agree, the update command shows highlights for each plugin and offers **All notes** (`v`) for a long release. The first new session after an update shows what changed since your last version, once, whether you used `/rich update`, `pi update` or `pi install` with a version. `/rich update` also updates a second copy, such as one for a project, leaves a newer one alone, and says what it did after Pi has reloaded. In Orbit in Pi, `update.check` now looks for a newer bundle; it did nothing there before. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If Pi Rich Content is installed on its own and in Orbit in Pi, `/rich uninstall` removes only the copy in use and leaves settings and data to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. On a short screen you can read the question to its end, as that of an update, before Enter agrees.
+- **After a Rex restart.** When the `/rich view` pane shares a column with a background task, the page gets twice the height of the task unless you move the divider. Pi checks the old pane again before closing it.
+- **Rex panes.** A pane opens about 60 ms sooner, and beside Pi even if you moved an earlier one to another tab. Closing panes while Rex quits no longer starts a second Rex server that takes over your sessions.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+- **Leave Pi from the dock.** `Ctrl+D` now ends Pi while the dock has the keyboard, too. It still belongs to the viewer when the cursor is in a text field, a search or a comment there, and does not quit Pi while your prompt holds text.
+- When you click **Close** or use the shortcut to hide the dock, you can type at the prompt straight away without losing the first keys.
+- An empty field for formatted text in a page takes your first letter, also a `q`, which used to close the viewer.
+- `Ctrl+=`, `Ctrl+-` and `Ctrl+R` in a page count once. In terminals that also report when a key is let go, such as Rex, they zoomed two steps and loaded the page twice.
+- **Quitting Pi.** Pi waits up to two seconds for all Orbit plugins to stop, even if `rex` or the viewer no longer answers. Before, a viewer in a pane of its own could keep it for 30 seconds.
+
 ## 0.1.2 — 2026-12-25
 
 - Attachments count up across messages, including after a reload or resume. Clicking a chip or thumbnail opens the session gallery at that attachment, with earlier files, pictures, artifacts and the current draft a step away. Repeated numbers in older chats are fixed for display without changing saved messages.

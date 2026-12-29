@@ -1,7 +1,13 @@
 import { agyConversationDbPath } from "../agy/files.ts";
+import { AGY } from "../entries.ts";
 import { resolveModelMetadata } from "../models/pricing.ts";
+import { changedAt } from "../state/files.ts";
 import { SwarmReader } from "../swarm/reader.ts";
-import type { SwarmStatus } from "../swarm/status.ts";
+import { activityOf, SwarmStatus, type SwarmMember } from "../swarm/status.ts";
+import { plainAgyLine } from "../text/plain.ts";
+import { field } from "../values.ts";
+import { runOf } from "./agent-run.ts";
+import type { AgentStep, StepText } from "./agent-steps.ts";
 import { ConversationLog } from "./conversation-log.ts";
 import { databaseStamp, hasSqlite, openDatabase } from "./sqlite.ts";
 import { finalSteps, stepsAfter } from "./steps.ts";
@@ -62,12 +68,63 @@ export class TelemetryReader {
     return this.#log(conversationId)?.inputs;
   }
 
+  /** Whether a prompt with these words is stored; undefined when the database cannot tell. */
+  hasPrompt(conversationId: string, text: string): boolean | undefined {
+    try {
+      return this.#log(conversationId)?.hasPrompt(text);
+    } catch {
+      return undefined;
+    }
+  }
+
   readChildren(conversationId: string): readonly ChildConversation[] {
     return this.#log(conversationId)?.children ?? [];
   }
 
   readSwarmStatus(coordinatorId: string): SwarmStatus | undefined {
-    return this.#swarms.read(coordinatorId);
+    return this.#swarms.read(
+      coordinatorId,
+      (id) => runOf(this.readAgentSteps(id)),
+      (ids) => this.#writtenAt(ids),
+    );
+  }
+
+  /** Everybody who works for a conversation: the members of its Swarm, and the subagents any of them started. */
+  readTeam(rootId: string): SwarmStatus | undefined {
+    const swarm = this.readSwarmStatus(rootId);
+    if (!swarm && !this.readChildren(rootId).length) return undefined;
+    return this.#crew(rootId, swarm);
+  }
+
+  /** The same with the agent of the conversation, also when that works alone. */
+  readCrew(rootId: string): SwarmStatus {
+    return this.#crew(rootId, this.readSwarmStatus(rootId));
+  }
+
+  readAgentSteps(conversationId: string): readonly AgentStep[] {
+    try {
+      return this.#log(conversationId)?.agentSteps ?? [];
+    } catch {
+      // AGY is writing it right now; the next look reads it.
+      return [];
+    }
+  }
+
+  readStepText(conversationId: string, stepIdx: number): StepText | undefined {
+    try {
+      return this.#log(conversationId)?.textOf(stepIdx);
+    } catch {
+      // As above; whoever draws this must not end Pi with it.
+      return undefined;
+    }
+  }
+
+  /** When an agent that a conversation started last did something: now, while a tool of it runs or its model answers. */
+  agentsSeenAt(conversationId: string, now = Date.now()): number {
+    const team = this.readTeam(conversationId);
+    if (!team) return 0;
+    const alive = team.workers.map((worker) => worker.aliveUntil ?? 0);
+    return Math.max(team.changedAt(), Math.min(now, Math.max(0, ...alive)));
   }
 
   readContextBreakdown(conversationId: string, contextWindow?: number): ContextBreakdown | undefined {
@@ -103,6 +160,53 @@ export class TelemetryReader {
 
   #file(conversationId: string): string {
     return agyConversationDbPath(conversationId, this.#appDataDir);
+  }
+
+  #crew(rootId: string, swarm: SwarmStatus | undefined): SwarmStatus {
+    const crew = swarm?.members ?? [this.#agent(rootId, AGY, "coordinator")];
+    const subagents = this.#subagentsOf(crew);
+    if (swarm && !subagents.length) return swarm;
+    const ids = [rootId, ...subagents.map(({ conversationId }) => conversationId)];
+    return new SwarmStatus(rootId, swarm?.title ?? "", [...crew, ...subagents], swarm?.posts ?? [], () =>
+      Math.max(swarm?.changedAt() ?? 0, this.#writtenAt(ids)),
+    );
+  }
+
+  #agent(conversationId: string, name: string, role: string): SwarmMember {
+    const run = runOf(this.readAgentSteps(conversationId));
+    const model = plainAgyLine(this.lastModel(conversationId), 80);
+    const state = run?.state ?? "working";
+    return { name, role, conversationId, state, ...field("model", model), ...(run ? activityOf(run) : {}) };
+  }
+
+  /** The agents these started, and those they started in turn. Two of one role get a number. */
+  #subagentsOf(crew: readonly SwarmMember[]): SwarmMember[] {
+    const known = new Set(crew.map(({ conversationId }) => conversationId));
+    const names = new Map<string, number>();
+    const team = [...crew];
+    // The team grows while it is gone through.
+    for (const agent of team)
+      for (const { conversationId, role = "Subagent", task, stepIdx } of this.readChildren(agent.conversationId)) {
+        if (known.has(conversationId)) continue;
+        known.add(conversationId);
+        const name = plainAgyLine(role, 80);
+        const count = (names.get(name) ?? 0) + 1;
+        names.set(name, count);
+        const started = this.#agent(conversationId, count > 1 ? `${name} ${count}` : name, "subagent");
+        team.push({
+          ...started,
+          // It waits for nobody: once its run has ended, it has answered.
+          state: started.state === "waiting" ? "done" : started.state,
+          startedBy: { agent, step: stepIdx },
+          ...field("task", task && plainAgyLine(task)),
+        });
+      }
+    return team.slice(crew.length);
+  }
+
+  #writtenAt(conversationIds: readonly string[]): number {
+    const files = conversationIds.map((id) => this.#file(id)).flatMap((file) => [file, `${file}-wal`]);
+    return Math.max(0, ...files.map(changedAt));
   }
 
   #finalSteps(conversationId: string, afterStep: number): StepTelemetry[] {

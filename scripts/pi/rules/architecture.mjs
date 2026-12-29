@@ -1,7 +1,6 @@
 import { realpathSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { dirname, relative, sep } from "node:path";
 import { walk } from "../imports.mjs";
-import { allTools } from "../test-selection.mjs";
 import { violation } from "./tool.mjs";
 
 export const ARCHITECTURE = "architecture.json";
@@ -67,6 +66,7 @@ export function architecture(tool) {
     ];
   const graph = importGraph(tool);
   const { modules, uses } = modulesOf(tool);
+  const unused = new Map(Object.entries(uses).map(([from, peers]) => [from, new Set(peers)]));
   const missing = modules
     .filter(({ path }) => !tool.has(path))
     .map(({ path }) => violation("architecture", ARCHITECTURE, `${path} does not exist.`));
@@ -75,29 +75,29 @@ export function architecture(tool) {
     if (!from) return [violation("architecture", file, "belongs to no module of architecture.json.")];
     return imports.flatMap((target) => {
       const to = moduleOf(modules, target);
-      if (
-        !to ||
-        to === from ||
-        to.level > from.level ||
-        (from.level === to.level && uses[from.path]?.includes(to.path))
-      )
+      if (!to || to === from || to.level > from.level) return [];
+      if (from.level === to.level && uses[from.path]?.includes(to.path)) {
+        unused.get(from.path).delete(to.path);
         return [];
+      }
       const reason =
         to.level === from.level ? "stands beside it; name it in uses, or move what both need below" : "lies above it";
       return [violation("architecture", file, `imports ${target}, but ${to.path} (${to.layer}) ${reason}.`)];
     });
   });
-  return [...missing, ...crossings, ...cycleFree(tool, graph)];
+  const stale = [...unused].flatMap(([from, peers]) =>
+    [...peers].map((to) =>
+      violation("architecture", ARCHITECTURE, `${from} no longer imports ${to} as a neighbour. Remove it from uses.`),
+    ),
+  );
+  return [...missing, ...crossings, ...stale, ...cycleFree(tool, graph)];
 }
 
-/** The files that may import from a tool: its own, and for the kit those of every tool that links it. */
+/** Every Pi package can import the kit, including those with their own test harness. */
 function readersOf(tool) {
-  const folders =
-    tool.name === "kit"
-      ? [tool.folder, ...allTools(join(tool.folder, "..", "..")).filter((path) => path !== tool.folder)]
-      : [tool.folder];
+  const root = tool.name === "kit" ? dirname(tool.folder) : tool.folder;
   const used = new Map();
-  for (const file of folders.flatMap((folder) => walk(folder))) {
+  for (const file of walk(root)) {
     for (const { target, names } of tool.graph.read(file).edges) {
       if (!target || file === target) continue;
       const bindings = used.get(target) ?? new Set();

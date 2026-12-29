@@ -14,6 +14,27 @@ const UP = "\x1b[A",
   DOWN = "\x1b[B",
   HOME = "\x01";
 
+test("a new load keeps the draft and sent pictures without running the previous load's methods", async (t) => {
+  const first = sentPrompts();
+  t.after(() => first.clear());
+  const image = { type: "image", data: "YWJj", mimeType: "image/png" };
+  const item = { id: 1, kind: "image", path: "first.png", base64: image.data };
+  const sent = { body: "[Image #1]", text: "picture", items: [item] };
+  first.add(sent);
+  first.remember(sent.text, [image]);
+  first.add({ ...sent, text: "another", items: [{ ...item, path: "other.png" }] });
+  first.expected = sent;
+  first.draft = { session: "one", entries: [{ item }] };
+  const next = (await import("../../src/attachments/sent.ts?reload")).sentPrompts();
+  assert.notEqual(next.find, first.find);
+  assert.equal(next.find(sent.text), sent);
+  assert.equal(next.picture(image), item, "two files have the same bytes");
+  assert.equal(next.expected, sent);
+  assert.equal(next.draft.entries[0].item, item);
+  next.clear();
+  assert.equal(first.find(sent.text), undefined);
+});
+
 /** Pi's editor, which outlives its sessions, and the extension as each session loads it. */
 function fixture(t, { wide = false } = {}) {
   const dir = tempDir(t);

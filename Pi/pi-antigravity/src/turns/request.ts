@@ -7,10 +7,12 @@ import type { TurnSession } from "./session.ts";
 /** What Pi asks with one call of the provider, and the reply it gets. */
 export class PiRequest {
   readonly reply: Reply;
-  readonly messages: Transcript;
+  messages: Transcript;
   readonly options: SimpleStreamOptions;
   readonly session: TurnSession;
   readonly cwd: string;
+  /** Pi deliberately resumes with a new prompt instead of returning to the parked tool call. */
+  continuingTools = false;
   #answered = false;
 
   constructor(reply: Reply, messages: Transcript, options: SimpleStreamOptions, session: TurnSession, cwd: string) {

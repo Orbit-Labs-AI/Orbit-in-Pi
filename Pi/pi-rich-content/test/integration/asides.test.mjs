@@ -9,6 +9,7 @@ import { sdk } from "../support/host.mjs";
 import { sessionScope } from "../support/scope.mjs";
 
 const QUOTE = { text: "It is **positive**.", source: { kind: "answer", title: "your answer" } };
+const REPLY = { passages: [QUOTE], comment: "What is the sample?" };
 const user = (text) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
 const assistant = (text) => ({
   role: "assistant",
@@ -57,7 +58,7 @@ test("a side conversation knows this branch of the chat up to the question, and 
     ["One", "First"],
     ["One", "First", "Two", "Second"],
   ]) {
-    await asides.open(QUOTE);
+    await asides.open(REPLY);
     session.appendMessage(user("Two"));
     session.appendMessage(assistant("Second"));
     const [flag, file, ...flags] = started();
@@ -74,9 +75,9 @@ test("a side conversation knows this branch of the chat up to the question, and 
 
 test("a chat that has not begun or is not saved says why there is no side conversation", async (t) => {
   const { asides, notes, session } = fixture(t);
-  await asides.open(QUOTE);
+  await asides.open(REPLY);
   const unsaved = chat(t, tempDir(t), sdk.SessionManager.inMemory("/work"));
-  await unsaved.asides.open(QUOTE);
+  await unsaved.asides.open(REPLY);
   assert.equal(session.getEntries().length, 0);
   for (const [note] of [notes, unsaved.notes])
     assert.match(note, /is a copy of the chat, and this one has not begun, or is not saved/);
@@ -88,12 +89,12 @@ test("a side conversation begins with its passage, and still is one after a relo
   session.appendMessage(assistant("First"));
   assert.equal(asides.isAside, false);
   assert.equal(asides.note, undefined);
-  await asides.open(QUOTE);
+  await asides.open(REPLY);
   const own = sdk.SessionManager.open(started()[1]);
   const aside = chat(t, dir, own);
   assert.equal(aside.asides.isAside, true);
   aside.asides.begin(false);
-  assert.deepEqual(aside.prompt, [QUOTE]);
+  assert.deepEqual(aside.prompt, [REPLY]);
   assert.match(aside.widgets[0][0], /^Side conversation · /);
   aside.asides.begin(true);
   assert.equal(aside.prompt.length, 1, "a reload leaves the prompt as it is");
@@ -112,7 +113,7 @@ test("a side conversation ends once its answer has arrived, and stays with it wh
   const { asides, dir, mailbox, prompt, session, started } = fixture(t);
   session.appendMessage(user("One"));
   session.appendMessage(assistant("First"));
-  await asides.open(QUOTE);
+  await asides.open(REPLY);
   const own = sdk.SessionManager.open(started()[1]);
   own.appendMessage(user("Why?"));
   own.appendMessage(assistant("Because."));
@@ -122,24 +123,30 @@ test("a side conversation ends once its answer has arrived, and stays with it wh
   assert.equal(aside.ended(), 0);
   assert.match(aside.notes[0], /The answer waits, and will be at its prompt then/);
   mailbox.listen();
-  await aside.asides.handBack({ ...QUOTE, text: "Only this." });
+  await Promise.all([
+    aside.asides.handBack([{ ...QUOTE, text: "Only this." }, QUOTE]),
+    aside.asides.handBack([{ ...QUOTE, text: "Only this." }]),
+  ]);
   assert.equal(aside.ended(), 1);
-  assert.equal(prompt.at(-1).text, "Only this.");
-  assert.equal(prompt.at(-1).source.title, "what you answered in a side conversation");
+  assert.deepEqual(
+    prompt.at(-1).passages.map(({ text }) => text),
+    ["Only this.", QUOTE.text],
+  );
+  assert.equal(prompt.at(-1).passages[0].source.title, "what you answered in a side conversation");
 });
 
 test("a busy or aborted turn never hands back the answer to the preceding question", async (t) => {
   const { asides, session, dir, started, prompt } = fixture(t);
   session.appendMessage(user("Start"));
   session.appendMessage(assistant("Ready."));
-  await asides.open(QUOTE);
+  await asides.open(REPLY);
   const own = sdk.SessionManager.open(started()[1]);
   own.appendMessage(user("One"));
   own.appendMessage(assistant("First."));
   own.appendMessage(user("Two"));
   const child = chat(t, dir, own);
   child.scope.ctx.isIdle = () => false;
-  await child.asides.handBack(QUOTE);
+  await child.asides.handBack([QUOTE]);
   assert.deepEqual(prompt, []);
   assert.match(child.notes.at(-1), /wait for this answer/i);
   child.scope.ctx.isIdle = () => true;
@@ -153,7 +160,7 @@ test("what came along from the chat goes back by its own name, and only the rest
   session.appendMessage(user("Start"));
   session.appendMessage(assistant("Ready."));
   mailbox.listen(true);
-  await asides.open(QUOTE);
+  await asides.open(REPLY);
   const child = chat(t, dir, sdk.SessionManager.open(started()[1]));
   const passage = (said, title) => ({
     text: "Ready.",
@@ -166,8 +173,8 @@ test("what came along from the chat goes back by its own name, and only the rest
     [after, "your answer to “Why?”", "what you answered in a side conversation to “Why?”"],
     [after, "my message", "my message in a side conversation"],
   ]) {
-    await child.asides.handBack(passage(said, title));
-    assert.deepEqual(prompt.pop(), {
+    await child.asides.handBack([passage(said, title)]);
+    assert.deepEqual(prompt.pop().passages[0], {
       ...passage(said, title),
       source: { ...passage(said, title).source, title: named },
     });

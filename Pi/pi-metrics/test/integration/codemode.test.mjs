@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { compactScript } from "../../src/codemode/script-run.ts";
 import { ENTRY } from "../../src/contract/entries.ts";
-import { SCRIPT_SUMMARY } from "../../src/engine/session-metrics.ts";
 import { openEngine } from "../support/engine.mjs";
 import { FREE, tokens } from "../support/pricing.mjs";
-import { metricsSession } from "../support/session.mjs";
+import { metricsSession, plain, reply } from "../support/session.mjs";
 
 const billed = (input, cost) => tokens({ input, output: 10 * input, cost: { ...FREE, total: cost } });
 
@@ -13,18 +14,53 @@ test("a script leaves one summary in the session, however many tools it called, 
   await s.emit("session_start");
   await s.emit("agent_start");
   await s.emit("context_with_system", { messages: [] });
+  await s.finish(reply({ stopReason: "toolUse" }));
   const script = { toolCallId: "cm", toolName: "codemode" };
+  const calls = [];
   await s.emit("tool_execution_start", { ...script, args: { code: "SECRET_CODE" } });
   for (let n = 0; n < 30; n++) {
     const nested = { toolCallId: `cm/${n}`, toolName: "read", parentToolCallId: "cm" };
+    calls.push({ id: nested.toolCallId, name: "read", durationMs: 0 });
     await s.emit("tool_execution_start", { ...nested, args: { path: "SECRET_PATH" } });
     await s.emit("tool_execution_end", { ...nested, result: { content: "SECRET_FILE" }, isError: false });
   }
-  await s.emit("tool_execution_end", { ...script, result: { details: { calls: [] } }, isError: false });
+  await s.emit("tool_execution_end", { ...script, result: { details: { calls } }, isError: false });
+  s.sm.appendMessage({ ...script, role: "toolResult", details: { calls }, content: [], timestamp: 1, isError: false });
+  await s.emit("agent_end");
   await s.emit("agent_settled", { aborted: false });
-  const [summary, ...more] = s.saved(ENTRY.trace);
-  assert.deepEqual([summary.kind, summary.callId, summary.toolCount, more.length], [SCRIPT_SUMMARY, "cm", 30, 0]);
+  const [summary, ...more] = s.requests[0].scripts;
+  assert.deepEqual([summary.id, summary.starts, more.length], ["cm", Array(30).fill(0), 0]);
+  assert.equal(s.saved(ENTRY.trace).length, 0);
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(s.sm.getEntries().find((entry) => entry.customType === ENTRY.request))) < 500,
+  );
   assert.doesNotMatch(JSON.stringify(s.sm.getEntries()), /SECRET/);
+});
+
+test("a script that waits for one slow command goes on counting in an open dashboard", async (t) => {
+  const s = await metricsSession(t);
+  await s.emit("session_start");
+  await s.command("pane");
+  const dashboard = await until(() => s.screen.overlay, "the dashboard");
+  dashboard.handleInput("6");
+  await s.emit("agent_start");
+  await s.emit("context_with_system", { messages: [] });
+  await s.finish(reply({ stopReason: "toolUse" }));
+  const script = { toolCallId: "cm", toolName: "codemode" };
+  const slow = { toolCallId: "cm/1", toolName: "bash", parentToolCallId: "cm" };
+  await s.emit("tool_execution_start", { ...script, args: { code: "1" } });
+  await s.emit("tool_execution_start", { ...slow, args: { command: "sleep 90" } });
+  const running = s.clock.timers.size;
+  for (const [ms, time] of [
+    [4_000, "4.00s"],
+    [90_000, "1m30s"],
+  ]) {
+    s.clock.tick(ms);
+    assert.match(plain(dashboard.render(100)), new RegExp(`Script 1 +${time}[^]*bash +${time}`));
+  }
+  await s.emit("tool_execution_end", { ...slow, result: {}, isError: false });
+  await s.emit("tool_execution_end", { ...script, result: {}, isError: false });
+  assert.equal(s.clock.timers.size, running - 1, "its clock ends with it");
 });
 
 test("a script's times and its models' part of the cost are the same when they are read back", (t) => {
@@ -36,7 +72,7 @@ test("a script's times and its models' part of the cost are the same when they a
     const calls = nested.map(({ toolCallId }) => ({ id: toolCallId, name: "subagent", durationMs: 100, status: "ok" }));
     if (asksModel) calls.push({ id: "cm/m", name: "models.classify", durationMs: 10, status: "ok", cost: 1 });
     now = 0;
-    s.reply([{ type: "toolCall", id: "cm", name: "codemode", arguments: {} }]);
+    const replyId = s.reply([{ type: "toolCall", id: "cm", name: "codemode", arguments: {} }]);
     s.engine.sync(s.ctx);
     s.engine.toolStarted({ toolCallId: "cm", toolName: "codemode", args: {} });
     for (const call of nested) {
@@ -52,8 +88,15 @@ test("a script's times and its models' part of the cost are the same when they a
     // Pi tells the script's own result what its models used, and stores it with what its tools used added.
     const result = { details: { calls }, usage: asksModel ? billed(1, 1) : undefined };
     const summary = s.engine.toolEnded({ toolCallId: "cm", toolName: "codemode", result, isError: false });
-    s.sm.appendCustomEntry(ENTRY.trace, { schemaVersion: 2, kind: SCRIPT_SUMMARY, ...summary });
     s.result("cm", "codemode", { details: { calls }, usage: billed(asksModel ? 3 : 2, asksModel ? 3 : 2) });
+    s.sm.appendCustomEntry(ENTRY.request, {
+      reply: replyId,
+      run: "r",
+      ttftMs: null,
+      streamMs: null,
+      decoded: null,
+      scripts: [compactScript(summary)],
+    });
     for (const readBack of [false, true]) {
       if (readBack) s.engine.restore(s.ctx);
       const { codemode, agents, telemetry } = s.view;
@@ -111,7 +154,7 @@ test("a script selected from history keeps its own details when another reply re
   s.engine.toolEnded({ ...tool, result: {}, isError: false });
   const summary = s.engine.toolEnded({ ...script, result: result("second"), isError: false });
   assert.equal(summary.callId, "cm");
-  s.sm.appendCustomEntry(ENTRY.trace, { ...summary, kind: SCRIPT_SUMMARY });
+  s.sm.appendCustomEntry(ENTRY.trace, { ...summary, kind: "codemode_summary" });
   s.result("cm", "codemode", result("second"));
   const saved = s.view.codemode.executions;
   s.engine.restore(s.ctx);
@@ -145,7 +188,7 @@ test("a summary belongs to its own script, even when an earlier use of its ID ha
       });
     const summary = () =>
       s.sm.appendCustomEntry(ENTRY.trace, {
-        kind: SCRIPT_SUMMARY,
+        kind: "codemode_summary",
         callId: "cm",
         runId: "newer",
         spanTimings: [[0, 100, 2, 11], null],

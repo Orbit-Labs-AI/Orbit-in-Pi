@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AgentInspection, AgentRequestView } from "../protocol/inspection.ts";
-import type { AgentNode, TranslatorBucketSummary } from "../protocol/snapshot.ts";
+import type { AgentNode } from "../protocol/snapshot.ts";
 import type { PriceCatalog } from "../usage/catalog.ts";
 import { pricedTotals } from "../usage/cost.ts";
 import {
@@ -9,7 +9,6 @@ import {
   cacheHit,
   emptyTotals,
   hasUsage,
-  promptTokens,
   raiseTotals,
   subtractTotals,
   sumTotals,
@@ -32,7 +31,6 @@ interface AgentSources {
   readonly linked: readonly SessionAgent[];
   readonly scripts: readonly ScriptUsage[];
   readonly activeScripts: number;
-  readonly translator: TranslatorBucketSummary;
 }
 
 interface ParentHint {
@@ -120,7 +118,6 @@ export class AgentTree {
       this.#count(placed, run.tokens);
     }
     this.#addScripts();
-    this.#addTranslator();
     this.#resolveParents();
   }
 
@@ -129,7 +126,7 @@ export class AgentTree {
     const placed: Placed = { node, accounted: false, exact: false };
     this.nodes.push(node);
     this.#placed.push(placed);
-    this.inspections.set(node.agentKey, { node, requests });
+    this.inspections.set(node.agentKey, { requests });
     return placed;
   }
 
@@ -403,28 +400,6 @@ export class AgentTree {
       requests: scripts.length,
       tokens: sumTotals(...scripts.map(({ totals }) => totals)),
       nativeIncluded: true,
-    });
-  }
-
-  /** The Translator's receipts stand beside all other totals and are never added to them. */
-  #addTranslator(): void {
-    const { attempts, reported, unreported, totals } = this.#sources.translator;
-    if (!attempts) return;
-    this.#add({
-      agentKey: "translator:receipts",
-      mode: "translator",
-      source: "translator",
-      agentId: "receipts",
-      label: `Translator (${reported}/${attempts} reported)`,
-      status: unreported && !reported ? "error" : "complete",
-      turns: attempts,
-      requests: attempts,
-      tokens: {
-        ...emptyTotals(),
-        ...totals,
-        totalTokens: totals ? promptTokens(totals) + totals.output : 0,
-      },
-      nativeIncluded: false,
     });
   }
 

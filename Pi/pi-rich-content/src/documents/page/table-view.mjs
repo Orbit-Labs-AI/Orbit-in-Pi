@@ -1,18 +1,23 @@
-import { around, cellsText } from "./office-selection.mjs";
+import { CellBlocks } from "./cell-blocks.mjs";
+import { isNumeric, number } from "./numbers.mjs";
+import { around, cellsText, columnName, cutAfter } from "./office-selection.mjs";
 import { Rows } from "./rows.mjs";
 import { node, sourceText } from "./view.mjs";
+import { WholeValue } from "./whole-value.mjs";
 
-function number(value) {
-  const match = /^([+-]?)[£$€¥]?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)([eE][+-]?\d+)?(%?)$/.exec(value.trim());
-  if (!match) return;
-  const amount = Number(match[1] + match[2].replaceAll(",", "") + (match[3] ?? ""));
-  if (Number.isFinite(amount)) return match[4] ? amount / 100 : amount;
-}
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const rangeOf = (what, first, last, alone = first === last) =>
   alone ? `${what} ${first}` : `${what}s ${first}–${last}`;
 /** The names of the columns stand in this row, above all others. */
 const HEAD = -1;
+/** So many rows tell how wide the columns are, and whether one has only numbers. */
+const SAMPLE = 400;
+/** No column is wider than this, in widths of a digit; its room for the edges of a cell and for the sign of the order. */
+const WIDEST = 40;
+const EDGES = 24;
+const ORDER = 16;
+const measure = document.createElement("canvas").getContext("2d");
+const MAX_COPIED = 10_000;
 function delimited(text, separator) {
   const rows = [];
   let record = [],
@@ -59,21 +64,29 @@ function delimited(text, separator) {
   const columns = rows.shift();
   if (!columns) throw new Error("Empty file");
   while (columns.length < width) columns.push("");
-  return { columns, rows, note: truncated ? `Preview: first ${rows.length.toLocaleString("en")} rows` : "" };
+  return { columns, rows, head: 1, note: truncated ? `Preview: first ${rows.length.toLocaleString("en")} rows` : "" };
 }
 
 export class Table extends Rows {
   #head = node("div", "record head");
   #filter = node("input");
   #count = node("span");
+  #whole;
   #columns;
+  #aligned = [];
   #source;
   #name;
   #notice = node("aside", "reader-alert");
   #numeric;
+  /** The number in the file of the row with the names, if one has them, and those of the others if they do not follow it. */
+  #headLine;
+  #lines;
   #sort;
   #first;
   #last;
+  /** Grows with each new order of the rows: what counts them means something else then. */
+  #order = 0;
+  #cells;
 
   constructor(stage, options, tables) {
     super(stage, options);
@@ -84,6 +97,7 @@ export class Table extends Rows {
     if (tables.some((table) => table.note)) stage.before(this.#notice);
     const tools = node("div", "tools");
     this.root.before(tools);
+    this.#whole = new WholeValue(this.root);
     tools.append(this.#filter, this.#count);
     this.#filter.placeholder = "Filter rows";
     this.#filter.ariaLabel = "Filter rows";
@@ -100,6 +114,8 @@ export class Table extends Rows {
       this.#last = this.#first;
       this.#paint();
     });
+    // Not while the button is down: the table moves for it, and another cell would be under the pointer.
+    this.root.addEventListener("pointerup", () => this.#showWhole());
     this.root.addEventListener("pointermove", (event) => {
       if (!this.#first || event.buttons !== 1) return;
       const cell = event.target.closest("[data-col]");
@@ -112,27 +128,42 @@ export class Table extends Rows {
     this.#load(tables[0]);
   }
 
-  #load({ columns, rows, name, note, numeric }) {
+  #load({ columns, rows, name, note, numeric, head, lines }) {
     this.#columns = columns;
     this.#name = name;
+    this.#headLine = head;
+    this.#lines = lines;
     this.#notice.textContent = note ?? "";
     this.#notice.hidden = !note;
     this.#filter.value = "";
     this.#sort = undefined;
     this.#source = rows.map((values, index) => ({ values, index, text: values.join("\t") }));
     this.#numeric = numeric;
-    const sample = rows.slice(0, 40);
-    const widths = columns.map((key, i) =>
-      Math.min(40, Math.max(12, key.length + 6, ...sample.map((row) => (row[i]?.length ?? 0) + 4))),
-    );
+    const sample = rows.slice(0, SAMPLE);
+    this.#aligned = columns.map((_, i) => !!numeric?.[i] || isNumeric(sample.map((row) => row[i] ?? "")));
+    const { fontFamily } = getComputedStyle(this.root);
+    const cells = (text, weight) => {
+      measure.font = `${weight} 13px ${fontFamily}`;
+      const [{ width }, digit] = [measure.measureText(text.slice(0, 200)), measure.measureText("0")];
+      return (width + EDGES) / digit.width;
+    };
+    const wanted = columns.map((title, i) => {
+      const longest = sample.reduce((most, row) => Math.max(most, cells(row[i] ?? "", 400)), 0);
+      const named = cells(title || "Column " + (i + 1), 600) + ORDER / measure.measureText("0").width;
+      return Math.ceil(Math.max(longest, named));
+    });
+    const widths = wanted.map((width) => Math.min(WIDEST, width));
     this.root.style.setProperty("--grid-min", widths.reduce((total, width) => total + width, 0) + "ch");
-    this.root.style.setProperty("--columns", widths.map((width) => `minmax(${width}ch,1fr)`).join(" "));
+    // What is left goes to the columns in proportion to what they would need.
+    const shares = widths.map((width, i) => `minmax(${width}ch,${wanted[i]}fr)`);
+    this.root.style.setProperty("--columns", shares.join(" "));
     this.#head.replaceChildren(
       ...columns.map((title, i) => {
         const label = title || "Column " + (i + 1);
         const button = node("button", "", label);
         button.title = "Sort by " + label;
         button.dataset.col = i;
+        button.classList.toggle("numeric", this.#aligned[i]);
         button.onclick = () => {
           const direction = this.#sort?.i === i ? -this.#sort.direction : 1;
           this.#sort = { i, direction };
@@ -164,8 +195,23 @@ export class Table extends Rows {
       .join(" · ");
     this.#count.title = this.#count.textContent;
     this.#first = this.#last = undefined;
+    this.#order++;
     this.reset(rows);
     this.#paint();
+    this.#showWhole();
+  }
+
+  #showWhole() {
+    const { row, col } = this.#first ?? {};
+    const isOne = this.#first && row === this.#last.row && col === this.#last.col;
+    const cell = isOne && this.#rowAt(row)?.children[col];
+    if (!cell || cell.scrollWidth <= cell.clientWidth) return this.#whole.hide();
+    this.#whole.show(this.#columnOf(col), row ? this.rows[row - 1].values[col] : "");
+    cell.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  #rowAt(row) {
+    return row ? this.root.querySelector(`[data-index="${row - 1}"]`) : this.#head;
   }
 
   #position(cell) {
@@ -190,7 +236,7 @@ export class Table extends Rows {
     row.setAttribute("role", "row");
     this.#columns.forEach((_, col) => {
       const value = values[col] ?? "";
-      const cell = node("span", "", value);
+      const cell = node("span", this.#aligned[col] ? "numeric" : "", value);
       cell.title = value;
       cell.dataset.col = col;
       cell.setAttribute("role", "gridcell");
@@ -199,53 +245,74 @@ export class Table extends Rows {
     });
   }
 
-  #select(row, col) {
+  #select(row, col, { focus = true, last } = {}) {
     if (row > this.rows.length || col >= this.#columns.length) return;
-    this.#first = this.#last = { row, col };
+    // A jump or a reply moves the keyboard to the grid. A search leaves it in Find.
+    if (focus) this.root.focus({ preventScroll: true });
+    this.#first = { row, col };
+    this.#last = last ?? this.#first;
     this.#paint();
     if (row) this.goTo(row);
-    const item = row ? this.root.querySelector(`[data-index="${row - 1}"]`) : this.#head;
-    item?.children[col]?.scrollIntoView({ block: "nearest", inline: "center" });
+    this.#rowAt(row)?.children[col]?.scrollIntoView({ block: "nearest", inline: "center" });
+    this.#showWhole();
   }
 
+  /** Goes to a cell by its name in the file, wherever its row stands by now. A filter that hides it gives way. */
   cell(ref) {
     const [letters] = ref.match(/^[A-Z]+/);
     const column = [...letters].reduce((v, c) => v * 26 + c.charCodeAt(0) - 64, 0);
-    this.#select(Number(ref.slice(letters.length)) - 1, column - 1);
+    const line = Number(ref.slice(letters.length));
+    if (line === this.#headLine) return this.#select(0, column - 1);
+    const wanted = ({ index }) => this.#lineOf(index) === line;
+    if (!this.rows.some(wanted) && this.#source.some(wanted)) {
+      this.#filter.value = "";
+      this.#update();
+    }
+    const row = this.rows.findIndex(wanted) + 1;
+    if (row) this.#select(row, column - 1);
   }
 
-  selection() {
-    if (!this.#first) return;
-    const a = this.#first,
-      b = this.#last;
-    const cells = [];
-    for (let row = Math.min(a.row, b.row); row <= Math.max(a.row, b.row); row++) {
-      const values = row ? this.rows[row - 1].values : this.#columns;
-      for (let col = Math.min(a.col, b.col); col <= Math.max(a.col, b.col); col++) {
-        if (cells.length === 10_000) {
-          this.#count.textContent = "Copy limited to the first 10,000 cells";
-          return cellsText(cells);
-        }
-        cells.push({ address: { row, col }, displayText: values[col] ?? "" });
-      }
-    }
-    return cellsText(cells);
+  /** The number of a row as in the file. */
+  #lineOf(index) {
+    return this.#lines?.[index] ?? index + 1 + (this.#headLine ?? 0);
+  }
+
+  /** What tells a column from all others: its name, with its letter where that is missing or stands twice. */
+  #columnOf(i) {
+    const same = (title) => title.trim().replace(/\s+/g, " ");
+    const name = same(this.#columns[i]);
+    if (!name) return `${columnName(i + 1)} (no name)`;
+    const alone = this.#columns.every((title, other) => other === i || same(title) !== name);
+    return alone ? this.#columns[i] : `${this.#columns[i]} (${columnName(i + 1)})`;
+  }
+
+  #rowsName(ids) {
+    const named = ids[0] === HEAD && this.#headLine === undefined;
+    const lines = ids.slice(Number(named)).map((id) => (id === HEAD ? this.#headLine : this.#lineOf(id)));
+    const follow = lines.every((line, i) => line === lines[0] + i);
+    const some = `rows ${lines.slice(0, 12).join(", ")}${lines.length > 12 ? "…" : ""}`;
+    const rows = lines.length && (follow ? rangeOf("row", lines[0], lines.at(-1)) : some);
+    return [named && "column names", rows].filter(Boolean).join(" and ");
   }
 
   chosen() {
-    const text = this.selection();
-    if (!text?.trim()) return;
+    if (!this.#first) return;
     const [top, bottom] = [this.#first.row, this.#last.row].sort((a, b) => a - b);
     const [left, right] = [this.#first.col, this.#last.col].sort((a, b) => a - b);
+    return this.quoteOf({ top, left, bottom, right });
+  }
+
+  /** The cells between two corners. The names of the columns are row 0. */
+  quoteOf({ top, left, bottom, right }) {
+    const end = Math.min(bottom, top + Math.floor(MAX_COPIED / (right - left + 1)) - 1);
+    const valuesIn = (row) => (row ? this.rows[row - 1].values : this.#columns);
+    const written = cellsText({ top, left, bottom: end, right }, (row, col) => valuesIn(row)[col]);
+    if (!written.trim()) return;
     const ids = this.rows.slice(Math.max(0, top - 1), bottom).map((row) => row.index);
     if (!top) ids.unshift(HEAD);
-    // Counted as in the file, whose first row has the names. Sorted ones need not follow each other.
-    const lines = ids.map((id) => id + 2);
-    const row = lines.every((line, i) => line === lines[0] + i)
-      ? rangeOf("row", lines[0], lines.at(-1))
-      : `rows ${lines.slice(0, 12).join(", ")}${lines.length > 12 ? "…" : ""}`;
-    const [one, other] = [left, right].map((i) => this.#columns[i] || i + 1);
-    const place = [this.#name, row, rangeOf("column", one, other, left === right)].filter(Boolean).join(", ");
+    const text = end < bottom ? `${written}\n${cutAfter(this.#rowsName([ids[end - top]]))}` : written;
+    const columns = rangeOf("column", this.#columnOf(left), this.#columnOf(right), left === right);
+    const place = [this.#name, this.#rowsName(ids), columns].filter(Boolean).join(", ");
     return {
       text,
       place,
@@ -260,29 +327,120 @@ export class Table extends Rows {
     };
   }
 
-  choose({ table, ids, left, right, filter = "", sort }) {
-    if (table === undefined || !ids?.length) return;
+  /** Where rows of the file follow one another by now, or undefined. */
+  #positionOf(ids) {
+    const first = ids[0] === HEAD ? 0 : this.rows.findIndex((row) => row.index === ids[0]) + 1;
+    if (!first && ids[0] !== HEAD) return undefined;
+    return ids.every((id, i) => id === (first + i ? this.rows[first + i - 1]?.index : HEAD)) ? first : undefined;
+  }
+
+  get blocks() {
+    return (this.#cells ??= new CellBlocks(this));
+  }
+
+  get state() {
+    return `${this.#name ?? ""} ${this.#order}`;
+  }
+
+  get bounds() {
+    return { top: 0, left: 0, bottom: this.rows.length, right: this.#columns.length - 1 };
+  }
+
+  get area() {
+    const { left, top } = this.root.getBoundingClientRect();
+    return { left, top, right: left + this.root.clientWidth, bottom: top + this.root.clientHeight };
+  }
+
+  /** The name of a column stands for all of it. */
+  cellAt({ x, y }) {
+    const cell = document.elementFromPoint(x, y)?.closest("[data-col]");
+    if (!cell || !this.root.contains(cell)) return undefined;
+    const { col, row } = this.#position(cell);
+    return row ? { row, col } : { col };
+  }
+
+  boxOf({ state, top, left, bottom, right }) {
+    if (state !== this.state) return undefined;
+    const drawn = [...this.root.querySelectorAll(".row-list > [data-index]")];
+    const own = drawn.filter(({ dataset: { index } }) => Number(index) + 1 >= top && Number(index) < bottom);
+    const rows = top ? own : [this.#head, ...own];
+    if (!rows.length) return undefined;
+    const [first, last] = [rows[0], rows.at(-1)].map(({ children }) =>
+      around(children[left].getBoundingClientRect(), children[right].getBoundingClientRect()),
+    );
+    const { area } = this;
+    // The names of the columns stay where they are, over the rows.
+    const start = top ? this.#head.getBoundingClientRect().bottom : area.top;
+    return {
+      left: Math.max(area.left, first.left),
+      top: Math.max(start, first.top),
+      right: Math.min(area.right, first.right),
+      bottom: Math.min(area.bottom, last.bottom),
+    };
+  }
+
+  nameOf({ top, left, bottom, right }) {
+    const all = this.bounds;
+    const [rows, columns] = [top === 0 && bottom === all.bottom, left === 0 && right === all.right];
+    if (rows && columns) return this.#name ? `all of ${this.#name}` : "the whole table";
+    const across = rangeOf("column", this.#columnOf(left), this.#columnOf(right), left === right);
+    if (rows) return across;
+    const ids = this.rows.slice(Math.max(0, top - 1), bottom).map((row) => row.index);
+    const down = this.#rowsName(top ? ids : [HEAD, ...ids]);
+    return columns ? down : `${down}, ${across}`;
+  }
+
+  bring(row, col) {
+    if (row) super.bring(row - 1);
+    const line = row ? this.root.querySelector(`[data-index="${row - 1}"]`) : this.#head;
+    line?.children[col ?? 0]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  scroll(_point, by) {
+    this.root.scrollBy(0, by);
+  }
+
+  isGone({ state }) {
+    return state !== this.state;
+  }
+
+  areaOf({ table, ids, left, right }) {
+    const top = table === (this.#name ?? "") && ids ? this.#positionOf(ids) : undefined;
+    return top === undefined ? undefined : { top, left, bottom: top + ids.length - 1, right };
+  }
+
+  get spot() {
+    return { ...super.spot, table: this.#name ?? "", filter: this.#filter.value, sort: this.#sort };
+  }
+
+  async goBack(spot) {
+    if (!this.#turnTo(spot.table)) return;
+    if (spot.filter || spot.sort) this.#arrange(spot);
+    await super.goBack(spot);
+  }
+
+  #turnTo(table) {
     if (table !== (this.#name ?? ""))
       this.parts()
         .find(({ title }) => title === table)
         ?.go();
-    if (table !== (this.#name ?? "")) return;
-    const row = () => (ids[0] === HEAD ? 0 : this.rows.findIndex((r) => r.index === ids[0]) + 1 || undefined);
-    const exact = (first) =>
-      first !== undefined && ids.every((id, i) => id === (first + i === 0 ? HEAD : this.rows[first + i - 1]?.index));
-    if (!exact(row())) {
-      this.#filter.value = filter;
-      this.#sort = sort;
-      for (const el of this.#head.children) el.removeAttribute("aria-sort");
-      if (sort)
-        this.#head.children[sort.i]?.setAttribute("aria-sort", sort.direction === 1 ? "ascending" : "descending");
-      this.#update();
-    }
-    const first = row();
-    if (!exact(first)) return;
-    this.#select(first, left);
-    this.#last = { row: first + ids.length - 1, col: right };
-    this.#paint();
+    return table === (this.#name ?? "");
+  }
+
+  #arrange({ filter = "", sort }) {
+    this.#filter.value = filter;
+    this.#sort = sort;
+    for (const el of this.#head.children) el.removeAttribute("aria-sort");
+    if (sort) this.#head.children[sort.i]?.setAttribute("aria-sort", sort.direction === 1 ? "ascending" : "descending");
+    this.#update();
+  }
+
+  choose({ table, ids, left, right, filter, sort }) {
+    if (table === undefined || !ids?.length || !this.#turnTo(table)) return;
+    if (this.#positionOf(ids) === undefined) this.#arrange({ filter, sort });
+    const first = this.#positionOf(ids);
+    if (first === undefined) return;
+    this.#select(first, left, { last: { row: first + ids.length - 1, col: right } });
   }
 
   rects({ table, ids, left, right }) {
@@ -310,16 +468,13 @@ export class Table extends Rows {
     if (i === undefined) {
       this.#first = this.#last = undefined;
       super.reveal();
+      this.#showWhole();
       return;
     }
     const values = i === -1 ? this.#columns : this.rows[i].values;
-    this.#select(
-      i + 1,
-      Math.max(
-        0,
-        values.findIndex((value) => value?.toLowerCase().includes(this.query.toLowerCase())),
-      ),
-    );
+    const query = this.query.toLowerCase();
+    const match = values.findIndex((value) => value?.toLowerCase().includes(query));
+    this.#select(i + 1, Math.max(0, match), { focus: false });
   }
 
   text() {

@@ -26,7 +26,7 @@ export default [
     name: "screen",
     title: "pi · /login",
     folder: "harbor",
-    columns: 134,
+    columns: 110,
     rows: 37,
     sandbox: {
       files: {

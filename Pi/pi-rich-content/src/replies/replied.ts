@@ -1,44 +1,60 @@
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ID_PREFIX } from "../identity.ts";
 import { isRecord } from "../kit/json.ts";
-import { quoteFrom, withPassages, type Quote } from "./quote.ts";
+import { takeApart, type Reply } from "../kit/prompt.ts";
+import { replyFrom } from "./reply.ts";
 
-/**
- * The kind of entry that stands in front of a message with replies in the session. The model gets the passages as text;
- * the prompt as the user wrote it and where each passage stands are kept here, also when the session is resumed or forked.
- */
 export const REPLIED = `${ID_PREFIX}.replies`;
-
-/** A prompt as the user wrote it, and the passages its chips stand for. */
 export interface Replied {
-  readonly prompt: string;
-  readonly quotes: ReadonlyMap<number, Quote>;
+  readonly replies: ReadonlyMap<number, Pick<Reply, "passages">>;
+  readonly hints?: number;
 }
 
-export const saved = ({ prompt, quotes }: Replied): unknown => ({ prompt, quotes: [...quotes] });
+/** Keep the passages and the length of any image hints Pi appended, never a second copy of the comment. */
+export const saved = ({ replies, hints }: Replied): unknown => ({
+  replies: Array.from(replies, ([id, { passages }]) => [id, { passages }]),
+  ...(hints ? { hints } : {}),
+});
+
+export function withoutHints(text: string, replied?: Replied): string {
+  const length = replied?.hints;
+  if (!length || length > text.length) return text;
+  const tail = text.slice(-length);
+  return /^\n+\[Image(?: omitted)?: /.test(tail) ? text.slice(0, -length) : text;
+}
 
 function repliedFrom(data: unknown): Replied | undefined {
-  if (!isRecord(data) || typeof data.prompt !== "string" || !Array.isArray(data.quotes)) return undefined;
-  const quotes = data.quotes.flatMap((entry: unknown): [number, Quote][] => {
-    const [id, said] = Array.isArray(entry) ? (entry as unknown[]) : [];
-    const quote = quoteFrom(said);
-    return quote && typeof id === "number" ? [[id, quote]] : [];
-  });
-  return { prompt: data.prompt, quotes: new Map(quotes) };
+  if (!isRecord(data)) return;
+  const pairs = data.replies ?? data.quotes;
+  if (!Array.isArray(pairs)) return;
+  const replies = new Map<number, Pick<Reply, "passages">>();
+  for (const pair of pairs) {
+    if (!Array.isArray(pair)) continue;
+    const [id, said] = pair as unknown[];
+    const reply = replyFrom(said);
+    if (reply && typeof id === "number" && Number.isSafeInteger(id) && id > 0)
+      replies.set(id, { passages: reply.passages });
+  }
+  const { hints } = data;
+  return replies.size
+    ? { replies, ...(typeof hints === "number" && Number.isSafeInteger(hints) && hints > 0 ? { hints } : {}) }
+    : undefined;
 }
 
-/** What stands in front of a message. Another extension may have put an entry of its own between the two. */
+/** Another extension may have put a custom entry between ours and the user message. */
 export function repliedIn(
   session: Pick<ExtensionContext["sessionManager"], "getEntry">,
   { parentId }: Pick<SessionEntry, "parentId">,
 ): Replied | undefined {
-  const entry = parentId ? session.getEntry(parentId) : undefined;
-  if (entry?.type !== "custom") return undefined;
-  return entry.customType === REPLIED ? repliedFrom(entry.data) : repliedIn(session, entry);
+  while (parentId) {
+    const entry = session.getEntry(parentId);
+    if (entry?.type !== "custom") return;
+    if (entry.customType === REPLIED) return repliedFrom(entry.data);
+    parentId = entry.parentId;
+  }
+  return;
 }
 
-/** The text of a message with the prompt in place of what was sent for it. One that begins otherwise stays as it is. */
 export function withoutPassages(text: string, replied: Replied | undefined): string {
-  const sent = replied && withPassages(replied.prompt, replied.quotes);
-  return sent && text.startsWith(sent) ? replied.prompt + text.slice(sent.length) : text;
+  return (replied && takeApart(withoutHints(text, replied), replied.replies)?.prompt) ?? text;
 }

@@ -1,11 +1,16 @@
 import type { EventBus, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CAPABILITIES, CAPABILITIES_REQUEST, capabilities, isCapabilityRequest } from "../contract/capabilities.ts";
-import { AGENT_EVENT, AGENT_EVENT_V2 } from "../contract/observation.ts";
-import { QUOTA_EVENT } from "../contract/quota-report.ts";
+import { capabilities, isCapabilityRequest } from "../contract/capabilities.ts";
 import type { MetricsEngine } from "../engine/engine.ts";
 import type { SessionWriter } from "../engine/session-writer.ts";
 import { IDENTITY } from "../identity.ts";
 import { isRecord } from "../kit/json.ts";
+import {
+  CAPABILITIES,
+  CAPABILITIES_REQUEST,
+  AGENT_EVENT,
+  AGENT_EVENT_V2,
+  QUOTA_EVENT,
+} from "../kit/metrics/contract.ts";
 
 /** Reports kept until the session is read; other extensions can start before this one. */
 const MAX_EARLY = 5000;

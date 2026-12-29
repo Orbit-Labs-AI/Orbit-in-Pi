@@ -21,7 +21,7 @@ export class SessionScope {
     this.ctx = ctx;
     this.settings = settings;
     this.agentDir = agentDir;
-    this.surface = new Surface(settings, ctx, agentDir);
+    this.surface = new Surface(settings, pi);
   }
 
   /** Aborts with the session. */

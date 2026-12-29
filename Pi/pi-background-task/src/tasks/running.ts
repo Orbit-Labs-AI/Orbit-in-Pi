@@ -1,10 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { orUndefined } from "../async.ts";
+import { fileURLToPath } from "node:url";
 import { isAlive, stoppedStatus } from "../protocol.mjs";
 import type { TaskRecord } from "../records/record.ts";
 import type { StopReason } from "../records/task.ts";
-import { ProcessGroup } from "../terminal/processes.ts";
-import type { TaskTerminal } from "../terminal/terminal.ts";
+import { isRunner, ProcessGroup } from "../terminal/processes.ts";
+import type { Inspection, TaskTerminal } from "../terminal/terminal.ts";
+
+/** Also used by a Pi from before a package update, so the runner keeps this path. */
+export const RUNNER = fileURLToPath(new URL("../runner.mjs", import.meta.url));
 
 /** How long a runner's pid stands for its terminal before tmux is asked again: pids are reused. */
 const RUNNER_TRUST_MS = 60_000;
@@ -18,9 +21,10 @@ export class RunningTask {
   readonly terminal: TaskTerminal;
   #runner: { readonly pid: number; readonly seenAt: number } | undefined;
 
-  constructor(record: TaskRecord, terminal: TaskTerminal, runner?: number) {
+  constructor(record: TaskRecord, terminal: TaskTerminal, runner?: number, remembered?: number) {
     this.record = record;
     this.terminal = terminal;
+    if (remembered) this.#runner = { pid: remembered, seenAt: -Infinity };
     this.#see(runner);
   }
 
@@ -38,16 +42,18 @@ export class RunningTask {
     return this.#seenWithin(2 * RUNNER_TRUST_MS);
   }
 
-  /** False only when tmux says that the terminal is gone: a check without an answer says nothing. */
-  async isRunning(): Promise<boolean> {
+  async isRunning(inspection?: Inspection): Promise<boolean> {
     if (this.runnerSeen) return true;
     try {
-      if (!(await this.terminal.exists())) return false;
-      const runner = await this.terminal.leader();
-      if (runner !== undefined && this.#runner && runner !== this.#runner.pid) return false;
+      const runner = await this.#lookup(inspection);
+      if (runner === undefined) return inspection === undefined && (await this.terminal.exists());
+      if (this.#runner && runner !== this.#runner.pid) return false;
       this.#see(runner);
-    } catch {}
-    return true;
+      return true;
+    } catch {
+      // A failed query says nothing about a running command.
+      return true;
+    }
   }
 
   /** Ends what outlived a runner that was killed, such as a command that ignores SIGHUP. */
@@ -60,14 +66,20 @@ export class RunningTask {
     this.record.requestStop(reason);
     // Before anything ends. Background jobs (nohup, &) ignore Ctrl+C, and what ignores SIGHUP outlives its terminal:
     // such commands ran on while the task read as cancelled.
-    const group = ProcessGroup.of(this.#leader, runner !== undefined ? this.terminal : undefined);
+    const group = ProcessGroup.of(this.#leader, runner !== undefined ? () => this.#lookup() : undefined);
     const ended = !force && runner !== undefined && group !== undefined && (await this.#interrupt());
     const signal = await group?.stop(ended || force ? SHORT_GRACE_MS : GRACE_MS);
     if (!ended) await this.#close(reason, signal);
   }
 
+  async #lookup(inspection?: Inspection): Promise<number | undefined> {
+    const pid = await this.terminal.leader(inspection);
+    if (pid !== undefined || !this.#runner) return pid;
+    return (await isRunner(this.#runner.pid, RUNNER, this.record.folder)) ? this.#runner.pid : undefined;
+  }
+
   async #confirm(): Promise<number | undefined> {
-    const pid = await this.terminal.leader();
+    const pid = await this.#lookup();
     if (pid !== undefined && this.#runner && pid !== this.#runner.pid)
       throw new Error(`Task runner changed: ${this.record.taskId}`);
     if (pid === undefined && this.#runner && isAlive(this.#runner.pid) && (await this.terminal.exists()))
@@ -77,7 +89,11 @@ export class RunningTask {
   }
 
   async #interrupt(): Promise<boolean> {
-    await orUndefined(this.terminal.send(undefined, ["C-c"]));
+    try {
+      await this.terminal.send(undefined, ["C-c"]);
+    } catch {
+      return false;
+    }
     return this.#endsWithin(INTERRUPT_MS);
   }
 
@@ -90,7 +106,8 @@ export class RunningTask {
       if (!this.record.ended && (await this.terminal.exists())) throw error;
     }
     if (await this.#endsWithin(50)) return;
-    if (await this.terminal.exists()) throw new Error(`Task is still running: ${this.record.taskId}`);
+    if ((await this.#lookup()) !== undefined || (await this.terminal.exists()))
+      throw new Error(`Task is still running: ${this.record.taskId}`);
     const startedAt = (await this.record.meta())?.startedAt;
     this.record.finish({ status: stoppedStatus(reason), exitCode: null, signal, startedAt, reason });
   }

@@ -32,7 +32,7 @@ test("handoffs contain hashes, isolate concurrent tasks, and match exact chain s
 });
 
 test("an in-process reload keeps the child assignment captured before reinstallation", async (t) => {
-  const key = Symbol.for("orbit-labs.translator.handoff");
+  const key = Symbol.for("orbit.translator.handoff");
   globalThis[key] = { owned: true };
   t.after(() => {
     delete globalThis[key];

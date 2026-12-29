@@ -65,6 +65,7 @@ function parse(file, source, root) {
     calls = [],
     exports = [],
     paths = [],
+    meta = [],
     problems = parsed.errors.map((error) => error.message);
   const base = dirname(file);
   const add = (specifier, names, typeOnly = false, range, resolveOnly = false) => {
@@ -110,12 +111,22 @@ function parse(file, source, root) {
     ImportExpression(node) {
       add(literal(node.source), bound.get(node) ?? ["*"], false, node.source);
     },
+    MemberExpression(node) {
+      if (
+        node.object.type === "MetaProperty" &&
+        node.object.meta.name === "import" &&
+        property(node.property) === "url"
+      )
+        meta.push({ start: node.start, end: node.end });
+    },
     CallExpression(node) {
       const { callee, arguments: args } = node;
       const method = property(callee.property ?? callee);
       if (callee.type === "Identifier" && method === "require") add(literal(args[0]), bound.get(node) ?? ["*"]);
-      if (callee.object?.type === "MetaProperty" && callee.object.meta.name === "import" && method === "resolve")
+      if (callee.object?.type === "MetaProperty" && callee.object.meta.name === "import" && method === "resolve") {
         add(literal(args[0]), [], false, args[0], true);
+        meta.push({ start: node.start, end: node.end, resolve: literal(args[0]) });
+      }
       const receiver = property(callee.object);
       const first = literal(args[0]) ?? identifiers.get(args[0]?.name);
       for (const value of Array.isArray(first) ? first : [first])
@@ -133,7 +144,7 @@ function parse(file, source, root) {
       if (callee.name === "URL" && path && !/^(?:[a-z]+:|\/)/i.test(path) && args[1]?.object?.type === "MetaProperty") {
         const ref = local(base, path);
         paths.push(ref);
-        if (SOURCE_FILE.test(path)) edges.push({ specifier: path, names: ["*"], ...ref });
+        if (SOURCE_FILE.test(path)) edges.push({ specifier: path, names: ["*"], url: true, ...ref });
       }
     },
     Literal(node) {
@@ -141,7 +152,7 @@ function parse(file, source, root) {
       if (path && /^(?:src|test|assets|fixtures)\/[^\n]+\.[\w-]+$/.test(path)) paths.push(local(root, path, [""]));
     },
   }).visit(parsed.program);
-  return { edges, calls, exports, paths, problems };
+  return { edges, calls, exports, paths, meta, problems };
 }
 
 export class ModuleGraph {
@@ -155,7 +166,7 @@ export class ModuleGraph {
       const info =
         SOURCE_FILE.test(file) && isFile(file)
           ? parse(file, readFileSync(file, "utf8"), this.root)
-          : { edges: [], calls: [], exports: [], paths: [], problems: [] };
+          : { edges: [], calls: [], exports: [], paths: [], meta: [], problems: [] };
       this.#cache.set(file, info);
     }
     return this.#cache.get(file);

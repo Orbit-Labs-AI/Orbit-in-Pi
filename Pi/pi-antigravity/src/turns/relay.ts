@@ -1,5 +1,4 @@
-import { SWARM_TOOLS } from "../acp/tool-calls.ts";
-import { askQuestionsOf } from "../acp/tool-details.ts";
+import { AGENT_TOOLS, SWARM_TOOLS } from "../acp/tool-calls.ts";
 import type { BridgeToolCall, TurnActivity, TurnOutcome } from "../acp/turn-types.ts";
 import type { ConversationRef } from "../acp/types.ts";
 import type { AgyEvent } from "../entries.ts";
@@ -74,8 +73,7 @@ export class TurnRelay {
     mode_update: ({ mode }) => this.#show({ kind: "mode_change", mode }),
     plan_update: ({ entries }) => this.#show({ kind: "plan", planEntries: entries }),
     unknown_update: ({ sessionUpdate, raw }) => this.#show({ kind: "unknown_update", name: sessionUpdate, raw }),
-    // The connection hands the commands on, and AGY repeats the user's own messages.
-    available_commands: ignored,
+    // AGY repeats the user's own messages.
     user_chunk: ignored,
   };
 
@@ -150,14 +148,15 @@ export class TurnRelay {
 
   #tool(call: NativeCall, event: AgyEvent = toolEvent(call)): void {
     const { tools } = this.#turn;
-    const { toolCallId: id, status, name = "", args } = call;
+    const { toolCallId: id, status, name = "" } = call;
     this.#silence.tool(id, status);
     this.#show(event);
-    const questions = status === "pending" ? askQuestionsOf(name, args) : undefined;
-    if (questions && tools.isFirst("asks", id))
-      this.#tell((listener) => listener.asked(this.#turn.session.id, questions));
+    const questions = status === "pending" ? call.askQuestions : undefined;
+    if (questions && tools.isFirst("asks", id)) this.#turn.questions.push(...questions);
     // Also once the call is done: before that, the members may all be those of an earlier Swarm, whose work is over.
     if (SWARM_TOOLS.has(name) && tools.isFirst(`swarm ${status}`, id)) this.#swarm();
+    if (AGENT_TOOLS.has(name) && tools.isFirst(`agent ${status}`, id))
+      this.#tell((listener) => listener.subagent(this.#turn.session.id, this.#conversation));
   }
 
   #swarm(): void {
@@ -173,7 +172,13 @@ export class TurnRelay {
   }
 
   #show(event: AgyEvent): void {
-    this.#tell((listener) => listener.show(this.#turn.session.id, { timestamp: Date.now(), ...event }));
+    const { id } = this.#turn.session;
+    this.#tell((listener) => listener.show(id, { timestamp: Date.now(), ...event }, this.#conversation));
+  }
+
+  #replied(): void {
+    if (this.#request.reply.hasText && !this.#turn.session.isOneOff)
+      this.#tell((listener) => listener.replied(this.#conversation));
   }
 
   /** An error in what only shows something must not end the reply. */
@@ -193,6 +198,7 @@ export class TurnRelay {
     await ledger.bill(this.#turn, reply);
     reply.occupy(this.#turn.occupancy);
     this.#hasRequest();
+    this.#replied();
     reply.callTools(calls);
     usage.turnSettled(this.#conversation.id);
   }
@@ -209,13 +215,20 @@ export class TurnRelay {
     usage.turnSettled(this.#conversation.id);
     const isAborted = outcome.status === "aborted" || signal?.aborted === true;
     if (!isAborted && outcome.status === "ok") {
-      await ledger.bill(this.#turn, reply, outcome.usage, signal);
-      this.#nameSource();
+      const through = await ledger.bill(this.#turn, reply, outcome.usage, signal);
+      this.#nameSource(through);
+      const pending = this.#turn.questions.filter(({ handled }) => !handled);
+      if (pending.length)
+        this.#tell((listener) => {
+          if (listener.asked(this.#turn.session.id, pending, reply.model)) reply.asksIn(this.#conversation.id);
+        });
+      this.#replied();
       if (signal?.aborted) reply.abort();
       else reply.finish(["max_tokens", "length"].includes(outcome.stopReason) ? "length" : "stop");
       return;
     }
     ledger.settle(this.#turn.session, this.#conversation.id);
+    this.#replied();
     if (isAborted) reply.abort(outcome.error);
     else await this.#request.fail(outcome.error ?? "Antigravity turn failed");
   }
@@ -224,6 +237,7 @@ export class TurnRelay {
     const { reply, signal } = this.#request;
     if (this.#turn.hasArrived()) this.#hasRequest();
     this.#release("AGY stream failed");
+    this.#replied();
     if (signal?.aborted) reply.abort(error);
     else await this.#request.fail(error);
   }
@@ -237,6 +251,7 @@ export class TurnRelay {
 
   /** AGY has what Pi asked with this request, and is not told it again. */
   #hasRequest(): void {
+    if (this.#turn.sessionOnly) return;
     const { messages } = this.#request;
     this.#turn.session.patch(
       syncedThrough(this.#turn.handle.profile, messages.length, boundaryFingerprint(messages.at(-1))),
@@ -245,18 +260,20 @@ export class TurnRelay {
 
   /** It has its own reply too, which Pi puts behind the request. */
   #hasReply(): void {
+    if (this.#turn.sessionOnly) return;
     const { messages, reply } = this.#request;
     this.#turn.session.patch(
       syncedThrough(this.#turn.handle.profile, messages.length + 1, boundaryFingerprint(reply.message)),
     );
   }
 
-  #nameSource(): void {
+  #nameSource(stepIdx: number): void {
     const { session } = this.#turn;
     if (session.isOneOff || !this.#messageId) return;
     this.#request.reply.comesFrom({
       conversationId: this.#conversation.id,
       messageId: this.#messageId,
+      ...(stepIdx >= 0 ? { stepIdx } : {}),
       ...(session.accountId === PROVIDER_ID ? {} : { accountId: session.accountId }),
     });
   }

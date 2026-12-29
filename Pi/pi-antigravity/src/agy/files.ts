@@ -22,6 +22,9 @@ export const agySwarmMembersPath = (coordinatorId: string, appDataDir: string): 
 export const agySwarmBoardPath = (coordinatorId: string, appDataDir: string): string =>
   join(agySwarmDir(coordinatorId, appDataDir), "board.jsonl");
 
+export const agySwarmPlanPath = (coordinatorId: string, appDataDir: string): string =>
+  join(agySwarmDir(coordinatorId, appDataDir), "plan.json");
+
 export const agySwarmSidecarScript = (appDataDir: string): string =>
   join(appDataDir, "builtin", "plugins", "swarm", "sidecars", "swarm_board", "main.mjs");
 

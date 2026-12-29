@@ -1,3 +1,4 @@
+import type { CallState } from "./acp/tool-calls.ts";
 import type { AcpContentBlock, AcpEditDiff, AcpPlanEntry, ArtifactWriteMeta, AskQuestionItem } from "./acp/types.ts";
 
 // What this package writes into Pi's sessions. Old sessions hold these types and shapes, so they stay readable.
@@ -30,12 +31,30 @@ export interface SteerEntry {
 
 export interface SteerDetails {
   readonly via: string;
+  /** Who gets it; missing in sessions of releases up to 0.1.0. */
+  readonly to?: string;
   readonly imageCount?: number;
   readonly timestamp: number;
 }
 
+/** The agent of a conversation that has no team, and the user. */
+export const AGY = "AGY";
+export const YOU = "you";
+
+/** Who speaks or acts, as it was known when that was written. */
+export interface Speaker {
+  readonly name: string;
+  readonly role?: string;
+  readonly model?: string;
+  readonly task?: string;
+  readonly conversationId?: string;
+}
+
 export interface BackgroundDetails {
   readonly agySessionId: string;
+  /** Missing in sessions of releases up to 0.1.0. */
+  readonly from?: Speaker;
+  /** The content ends with a line for each. */
   readonly tools: readonly { name: string; status: string; title?: string }[];
   readonly steps: number;
   readonly usage: { input: number; output: number; cacheRead: number; costUsd: number };
@@ -44,6 +63,8 @@ export interface BackgroundDetails {
 interface EventOf<K extends string> {
   readonly kind: K;
   readonly timestamp?: number;
+  /** Missing in sessions of releases up to 0.1.0, and where this package itself says something. */
+  readonly from?: Speaker;
 }
 
 export interface ToolCallEvent extends EventOf<"tool_call"> {
@@ -62,27 +83,76 @@ export interface ToolCallEvent extends EventOf<"tool_call"> {
   readonly planText?: string;
 }
 
+/** One of several calls that share a line. Its result is not kept: AGY's own records have it. */
+export interface CallLine {
+  readonly name: string;
+  readonly state: CallState;
+  readonly about?: string;
+  readonly path?: string;
+}
+
+/** What an agent did since it was told of last. */
+export interface AgentWork {
+  readonly calls?: readonly CallLine[];
+  /** Calls before these, when there were too many. */
+  readonly earlier?: number;
+  /** How the agent stood after them, unless it went on. */
+  readonly state?: string;
+  readonly reason?: string;
+  /** The last step of its conversation that is told with this. */
+  readonly step?: number;
+  /** The conversation of the coordinator it works for. */
+  readonly team?: string;
+}
+
+/** Calls that need no card of their own, and that no message follows. */
+export interface ToolCallsEvent extends EventOf<"tool_calls">, AgentWork {
+  readonly from: Speaker;
+}
+
+/** What one agent says to others after its work; without a text, whose reply follows. */
+export interface AgentMessageEvent extends EventOf<"agent_message">, AgentWork {
+  readonly from: Speaker;
+  /** Names; none when it is for whoever reads the board. */
+  readonly to: readonly string[];
+  readonly text?: string;
+  readonly isBrief?: true;
+  readonly seq?: number;
+  /** The conversation of the agent that starts with it. */
+  readonly starts?: string;
+}
+
 export interface PlanEvent extends EventOf<"plan"> {
   readonly planEntries?: readonly AcpPlanEntry[];
   readonly planText?: string;
 }
 
+/** A Swarm at its end; releases up to 0.0.20 wrote one whenever it changed. */
 export interface SwarmEvent extends EventOf<"swarm_activity"> {
   readonly swarmTitle?: string;
-  readonly swarmMembers?: readonly {
-    readonly name: string;
+  readonly swarmMembers?: readonly (Speaker & {
     readonly role: string;
     readonly phase: string;
-    readonly model?: string;
     readonly killed?: boolean;
-  }[];
+  })[];
+  /** The conversation of its coordinator; missing where it says how the Swarm stood in between. */
+  readonly team?: string;
+  readonly isCutOff?: true;
+  readonly messages?: number;
+  readonly durationMs?: number;
+}
+
+export interface ContentEvent extends EventOf<"content_block"> {
+  readonly block?: AcpContentBlock;
 }
 
 export type AgyEvent =
   | ToolCallEvent
+  | ToolCallsEvent
+  | AgentMessageEvent
   | PlanEvent
   | SwarmEvent
-  | (EventOf<"content_block"> & { readonly block?: AcpContentBlock })
+  | ContentEvent
   | (EventOf<"mode_change"> & { readonly mode?: string })
   | (EventOf<"unknown_update"> & { readonly name?: string; readonly raw?: unknown })
   | (EventOf<"notice"> & { readonly text?: string });

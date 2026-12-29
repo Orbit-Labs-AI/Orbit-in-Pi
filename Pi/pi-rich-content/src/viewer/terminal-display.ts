@@ -9,16 +9,17 @@ import { fileType } from "../files/types.ts";
 import { command } from "../identity.ts";
 import { formatKey } from "../kit/keys.ts";
 import { PageQuotes } from "../replies/page-quotes.ts";
-import type { WaitingQuote } from "../replies/quote.ts";
+import { pictureRegion } from "../replies/picture-region.ts";
+import type { WaitingReply } from "../replies/reply.ts";
 import { Browsers } from "./browsers.ts";
 import { cellPixels, pageScale } from "./cells.ts";
 import type { ChatLink } from "./chat-link.ts";
-import type { Display, DisplayState, View, ViewHost } from "./display.ts";
+import type { Display, DisplayState, View, ViewHost, Placement, Layout } from "./display.ts";
 import type { MediaItem, PageItem } from "./media.ts";
 import { PageStage } from "./stage-page.ts";
 import type { StageButton } from "./stage.ts";
 import { Stages } from "./stages.ts";
-import { Viewer, type Placement } from "./viewer.ts";
+import { Viewer } from "./viewer.ts";
 
 /** A viewer on an existing terminal, shared by Pi's dock and the separate pane. */
 export class TerminalDisplay implements Display {
@@ -31,10 +32,19 @@ export class TerminalDisplay implements Display {
   readonly #stages: Stages;
   readonly #quotes: PageQuotes;
   readonly #files = new TemporaryFiles();
+  /** What each page was shown as. A comment can come from one that has just gone. */
+  readonly #titles = new Map<string, string>();
 
   #appearance: "dark" | "light";
 
-  constructor(scope: ViewHost, chat: ChatLink, measure: () => void, closed?: () => void, browsers?: Browsers) {
+  constructor(
+    scope: ViewHost,
+    chat: ChatLink,
+    measure: () => void,
+    layout: Layout,
+    closed?: () => void,
+    browsers?: Browsers,
+  ) {
     this.#chat = chat;
     this.#closed = closed;
     this.#scope = scope;
@@ -51,6 +61,7 @@ export class TerminalDisplay implements Display {
     const keyOf = (name: "keys.reply" | "keys.aside"): string => formatKey(scope.settings.get(name));
     this.#quotes = new PageQuotes({
       quote: (quote, aside) => chat.quote(quote, aside),
+      writing: (page, draft) => chat.writing?.(page, draft),
       bar: () => ({
         shown: scope.settings.get("replies.bar"),
         reply: keyOf("keys.reply"),
@@ -66,11 +77,13 @@ export class TerminalDisplay implements Display {
         else this.#viewer.notice(text);
       },
       events: (file, generated) => ({
+        moved: (spot) => this.#shows(file, generated) && this.#chat.moved?.(file, spot),
         send: (text) => this.#chat.send(text, this.#titleOf(file)),
-        copy: (text) => void this.#copy(text),
+        copy: chat.copy,
         open: (address) => void this.#leave(address),
         notice: (text) => this.#shows(file, generated) && this.#viewer.notice(text),
         question: () => scope.requestRender(),
+        selecting: () => scope.requestRender(),
         caret: () => this.#shows(file, generated) && this.#viewer.focused && scope.requestRender(),
         ...this.#quotes.events(file, () => this.#titleOf(file)),
       }),
@@ -78,10 +91,11 @@ export class TerminalDisplay implements Display {
     this.#stages = new Stages(scope, (item) => this.#browsers.for(item.generated));
     this.#viewer = new Viewer({
       scope,
+      layout,
       chat,
       stage: (item, host) => this.#stages.make(item, host),
       external: (item) => this.#external(item),
-      copy: (text) => void this.#copy(text),
+      copy: chat.copy,
       closed: (dismissed) => {
         this.#release(dismissed);
         this.#closed?.();
@@ -90,20 +104,32 @@ export class TerminalDisplay implements Display {
     });
   }
 
+  get key(): string | undefined {
+    return this.#viewer.item?.key;
+  }
+
   get state(): DisplayState {
     return this.#viewer.state;
   }
 
-  setVisible(shown: boolean, keyboard: boolean): void {
-    this.#viewer.setVisible(shown, keyboard);
+  moved(): void {
+    this.#viewer.moved();
+  }
+
+  setVisible(shown: boolean, keyboard: boolean, temporary = false): void {
+    this.#viewer.setVisible(shown, keyboard, temporary);
   }
 
   notice(text: string): void {
     this.#viewer.notice(text);
   }
 
-  mark(quotes: readonly WaitingQuote[]): void {
+  mark(quotes: readonly WaitingReply[]): void {
     this.#quotes.mark(quotes);
+    const next = quotes.filter((reply) => pictureRegion(reply.passages[0].source.anchor));
+    const redraw = next.length || this.#stages.waiting.length;
+    this.#stages.waiting = next;
+    if (redraw) this.#scope.requestRender();
   }
 
   settingsChanged(): void {
@@ -147,7 +173,8 @@ export class TerminalDisplay implements Display {
 
   #titleOf(file: string): string {
     const item = this.#viewer.item;
-    return item?.kind === "page" && item.path === file ? item.title : basename(file);
+    if (item?.kind === "page" && item.path === file) this.#titles.set(file, item.title);
+    return this.#titles.get(file) ?? basename(file);
   }
 
   #shows(file: string, generated = false): boolean {
@@ -158,11 +185,16 @@ export class TerminalDisplay implements Display {
   #placeOf(item: PageItem): ArtifactReport["place"] {
     if (!this.#scope.enabled || !this.#scope.surface.showsPages)
       return { unavailable: "this terminal does not draw pictures." };
-    return this.#shows(item.path, item.generated) ? (this.#scope.pane ? "side" : this.#viewer.placement) : "waiting";
+    if (!this.#shows(item.path, item.generated)) return "waiting";
+    return this.#scope.pane ? "side" : this.#viewer.placement;
   }
 
   /** Pages and attachments open beside the chat and other pictures over it, unless the viewer is open: then it stays. */
-  show(view: View, focus: boolean, placement?: Placement): void {
+  show(view: View, focus: boolean): void {
+    this.#show(view, focus);
+  }
+
+  #show(view: View, focus: boolean, placement?: Placement): void {
     if (!this.#scope.surface.showImages)
       return this.#chat.notice("Turn on Show images in Pi's /settings to use the terminal viewer.");
     const { start } = view;
@@ -171,7 +203,8 @@ export class TerminalDisplay implements Display {
     const beside = start.kind === "page" || start.kind === "card" || (start.kind === "picture" && start.attached);
     const usual = beside ? "side" : "full";
     viewer.show(view, { focus, placement: placement ?? (viewer.isOpen ? viewer.placement : usual) });
-    if (view.passage && start.kind === "page") this.#browsers.reveal(start, view.passage);
+    if (start.kind === "page") this.#browsers.goTo(start, view.passage, view.spot);
+    else if (view.passage?.anchor) viewer.stage?.revealRegion?.(view.passage.anchor);
   }
 
   /** A new artifact opens as the settings say, but never in front of something the user is busy with. */
@@ -188,12 +221,12 @@ export class TerminalDisplay implements Display {
     )
       return;
     if (this.#scope.pane) {
-      if (!viewer.stage?.question && !viewer.stage?.inUse) this.show(view, true, "full");
+      if (!viewer.stage?.question && !viewer.stage?.inUse) this.#show(view, true, "full");
       return;
     }
     const free = !viewer.isOpen || (viewer.placement === "side" && !viewer.focused);
     const room = wanted === "full" ? !viewer.dialogOpen : viewer.canDock();
-    if (free && room) this.show(view, false, wanted);
+    if (free && room) this.#show(view, false, wanted);
   }
 
   /** The user looks at another page, and learns here that this one is there. */
@@ -253,14 +286,6 @@ export class TerminalDisplay implements Display {
   async #leave(address: string): Promise<void> {
     const opened = await this.#scope.openAddress(address);
     this.#viewer.notice(opened ? `Opened ${address}` : "The address could not be opened.");
-  }
-
-  async #copy(text: string): Promise<void> {
-    const copied = await this.#scope.copy(text).then(
-      () => true,
-      () => false,
-    );
-    this.#viewer.notice(copied ? "Copied" : "The clipboard is unavailable.");
   }
 
   #followTheme(): void {

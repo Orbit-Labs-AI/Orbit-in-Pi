@@ -24,8 +24,8 @@ Run `/reload` (or restart Pi), then run `/notify test` to verify macOS delivers 
 
 - **Requirements:** macOS, Node.js 22.19+, and `python3` on `PATH` (used by the bundled `pi_notify.py` helper).
 - **Allow banners once:** if `/notify test` shows nothing, enable notifications for **Script Editor** in **System Settings → Notifications** and check Focus / Do Not Disturb.
-- **Update:** run `/notify update` inside Pi to upgrade in place and reload while keeping your settings. Turn on `update.check` to check npm once a day at startup. Installed as part of Orbit in Pi, an update replaces the whole bundle, and an uninstall switches off only this plugin.
-- **Upgrading from the old example extension:** delete `~/.pi/agent/extensions/notify.ts` after installing the package so you are not notified twice.
+- **Update:** `/notify update` installs the newest version and reloads Pi; your settings stay. If Pi Notify came with Orbit in Pi, this updates the whole bundle. For long release notes, choose **All notes** (`v`) to read beyond the highlights before you agree. Other Pi windows keep the old version until you run `/reload` there.
+- **If you use Pi's example extension `notify.ts`:** delete `~/.pi/agent/extensions/notify.ts`, or you are notified twice.
 - **Using the CLI from your shell (optional):** install globally with `npm install -g @orbit-labs-ai/pi-notify` or symlink `pi_notify.py` onto your `PATH` as `pi-notify`.
 
 ## Features
@@ -33,7 +33,7 @@ Run `/reload` (or restart Pi), then run `/notify test` to verify macOS delivers 
 ### Quiet until Pi truly waits for you
 
 - **Notify only at settlement:** waits until retries and queued turns finish before asking macOS to show a banner titled `Pi · <folder>`.
-- **Stay silent when nobody is waiting:** skips non-interactive `-p` runs, subagents (`PI_SUBAGENT_CHILD=1`), and runs you stopped yourself.
+- **Stay silent when nobody is waiting:** skips non-interactive `-p` runs, Pi and Rex subagents, and runs you stopped yourself.
 - **Never escalate to a blocking popup:** requests a Notification Center banner by default and never falls back to a modal dialog unless you explicitly choose `dialog` or `both`.
 - **Optional sound and terminal bell:** plays one macOS system sound (`Glass` by default) and can ring your terminal's bell (`alert.bell`) so terminals mark the tab or bounce in the Dock.
 
@@ -64,14 +64,14 @@ pi-notify "Check setup" --dry-run
 
 | Command | Action |
 | --- | --- |
-| `/notify`, `/notify settings` | Open all settings in Pi's settings list. |
+| `/notify`, `/notify settings` | Open all settings, to read and to change by keys, mouse or touch. |
 | `/notify test` | Send a test notification right now to check macOS delivery. |
 | `/notify on` | Turn alerts back on when Pi waits for you. |
 | `/notify off` | Silence alerts until you turn them back on. |
 | `/notify set <key> <value>` | Change one setting, e.g. `/notify set alert.sound Ping`. |
 | `/notify reset <key>\|all` | Restore one setting or every setting to its default. |
-| `/notify update` | Upgrade in place through Pi's package manager and reload. |
-| `/notify uninstall` | Remove settings and package registration, and reload Pi. |
+| `/notify update` | Install the newest version and reload Pi. |
+| `/notify uninstall` | Remove the plugin and its settings, and reload Pi. |
 | `/notify help` | List every subcommand. |
 
 ### Settings
@@ -100,9 +100,11 @@ Only changed settings are saved in `~/.pi/agent/pi-notify/config.json`. Changes 
 
 ## How it works
 
-When Pi emits `agent_settled`, the plugin checks that alerts are enabled, that the session is interactive (TUI or RPC), and that the turn was not aborted or running inside a subagent. It then runs the bundled `pi_notify.py` via `python3` with the current folder name as the title (`Pi · <folder>`) and returns control to Pi immediately so notifications never block your next message.
+On `agent_settled` in an interactive TUI or RPC session, the plugin skips aborted runs and subagents. It reads the saved settings, including changes from another Pi window, and stays silent if alerts are disabled or the file is unreadable. It then runs the bundled `pi_notify.py` via `python3` with the current folder name as the title (`Pi · <folder>`) and returns control to Pi immediately so notifications never block your next message.
 
-`pi_notify.py` passes your title and message strictly as data arguments to `osascript` (never interpolated into shell or AppleScript code) and plays sounds once via `afplay`. If macOS fails or times out, Pi prints one short warning line instead of retrying.
+Starting a new run or switching alerts off in this window cancels any automatic alert still in progress, not an explicit `/notify test`. It cannot take back a banner that macOS has already received.
+
+`pi_notify.py` passes your title and message strictly as data arguments to `osascript` (never interpolated into shell or AppleScript code) and plays sounds once via `afplay`. When Pi stops the helper, it also stops and waits for the active command. If macOS fails or times out, Pi prints one short warning line instead of retrying.
 
 ## Files, network and privacy
 
@@ -116,12 +118,14 @@ When Pi emits `agent_settled`, the plugin checks that alerts are enabled, that t
 
 ## Limits
 
-- **macOS only:** requires macOS Notification Center (`osascript`, `afplay`) and `python3`.
+- **macOS only:** requires macOS Notification Center (`osascript`, `afplay`) and `python3`. On another system, where the plugin comes with Orbit in Pi, only the terminal bell (`alert.bell`) works.
 - **OS controls visibility:** Focus mode, Do Not Disturb, or disabled Script Editor permissions can hide banners; `pi-notify` cannot force macOS to show them.
 - **Dialog timeout:** `dialog.seconds` applies only to `dialog` and `both` modes; macOS controls banner duration.
 
 ## Uninstall
 
-Run `/notify uninstall` in Pi to remove the package registration and `~/.pi/agent/pi-notify/`, then reload. To remove from a shell instead, run `pi remove npm:@orbit-labs-ai/pi-notify` and delete `~/.pi/agent/pi-notify/`. Any `pi-notify` symlink you added to `PATH` stays until you delete it.
+Run `/notify uninstall` while Pi is idle. It lists what it will delete and asks first. Then it removes the package and `~/.pi/agent/pi-notify/`, and reloads Pi. In Orbit in Pi it switches off only Pi Notify. If you have Pi Notify on its own as well, it removes only the copy in use and keeps the settings for the other.
+
+By hand, run `pi remove npm:@orbit-labs-ai/pi-notify` and delete `~/.pi/agent/pi-notify/`. A `pi-notify` link you added to `PATH` stays until you delete it.
 
 Licensed under the [MIT](./LICENSE) license. Copyright © 2026 Orbit Labs.

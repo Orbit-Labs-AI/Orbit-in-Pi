@@ -8,7 +8,7 @@ import { changelogBetween, changelogSections, condensedNotes } from "../../src/l
 import { fallbackModel, ProviderModels, removeReferences } from "../../src/lifecycle/model-references.ts";
 import { NpmPackage, npmViewValues } from "../../src/lifecycle/npm.ts";
 import { VersionLog } from "../../src/lifecycle/record.ts";
-import { legacySources, ownSources } from "../../src/lifecycle/sources.ts";
+import { ownSources } from "../../src/lifecycle/sources.ts";
 import { compareVersions, npmName, pinnedVersion } from "../../src/lifecycle/versions.ts";
 import { CHANGELOG, RECORD, RESET_CHANGELOG, sample } from "../support/sample.mjs";
 
@@ -32,7 +32,6 @@ test("a package knows its registrations: its names, earlier ones included, and i
     { source: "../checkout", scope: "user", installedPath: root },
   ];
   assert.deepEqual(ownSources(sources, sample(root)), [sources[0], sources[1], sources[3]]);
-  assert.deepEqual(legacySources(sources, sample(root)), [sources[1]]);
 });
 
 test("the version log notes a first run and an upgrade, keeps what the package added, and never comes back after an uninstall", (t) => {
@@ -61,10 +60,14 @@ test("changelog sections and the notes between two versions are those Pi would s
   assert.match(notes, new RegExp(`^## ${NAME} 0\\.0\\.5 — 2026-12-18[^]*## ${NAME} 0\\.0\\.4 — 2026-12-17`));
   assert.doesNotMatch(notes, /0\.0\.3|Not released/);
   assert.equal(
-    condensedNotes(notes),
+    condensedNotes(notes).summary,
     "0.0.5 — 2026-12-18\nFixed\n- Five. A fix in five.\n0.0.4 — 2026-12-17\nAdded\n- Four.",
   );
-  assert.match(condensedNotes(notes, 2), /^0\.0\.5 — 2026-12-18\nFixed\n… 4 more in CHANGELOG\.md$/);
+  const long = condensedNotes(
+    notes.replace("A fix in five.", "More detail. ".repeat(24)).replace("Four.", "**Four,** including the first."),
+  );
+  assert.equal(long.summary, "- Fixed: Five.\n- Added: Four, including the first.");
+  assert.match(long.full, /Five\. More detail\.[^]*Four, including the first\./);
 });
 
 test("releases from before a version reset are older than the ones after it, although their numbers are higher", () => {
@@ -109,9 +112,10 @@ test("the notes of an update come from the release's own tarball, over https onl
   let url = "https://registry.example/pi-sample-0.0.5.tgz";
   const exec = async () => ({ code: 0, stdout: JSON.stringify(url) });
   const npm = new NpmPackage(sample("/"), { exec, cwd: "/", fetch: async () => new Response(bytes) });
-  assert.match(await npm.notes("0.0.5"), /pi-sample 0\.0\.5/);
+  assert.match(await npm.notes("0.0.5", "0.0.3"), /pi-sample 0\.0\.5[^]*pi-sample 0\.0\.4/);
+  assert.doesNotMatch(await npm.notes("0.0.5", "0.0.4"), /pi-sample 0\.0\.4/);
   url = "http://registry.example/pi-sample-0.0.5.tgz";
-  assert.equal(await npm.notes("0.0.5"), undefined);
+  assert.equal(await npm.notes("0.0.5", "0.0.3"), undefined);
 });
 
 const models = (...references) =>

@@ -2,6 +2,65 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+### Swarm and subagents
+
+- **See in the chat which agent speaks to whom.** In a Swarm, and when AGY starts subagents, every message names its sender and receivers, with role, model and task: `coordinator → parser`, `parser → coordinator`, `you → coordinator`. What an agent did before it spoke is one row that opens with a click. A reopened session shows the same, and no model is sent these rows.
+- **See what every agent does right now.** The rows above the input field show who works, waits, needs approval, is done or has failed, what each one is doing and the newest message, from 32 columns up.
+- **Read everything with `/agy activity`.** It lists what the agents said and did, down to every argument and result, and follows live. `/agy activity @parser` opens one agent, `/agy activity #12` one message. A Swarm also has an entry in the row below the input field.
+- **A Swarm that works is no longer cancelled because its coordinator is silent.** Steps and messages of its agents, a command that still runs and an answer of up to ten minutes count as activity. If nobody does anything, Pi warns you halfway through the time limit.
+- **A Swarm that is over lets go of the session.** One idle agent, or a Swarm that had ended together with Pi, used to send all your messages to AGY's own prompt and tools until you ran `/agy swarm close`. The final card, `/agy activity` and `/agy swarm status` agree on who finished, even when the coordinator dismissed its workers before writing its summary. Only agents interrupted at work are marked `stopped`.
+- **The Swarm board opens beside Pi with Homebrew's `tmux` too.** Rex doesn't know the `PATH` of your shell, so the panes of the board, `/agy tasks` and `/agy subagents` did not open on a Mac. They now also find tmux sockets under your `TMUX_TMPDIR`. Answer AGY's setup questions in the pane once per account. The board, task list, agent list and `/agy diff` wait up to five minutes for setup or a folder trust decision, then open automatically.
+- A Swarm goes on and delivers its report after you move to another branch with `/tree`. What its agents use while another session is open is counted, and a conversation ID quoted in a task no longer counts as an agent.
+
+### Commands
+
+- **Start anything AGY offers with `/agy run <command>`:** your own skills, those of plugins and new workflows, with completion. `/agy commands` lists them with AGY's descriptions: search, pick one and add its task in the input field. `/agy skills` opens the same list instead of naming folders.
+- **An AGY command always runs as a command.** `/agy swarm` and the others now also work as the first prompt of a session, after `Esc`, and next to hidden notes of other extensions. Before, they could reach the model as plain text, or a note could start a workflow of its own.
+- **Commands wait for their turn.** What you enter while Pi works or compacts, such as `/agy goal`, runs once Pi is idle, one command after another, on the account and model shown when you entered it. It used to go into the running turn as text. `Esc` takes back what waits and says so.
+- **Reports fit every window.** `/agy status`, `accounts`, `usage`, `models`, `context` and `orchestrator` open in a panel for a phone as well as a wide screen, with whole percentages, prices and conversation IDs. Long texts such as `/agy changelog` can be read to the end; they were cut after 40 lines.
+- A command that AGY does not offer costs no turn: Pi shows what it does offer.
+- Your answer to a workflow such as `/agy grill-me` goes to that workflow, chosen or typed, and before the next waiting command starts.
+- `/agy status` shows how much space the conversation databases of the active account take, and how to preview a cleanup. `/agy help` says where to find AGY's own screens, such as `/config`.
+
+### Questions and permissions
+
+- **Answer AGY's forms in Pi.** A question from AGY or one of its agents opens as a form: check the defaults, change the answers, submit. They go straight to the conversation that asked, without another chat message. Long options keep their full text; they used to be cut in the answer.
+- **See what you allow.** A permission shows the arguments as AGY's hooks left them, the complete edit and only the choices AGY offers. You can approve once you have read it to the end. `Esc` never allows anything.
+- **Typing no longer answers by accident.** A dialog that opens while you type takes only `Esc` until your keys and clicks have paused for half a second. Before, a stray `Enter` picked the first choice.
+- Several requests wait in one queue, and the time you take does not count as inactivity. What an agent asks stays open when its coordinator's turn ends; it used to vanish and count as refused.
+- On a short screen you can read the full account name and path before you agree to remove an account or delete its local data.
+
+### Turns
+
+- **A hung `agy` is replaced without restarting Pi.** Every further message used to go to the same dead process. `/new`, `/resume`, `/tree` and `/fork` no longer freeze for up to 20 seconds either.
+- **A new model or thinking level takes effect during a turn**, with the result of the tool that runs. Changes to Pi's own prompt reach AGY at the same moment. Both used to be ignored until the next turn or for good.
+- A message sent into a running turn is not lost when AGY ends or refuses it at that moment: it goes along with the next prompt.
+- A message with a `[Reply #1]` chip of Pi Rich Content waits for its quotation and comment, also while AGY works.
+- When AGY reads files or its board several times in a row, the calls share one row that opens. Edits, commands, artifacts and failures keep a card each.
+- An opened card shows all the text the session has; it used to end after 120 lines. After 200 steps in one turn, the chat says how many it leaves out.
+- A call that AGY announced and never made leaves no card and no longer holds up the turn. A call that begins and ends at once keeps its output, and one that still runs is not shown as done.
+
+### Cost and files
+
+- API-equivalent costs follow Pi's price for the same chat model, such as Gemini 3.5 Flash, Claude Opus 5.6 and Sonnet 5.6. The price of another provider or an image model can no longer replace it.
+- Pi stops retrying when AGY says when a used-up quota resets. Short rate limits are still retried.
+- Pictures from AGY no longer make the session file larger by their full size: Pi keeps only type and size.
+- `sessions.json` is smaller and written faster: with 736 saved conversations, a change takes 4 ms instead of 16.
+- Pi windows that start together run `agy update` once a day, not once each.
+- A damaged usage record no longer hides a valid one when you resume a session.
+
+### Shared by the Orbit plugins
+
+- **Settings at every window size.** `/agy settings` and `/agy help` fit any window from 32 columns by 10 rows up, by keys, mouse or touch. Enter or a tap switches a setting or lists its choices, `→` explains it and shows its full value, and a value you have to type comes into the input field with its command. A choice that is cut off opens in full before you can take it.
+- **Updates.** Before you agree, the update command shows highlights for each plugin and offers **All notes** (`v`) for a long release. The first new session after an update shows what changed since your last version, once, whether you used `/agy update`, `pi update` or `pi install` with a version. `/agy update` also updates a second copy, such as one for a project, leaves a newer one alone, and says what it did after Pi has reloaded. In Orbit in Pi, `update.check` now looks for a newer bundle; it did nothing there before. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If Pi Antigravity is installed on its own and in Orbit in Pi, `/agy uninstall` removes only the copy in use and leaves settings and data to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. An account you signed in to again meanwhile stays signed in. On a short screen you can read the question to its end, as that of an update, before Enter agrees.
+- **After a Rex restart.** The `/agy swarm board` pane comes back for the same account and conversation. This does not restart agents or replace a shell you have begun to use.
+- **Rex panes.** A pane opens about 60 ms sooner, and beside Pi even if you moved an earlier one to another tab. Closing panes while Rex quits no longer starts a second Rex server that takes over your sessions.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+- **Quitting Pi.** Pi waits up to two seconds for all Orbit plugins to stop, even if `rex` or `agy` no longer answers. Before, an open pane of AGY could keep it for 20 seconds and more.
+
 ## 0.1.0 — 2026-12-24
 
 ### Added

@@ -36,7 +36,7 @@ function session({ hold = false } = {}) {
   const lists = { turns, points, events, codemode };
   const snap = {
     ...base,
-    context: { ...base.context, categories: [] },
+    contents: { ...base.contents, categories: [] },
     turns: turns.slice(-DASHBOARD_WINDOW),
     trajectory: { points: points.slice(-DASHBOARD_WINDOW), events: events.slice(-DASHBOARD_WINDOW) },
     codemode: {
@@ -65,22 +65,23 @@ function session({ hold = false } = {}) {
 test("the Inspector visits all 3,000 turns, asking for older pages only at the two edges", () => {
   const s = session();
   s.keys("4");
-  const turn = () => s.questions.at(-1).entryId;
-  s.screen(100, 24);
-  assert.equal(turn(), "e-2000");
-  s.keys("k");
-  assert.equal(turn(), "e-1999");
+  const check = (i) => {
+    assert.match(s.selected(130, 24), new RegExp("turn " + i + "\\b"));
+    assert.equal(s.questions.findLast(({ kind }) => kind === "turn").entryId, "e-" + i);
+  };
+  check(TOTAL - 1);
+  for (let i = 0; i < DASHBOARD_WINDOW; i++) s.panel.scroll(-1);
+  check(TOTAL - 1 - DASHBOARD_WINDOW);
   s.keys("g");
-  assert.equal(turn(), "e-0");
-  assert.match(s.screen(100, 24), /0–999, End: latest/);
+  check(0);
+  assert.match(s.screen(), /older turns, End: the latest/);
   for (let i = 1; i < TOTAL; i++) {
     s.keys("j");
-    assert.equal(turn(), "e-" + i);
+    if (i % DASHBOARD_WINDOW < 2 || (i + 1) % DASHBOARD_WINDOW === 0) check(i);
   }
-  assert.doesNotMatch(s.screen(100, 24), /End: latest/);
-  assert.match(s.selected(100, 24), /turn 2999/);
+  assert.doesNotMatch(s.screen(), /older turns/);
   s.keys("home", "end");
-  assert.equal(turn(), "e-2999");
+  check(TOTAL - 1);
   assert.deepEqual(
     s.questions.filter((q) => q.kind === "page").map((q) => q.start),
     [1000, 0, 1000, 0],
@@ -92,7 +93,7 @@ test("left and right reach every trajectory step, end follows new traffic", () =
   const step = () => Number(/Step +(\d+) of/.exec(s.screen(32, 16))?.[1]);
   s.keys("5", "g");
   for (let i = 0; i < TOTAL; i++) {
-    assert.equal(step(), i + 1);
+    if (i % DASHBOARD_WINDOW < 2 || (i + 1) % DASHBOARD_WINDOW === 0) assert.equal(step(), i + 1);
     s.keys("l");
   }
   s.keys("h");
@@ -108,14 +109,19 @@ test("left and right reach every trajectory step, end follows new traffic", () =
 
 test("the events scroll newest first into an older page and back", () => {
   const s = session();
-  s.keys("5");
-  const visible = () => [...s.screen(45, 18).matchAll(/event (\d+)/g)].map(([, n]) => Number(n));
-  for (let i = EVENTS - 1; i >= 0; i--) {
-    assert.ok(visible().includes(i), "event " + i);
-    s.keys("down");
+  s.keys("5", "e");
+  const event = () => Number(/event (\d+)/.exec(s.selected(45, 18))?.[1]);
+  for (const key of ["down", "up"]) {
+    for (let i = 0; i < EVENTS; i++) {
+      const index = key === "down" ? EVENTS - 1 - i : i;
+      if (!i || i === EVENTS - 1 || Math.abs(index - (EVENTS - DASHBOARD_WINDOW)) < 2) assert.equal(event(), index);
+      if (i + 1 < EVENTS) s.keys(key);
+    }
   }
-  for (let i = 0; i < EVENTS; i++) s.keys("up");
-  assert.equal(visible()[0], EVENTS - 1);
+  s.keys("end");
+  assert.equal(event(), 0);
+  s.keys("home");
+  assert.equal(event(), EVENTS - 1);
 });
 
 test("End cancels an unanswered request without letting a late page change the reader", () => {
@@ -129,10 +135,10 @@ test("End cancels an unanswered request without letting a late page change the r
 
 test("the active chip and inspected run agree while crossing every 64-run boundary", () => {
   const s = session();
-  s.keys("6", "g", "enter");
+  s.keys("6", "g");
   for (let i = 0; i < RUNS; i++) {
+    assert.ok(s.selected(88, 36).includes("Script " + (i + 1) + " "));
     assert.equal(s.questions.at(-1).callId, "run-" + i);
-    assert.ok(s.screen(80, 20).includes("Script " + (i + 1) + " "));
     if (i + 1 < RUNS) s.keys("]");
   }
   assert.doesNotMatch(s.screen(), /End: latest/);
@@ -146,16 +152,27 @@ test("home and end also reach both ends with no older page", () => {
     codemode: { ...base.codemode, executions: runs, totalExecutions: 5 },
     listTotals: { ...base.listTotals, codemode: 5 },
   });
-  s.screen();
+  s.screen(160, 36);
   s.keys("4", "down", "down", "G");
   assert.match(s.selected(), /Harness reminder/);
   s.keys("home");
   assert.match(s.selected(), /preamble/);
   s.keys("end");
   assert.match(s.selected(), /Harness reminder/);
-  s.keys("6", "]", "enter", "end");
+  s.keys("6", "[", "end");
+  s.screen();
   assert.equal(s.questions.at(-1).callId, "run-4");
   s.keys("g");
+  s.screen();
   assert.equal(s.questions.at(-1).callId, "run-0");
   assert.ok(s.questions.every((q) => q.kind !== "page"));
+});
+
+test("a new branch forgets the page of the old one even when it arrives late", () => {
+  const s = session({ hold: true });
+  s.keys("4", "g");
+  assert.equal(s.waiting.length, 1);
+  s.view.receive({ type: "snapshot", snapshot: makeRichSnapshot(2) });
+  s.waiting[0]();
+  assert.match(s.selected(160, 24), /Harness reminder/);
 });

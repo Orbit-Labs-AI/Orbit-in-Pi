@@ -121,15 +121,18 @@ export function arrow(pal, locale, { both, color = pal.arrow, dashed, from, labe
   ];
 }
 
+/** The shadow of what lies above the page. */
+export const lift = (pal) =>
+  `<defs><filter id="lift" x="-20%" y="-30%" width="140%" height="180%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="${pal.shadow}" flood-opacity="${pal.shadowOpacity}"/></filter></defs>`;
+
 export function svgDocument({ body = [], height, locale = "en", pal, subtitle, title, width }) {
-  const lift = `<feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="${pal.shadow}" flood-opacity="${pal.shadowOpacity}"/>`;
   const room = width - 2 * PAGE.margin - LOGO - 16;
   const at = { x: PAGE.margin, room };
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-labelledby="t" lang="${locale}" xml:lang="${locale}" font-family="${FONTS.sans}">`,
     `<title id="t">${esc(pick(title, locale))}</title>`,
     `<style>.mono{font-family:${FONTS.mono}}text{white-space:pre;font-variant-numeric:tabular-nums}</style>`,
-    `<defs><filter id="lift" x="-20%" y="-30%" width="140%" height="180%">${lift}</filter></defs>`,
+    lift(pal),
     tag("rect", { x: 0.5, y: 0.5, width: width - 1, height: height - 1, rx: 20, fill: pal.canvas, stroke: pal.line }),
     text(pal, locale, { ...at, y: HEAD - 4, value: title, size: 20, bold: true, color: pal.ink }),
     subtitle && text(pal, locale, { ...at, y: HEAD + 18, value: subtitle, color: pal.muted }),

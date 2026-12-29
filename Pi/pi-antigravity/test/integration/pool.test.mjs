@@ -5,9 +5,9 @@ import { setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Account } from "../../src/accounts/account.ts";
 import { AgyCli } from "../../src/agy/cli.ts";
+import { isRunning } from "../../src/kit/programs.ts";
 import { AcpPool } from "../../src/pool/pool.ts";
 import { AgySettings } from "../../src/settings.ts";
-import { isRunning } from "../../src/system/processes.ts";
 import { MockAgy, says } from "../support/agy.mjs";
 
 const ONE = "antigravity-1";
@@ -28,6 +28,7 @@ function pool(t, { scenario = {}, ...options } = {}) {
         : undefined,
   };
   const events = [];
+  const agents = { seenAt: 0 };
   const note =
     (name) =>
     (...args) =>
@@ -39,10 +40,11 @@ function pool(t, { scenario = {}, ...options } = {}) {
     bridge: { ready: async () => null, setAsideFork() {} },
     listener: {
       permission: async () => undefined,
-      commands: note("commands"),
       title: note("title"),
       contextWindow: note("window"),
       betweenTurns: note("news"),
+      agentsSeenAt: () => agents.seenAt,
+      quiet: note("quiet"),
     },
     ...options,
   });
@@ -64,7 +66,7 @@ function pool(t, { scenario = {}, ...options } = {}) {
     await turn.outcome;
     return instance.status(request?.accountId ?? ONE)[turn.profile].pid;
   };
-  return { agy, instance, start, run, accounts, homes, events, agentDir };
+  return { agy, instance, start, run, accounts, homes, events, agentDir, agents };
 }
 
 const tools = (name) => ({ bridgeTools: [{ name, description: name, inputSchema: { type: "object" } }] });
@@ -80,6 +82,36 @@ test("a request beside the session runs on the same process, with a prompt of it
   assert.equal(instance.lastStrictPrompt(ONE).systemPrompt, "Pi's prompt.", "it predicts nothing about the next turn");
   assert.equal(instance.lastStrictPrompt(TWO), undefined, "nor does one account about another");
   await main.cancel();
+});
+
+test("after Escape a hung process is replaced before the next prompt, without relying on Pi retries", async (t) => {
+  setEnv(t, { PI_ANTIGRAVITY_SESSION_TIMEOUT_MS: "1000" });
+  const { start, instance, agy } = pool(t, { scenario: { prompts: [{ hangs: true }] } });
+  const first = await start();
+  await agy.asked("session/prompt");
+  const [{ pid }] = agy.processes;
+  await first.cancel();
+  assert.equal((await first.outcome).status, "aborted");
+  const next = await start({ agySessionId: first.sessionId });
+  assert.notEqual(instance.status(ONE).strict.pid, pid);
+  assert.equal((await next.outcome).status, "ok");
+  await agy.ended(pid);
+  assert.equal(agy.requests("session/resume")[0].sessionId, first.sessionId);
+  assert.equal(agy.requests("session/prompt").length, 2);
+});
+
+test("an unanswered cancel probes a responsive process once and leaves its other turns running", async (t) => {
+  const { start, agy } = pool(t, { scenario: { ignoreCancel: true, prompts: [HOLD, HOLD] } });
+  const first = await start();
+  const other = await start({ piSessionId: "pi-2" });
+  await agy.asked("session/prompt", 2);
+  const probes = agy.requests("session/list").length;
+  await Promise.all([first.cancel(), first.cancel()]);
+  const next = await start({ agySessionId: first.sessionId });
+  assert.equal((await next.outcome).status, "ok");
+  assert.equal(agy.requests("session/list").length, probes + 1);
+  assert.equal(agy.processes.length, 1);
+  assert.equal(other.settled, false);
 });
 
 test("three tool catalogs keep a process of their own; beyond that the one used least recently is stopped", async (t) => {
@@ -126,18 +158,22 @@ test("an account whose home has moved gets new processes, which have the other s
 });
 
 test("after agy has updated itself new turns run the new release, but a process at work on a Swarm keeps its work", async (t) => {
-  const { run, start, instance, agy } = pool(t, {
+  const { run, start, instance, agy, agents } = pool(t, {
     orchestrationQuietMs: 150,
     scenario: { prompts: [{ ...HOLD, match: "long task" }] },
   });
   const [carrier, swarm] = [await run(), await run({ profile: "orchestration" })];
   agy.install("the next release");
-  const next = await run();
-  assert.notEqual(next, carrier);
   assert.equal(await run({ profile: "orchestration" }), swarm, "it has reported something a moment ago");
   assert.equal(instance.orchestrationBusy(ONE), true);
+  const next = await run();
+  assert.notEqual(next, carrier);
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal(instance.orchestrationBusy(ONE), false);
+  agents.seenAt = Number.POSITIVE_INFINITY;
+  assert.equal(await run({ profile: "orchestration" }), swarm, "its workers work, however silent the coordinator is");
+  agents.seenAt = 0;
+  await new Promise((resolve) => setTimeout(resolve, 200));
   assert.notEqual(await run({ profile: "orchestration" }), swarm);
   assert.equal(await run(), next);
   const turn = await start({ profile: "orchestration", promptBlocks: [{ type: "text", text: "a long task" }] });

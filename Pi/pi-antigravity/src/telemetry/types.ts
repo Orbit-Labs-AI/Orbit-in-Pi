@@ -5,6 +5,9 @@ export interface ChildConversation {
   readonly tool: string;
   /** The role AGY gave the agent, such as "Team Member One". */
   readonly role?: string;
+  readonly task?: string;
+  /** The step that started it, whose arguments have all of that. */
+  readonly stepIdx: number;
 }
 
 /** One request of AGY to its model, from the conversation's database. */

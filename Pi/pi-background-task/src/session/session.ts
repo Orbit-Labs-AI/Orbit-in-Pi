@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { orUndefined } from "../async.ts";
+import { IDENTITY } from "../identity.ts";
 import { lazy } from "../kit/lazy.ts";
+import type { SavedPanes } from "../kit/rex/saved.ts";
 import type { SessionUi } from "../kit/session-ui.ts";
 import type { TaskPanes } from "../panes/panes.ts";
 import { storeFolder } from "../records/names.ts";
@@ -15,6 +17,7 @@ import { startedProjects } from "./process.ts";
 
 const openModule = lazy(() => import("./open.ts"));
 const stopModule = lazy(() => import("./stop.ts"));
+const savedModule = lazy(() => import("../kit/rex/saved.ts"), "tui");
 const paneModule = lazy(() => import("../panes/attach.ts"));
 
 interface SessionParts {
@@ -27,6 +30,7 @@ interface SessionParts {
 export class TaskSession {
   readonly #parts: SessionParts;
   #ctx: ExtensionContext | undefined;
+  #saved: SavedPanes | undefined;
   #open: Promise<OpenTasks> | undefined;
   #panes: Promise<TaskPanes | undefined> | undefined;
 
@@ -37,7 +41,18 @@ export class TaskSession {
   async start(ctx: ExtensionContext): Promise<void> {
     await this.#leave();
     this.#ctx = ctx;
-    await this.#found();
+    if (ctx.mode === "tui" && process.env.REX_BLOCK) this.#saved = (await savedModule()).SavedPanes.for(IDENTITY, ctx);
+    const open = await this.#found();
+    if (!this.#saved) return;
+    const isPending = this.#saved.pending;
+    if (!isPending && !startedProjects().size) return;
+    const panes = await this.panes();
+    panes?.follow();
+    if (isPending)
+      void panes?.restore(
+        (id) => open?.registry.forPane(id),
+        () => ctx === this.#ctx,
+      );
   }
 
   async tasks(): Promise<TaskRegistry> {
@@ -45,8 +60,23 @@ export class TaskSession {
   }
 
   panes(): Promise<TaskPanes | undefined> {
-    this.#panes ??= paneModule().then(({ panesBesidePi }) => panesBesidePi(this.#parts));
+    const saved = this.#saved;
+    this.#panes ??= paneModule().then(({ panesBesidePi }) =>
+      panesBesidePi({
+        ...this.#parts,
+        saved,
+        changed: () => void this.#current().then((open) => open?.tray?.refresh()),
+      }),
+    );
     return this.#panes;
+  }
+
+  async newest(): Promise<void> {
+    await (await this.#opened()).tray?.newest();
+  }
+
+  async sent(): Promise<void> {
+    if (this.#open) (await this.#current())?.tray?.sent();
   }
 
   async settled(): Promise<void> {
@@ -64,8 +94,8 @@ export class TaskSession {
   async end(quit: boolean): Promise<void> {
     (await this.#current())?.notices.dispose();
     if (quit) await orUndefined(this.#stopStarted(true));
+    if (this.#ctx?.mode === "rpc") this.#parts.ui.status(STATUS_KEY, undefined);
     await this.#leave();
-    this.#parts.ui.status(STATUS_KEY, undefined);
   }
 
   /** For an uninstall: stops every task of this Pi, or fails and leaves them under control. */
@@ -90,11 +120,20 @@ export class TaskSession {
   }
 
   #opened(): Promise<OpenTasks> {
-    const { pi, ui } = this.#parts;
+    const { pi, ui, settings } = this.#parts;
     const ctx = this.#ctx;
     if (!ctx) return Promise.reject(new Error("Background tasks are not available: Pi has no session open"));
     this.#open ??= openModule()
-      .then(({ OpenTasks }) => OpenTasks.open({ pi, ui, ctx, started: (task) => this.#show(task, ctx) }))
+      .then(({ OpenTasks }) =>
+        OpenTasks.open({
+          pi,
+          ui,
+          ctx,
+          settings,
+          panes: () => this.#panesIfRoom(),
+          started: (task) => this.#show(task, ctx),
+        }),
+      )
       .catch((error: unknown) => {
         // The next use tries again, such as after a chmod of the project's folder.
         this.#open = undefined;
@@ -107,11 +146,19 @@ export class TaskSession {
     const open = this.#current();
     this.#open = undefined;
     this.#ctx = undefined;
+    this.#panes = undefined;
+    this.#saved = undefined;
     (await open)?.dispose();
+  }
+
+  /** On a phone, keep Pi's task row and panel. An explicit /bg panes command still takes precedence. */
+  async #panesIfRoom(): Promise<TaskPanes | undefined> {
+    const { columns, rows } = process.stdout;
+    return columns < 64 || rows < 20 ? undefined : this.panes();
   }
 
   #show(task: TaskSummary, { mode }: ExtensionContext): void {
     if (mode !== "tui" || !isLive(task.status) || !this.#parts.settings.get("rex.panes")) return;
-    void orUndefined(this.panes().then((panes) => panes?.open(task)));
+    void orUndefined(this.#panesIfRoom().then((panes) => panes?.open(task)));
   }
 }

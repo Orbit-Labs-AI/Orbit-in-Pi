@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
-import { readLogChunk, readLogTail } from "../../src/output/log.ts";
+import { readLogChunk } from "../../src/output/log.ts";
 import { plainOutput } from "../../src/output/plain.ts";
+import { endMark, MAX_LOG_BYTES } from "../../src/protocol.mjs";
 
 test("log reads are byte bounded and continue from nextOffset", async (t) => {
   const path = join(tempDir(t), "output.log");
@@ -13,6 +14,16 @@ test("log reads are byte bounded and continue from nextOffset", async (t) => {
   assert.deepEqual([first.text, first.nextOffset, first.endOfLog, first.truncated], ["first\n", 6, false, true]);
   const second = await readLogChunk("task", path, { offset: first.nextOffset, limit: 64 });
   assert.deepEqual([second.text, second.endOfLog], ["second\nthird\n", true]);
+});
+
+test("a full log says so as long as the command runs, instead of seeming to stand still", async (t) => {
+  const path = join(tempDir(t), "output.log");
+  await writeFile(path, "");
+  await truncate(path, MAX_LOG_BYTES);
+  const end = async () => (await readLogChunk("task", path, { offset: -16 })).text;
+  assert.match(await end(), /output\.log is full; the last 64 KiB of the output follow when the task ends/);
+  await writeFile(endMark(path), "");
+  assert.equal(await end(), "");
 });
 
 test("a chunk never splits a UTF-8 code point", async (t) => {
@@ -89,14 +100,14 @@ test("read limits are enforced", async (t) => {
   await assert.rejects(() => readLogChunk("task", path, { offset: 0.5, limit: 16 }), /offset/);
 });
 
-test("the tail of a log is its last bytes, and nothing while there is no log", async (t) => {
+test("a negative offset reads only the requested tail and missing logs report an error", async (t) => {
   const dir = tempDir(t);
   const path = join(dir, "output.log");
   await writeFile(path, `${"x".repeat(5_000)}\nlast line\n`);
-  const tail = await readLogTail(path, 100);
+  const { text: tail } = await readLogChunk("task", path, { offset: -100, limit: 100 });
   assert.match(tail, /x\nlast line\n$/);
   assert.equal(tail.length, 100);
-  assert.equal(await readLogTail(join(dir, "missing.log"), 100), "");
+  await assert.rejects(readLogChunk("task", join(dir, "missing.log")), /ENOENT/);
 });
 
 test("pagination advances over invalid UTF-8 and consumes an incomplete final character", async (t) => {

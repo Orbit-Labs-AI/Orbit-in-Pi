@@ -16,12 +16,12 @@ export const USAGE = {
 };
 
 /** A reply that thinks at once, and then writes a few words every 100 ms. */
-export const answer = (pieces = 6, { before = 300 } = {}) => [
+export const answer = (pieces = 6, { before = 300, usage = USAGE } = {}) => [
   { wait: before },
   { thinking: "A hidden thought." },
   { wait: 200 },
   ...Array.from({ length: pieces }, () => ({ text: "Some words. ", pace: 100 })),
-  { usage: USAGE },
+  { usage },
 ];
 
 /** The real Pi with this package as npm installs it, and a model that costs something. */
@@ -36,7 +36,7 @@ export async function piWithMetrics(t, { config, files = {}, ...options } = {}) 
   return Object.assign(pi, {
     packages: [packedTool(PLUGIN)],
     /** The data of the session entries of one type; by default the records of its requests. */
-    saved: (session, type = "orbit.pi-metrics.v2") =>
+    saved: (session, type = "orbit.pi-metrics.v3") =>
       pi.session(session).flatMap((entry) => (entry.customType === type ? [entry.data] : [])),
   });
 }

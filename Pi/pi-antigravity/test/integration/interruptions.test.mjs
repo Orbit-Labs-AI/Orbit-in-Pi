@@ -84,6 +84,24 @@ test("an agy that ends during a turn fails it, and the next prompt starts anothe
   assert.equal(pi.agy.requests("session/resume")[0].sessionId, pi.agy.requests("session/prompt")[0].sessionId);
 });
 
+for (const [where, leave] of [
+  ["a new session", (pi) => pi.runtime.newSession()],
+  ["another branch", (pi) => pi.session.navigateTree(pi.promptEntry("one").id, { summarize: false })],
+])
+  test(`${where} does not wait for an AGY that has stopped answering`, { timeout: 20_000 }, async (t) => {
+    const pi = await PiWithAgy.start(t, {
+      settings: { acp: { sessionTimeoutMs: 300_000 } },
+      scenario: { prompts: [{ updates: [says("fine")] }, { hangs: true }] },
+    });
+    await pi.ask("one");
+    const run = pi.ask("two");
+    await pi.asked("session/prompt", 2);
+    await pi.session.abort();
+    await run;
+    await leave(pi);
+    assert.equal(pi.agy.processes.length, 1, "it has not even been given up yet");
+  });
+
 test("a failure of AGY's agent ends the turn with an error, not with an answer that quotes it", async (t) => {
   const failure = says(
     "\n⚠ agent executor error: generating and executing: maxMessageTokens must be positive, got 0\n",
@@ -102,6 +120,23 @@ test("a failure of AGY's agent ends the turn with an error, not with an answer t
     /maxMessageTokens/,
     "one it recovered from is a note",
   );
+});
+
+test("Pi retries a transient 429 but stops at a quota with a reset time", async (t) => {
+  const failure = (message) => ({ error: { code: -32000, message } });
+  const pi = await PiWithAgy.start(t, {
+    piSettings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } },
+    scenario: {
+      prompts: [
+        failure("429 Too many requests; rate limit resets in 3 seconds."),
+        failure("RESOURCE_EXHAUSTED (code 429): Your quota will reset after 71h."),
+      ],
+    },
+  });
+  await pi.ask("go");
+  assert.equal(pi.agy.prompts.length, 2);
+  assert.equal(last(pi).stopReason, "error");
+  assert.match(last(pi).errorMessage, /429.*71h.*\/agy usage/);
 });
 
 test("a request Pi repeats after a failed answer is not sent to AGY a second time", async (t) => {

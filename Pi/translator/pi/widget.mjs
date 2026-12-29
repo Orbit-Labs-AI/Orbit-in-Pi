@@ -1,23 +1,53 @@
 import { TOOL } from "../shared/features.mjs";
+import { cellWidth, clip } from "../src/kit/layout/cells.ts";
+import { Line } from "../src/kit/layout/line.ts";
 
-export function createToggleWidget(tui, theme, { controls, onToggle }, { visibleWidth, truncateToWidth }) {
+const WORDS = { on: ["ON ", "on ", "●"], off: ["OFF", "off", "○"], locked: ["LOCKED", "locked", "×"] };
+const COLORS = { on: "success", off: "muted", locked: "warning" };
+const STYLES = [
+  { gap: "  ", framed: true, text: ({ label }, [word]) => `[${label}: ${word}]` },
+  { gap: " · ", text: ({ label }, [, word]) => `${label} ${word}` },
+  { gap: "    ", text: ({ short }, [, , sign]) => `${short} ${sign}` },
+  { gap: "  ", text: ({ short }, [, , sign]) => `${short} ${sign}` },
+  { gap: " ", text: (_control, [, , sign]) => sign },
+];
+
+export function createToggleWidget(tui, theme, { controls, hint, onToggle }) {
   let state,
-    inputLocked = false,
-    disposed = false;
-  let hitBoxes = [],
+    inputLocked,
+    disposed = false,
+    row,
     renderedWidth,
     pressed;
   const invalidate = () => {
-    hitBoxes = [];
-    renderedWidth = undefined;
-    pressed = undefined;
+    row = pressed = renderedWidth = undefined;
   };
-
+  const switches = controls.map((control) => ({ ...control, toggle: () => onToggle(control.field) }));
+  const locked = ({ field }) => field === "enabled" && inputLocked;
+  const draw = (width) => {
+    if (!state) return new Line(theme.fg("warning", `${TOOL} controls unavailable; check config`));
+    // "on" and "off" occupy the same cells: switching never moves a neighbor.
+    for (const style of STYLES) {
+      const line = new Line(" ");
+      for (const [index, control] of switches.entries()) {
+        const now = locked(control) ? "locked" : state[control.field] ? "on" : "off";
+        const text = theme.fg(COLORS[now], style.text(control, WORDS[now]));
+        const action = locked(control) ? undefined : control.toggle;
+        line.add(style.framed ? theme.bg("customMessageBg", text) : text, action);
+        if (index < switches.length - 1) line.add(theme.fg("dim", style.gap), action);
+      }
+      if (line.width > width && style !== STYLES.at(-1)) continue;
+      const note = "  " + (tui.mode === "fullscreen" ? "click to toggle" : hint);
+      return note.trim() && line.width + cellWidth(note) <= width ? line.add(theme.fg("dim", note)) : line;
+    }
+  };
   return {
-    update(config, locked = false) {
+    update(config, isLocked = false) {
       if (disposed) return;
+      if (state && config && inputLocked === isLocked && controls.every(({ field }) => state[field] === config[field]))
+        return;
       state = config && Object.fromEntries(controls.map(({ field }) => [field, config[field]]));
-      inputLocked = locked;
+      inputLocked = isLocked;
       invalidate();
       tui.requestRender();
     },
@@ -28,70 +58,40 @@ export function createToggleWidget(tui, theme, { controls, onToggle }, { visible
       invalidate();
     },
     render(width) {
-      hitBoxes = [];
-      if (renderedWidth !== width) pressed = undefined;
-      renderedWidth = width;
+      if (width !== renderedWidth) invalidate();
       if (disposed || width < 1) return [];
-      if (!state) return [theme.fg("warning", truncateToWidth(`${TOOL} controls unavailable; check config`, width))];
-
-      const padding = width > 1 ? 1 : 0;
-      const lines = [];
-      let line = " ".repeat(padding),
-        x = padding;
-      for (const control of controls) {
-        const locked = control.field === "enabled" && inputLocked;
-        const value = locked ? "LOCKED" : state[control.field] ? "ON " : "OFF";
-        const text = truncateToWidth(`[${control.label}: ${value}]`, width - padding);
-        const size = visibleWidth(text);
-        if (x > padding && x + 2 + size > width) {
-          lines.push(line);
-          line = " ".repeat(padding);
-          x = padding;
-        }
-        if (x > padding) {
-          line += "  ";
-          x += 2;
-        }
-        hitBoxes.push({ field: control.field, x, y: lines.length, width: size, locked });
-        line += theme.bg(
-          "customMessageBg",
-          theme.fg(locked ? "warning" : state[control.field] ? "success" : "muted", text),
-        );
-        x += size;
-      }
-      const hint = "  click to toggle";
-      if (tui.mode === "fullscreen" && x + visibleWidth(hint) <= width) line += theme.fg("dim", hint);
-      lines.push(line);
-      if (tui.mode !== "fullscreen") {
-        lines.push(theme.fg("dim", truncateToWidth(" Ctrl+Alt+T/L/Y; mouse requires fullscreen", width)));
-      }
-      return lines;
+      renderedWidth = width;
+      row ??= draw(width);
+      return [clip(row.text, width)];
     },
-    handleMouse(event) {
-      if (disposed || !state || tui.mode !== "fullscreen" || event.width !== renderedWidth) return;
-      if (event.type === "drag") {
+    handleMouse({ type, button, x, y, width, shift, alt, ctrl }) {
+      if (
+        disposed ||
+        tui.mode !== "fullscreen" ||
+        !row ||
+        width !== renderedWidth ||
+        y !== 0 ||
+        button !== "left" ||
+        shift ||
+        alt ||
+        ctrl ||
+        type === "drag"
+      ) {
         pressed = undefined;
         return;
       }
-      if (event.button !== "left" || event.shift || event.alt || event.ctrl) {
+      const action = row.at(x);
+      if (type === "press") pressed = action;
+      if (type === "click") {
+        const same = action && action === pressed;
         pressed = undefined;
-        return;
-      }
-      const hit = hitBoxes.find((box) => event.y === box.y && event.x >= box.x && event.x < box.x + box.width);
-      if (event.type === "press") {
-        pressed = hit && !hit.locked ? hit.field : undefined;
-        // Claim the click without taking focus from the editor.
-        return hit ? { handled: true, render: false } : undefined;
-      }
-      if (event.type === "click") {
-        const field = pressed;
-        pressed = undefined;
-        if (hit && !hit.locked && hit.field === field) {
-          onToggle(field);
+        if (same) {
+          action();
           return { handled: true, render: true };
         }
       }
-      if (event.type === "release" && hit) return { handled: true, render: false };
+      // Claim the press without taking the keyboard from the editor.
+      if ((type === "press" || type === "release") && action) return { handled: true, render: false };
     },
   };
 }

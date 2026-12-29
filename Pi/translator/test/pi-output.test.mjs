@@ -3,6 +3,7 @@ import test from "node:test";
 import { createOutputHandler } from "../pi/output.mjs";
 import { DEFAULTS, translateOutput } from "../shared/core.mjs";
 import { CHINESE_ARTIFACT_ANSWER, CHINESE_STORAGE_ANSWER } from "./fixtures/language-gates.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
 
 const answer = {
   role: "assistant",
@@ -37,7 +38,11 @@ function harness(config = {}) {
     },
   };
   const pi = { appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) };
-  const handle = createOutputHandler(pi, { getConfig: () => ({ ...DEFAULTS, outputEnabled: true, ...config }) });
+  const handle = createOutputHandler(pi, {
+    getConfig: () => ({ ...DEFAULTS, outputEnabled: true, ...config }),
+    calls: modelCalls(pi),
+    cancelKey: "Ctrl+Alt+C",
+  });
   const event = { outcome: "completed", message: structuredClone(answer), messageEntryId: "message-1" };
   return { ctx, pi, handle, event, calls, entries, notices, statuses };
 }
@@ -59,6 +64,28 @@ test("Pi output ignores unfinished/tool/non-assistant/empty answers and disabled
   assert.deepEqual(off.calls, []);
 });
 
+test("Output off never reads the answer text or walks its branch", async () => {
+  const h = harness({ outputEnabled: false });
+  let texts = 0,
+    branches = 0;
+  h.event.message.content = [
+    {
+      type: "text",
+      get text() {
+        texts++;
+        return "This is a long answer. ".repeat(1500);
+      },
+    },
+  ];
+  h.ctx.sessionManager.getBranch = () => {
+    branches++;
+    return [];
+  };
+  await h.handle(h.event, h.ctx);
+  assert.deepEqual({ texts, branches }, { texts: 0, branches: 0 });
+  assert.deepEqual(h.calls, []);
+});
+
 test("Pi output translates an answer cut at the token limit: it is the answer the person sees", async () => {
   const h = harness();
   await h.handle({ ...h.event, message: { ...answer, stopReason: "length" } }, h.ctx);
@@ -66,10 +93,9 @@ test("Pi output translates an answer cut at the token limit: it is the answer th
   assert.equal(h.entries.length, 1);
 });
 
-test("entirely Chinese Pi output skips before config, history, model, trace and UI work", async () => {
+test("entirely Chinese Pi output skips before history, model, trace and UI work", async () => {
   const h = harness();
-  const never = () => assert.fail("A language bypass must not read config or session history");
-  h.handle = createOutputHandler(h.pi, { getConfig: never });
+  const never = () => assert.fail("A language bypass must not read session history");
   h.ctx.sessionManager.getBranch = never;
   for (const text of [
     "已经是中文。",
@@ -100,10 +126,9 @@ test("entirely Chinese Pi output skips before config, history, model, trace and 
   assert.deepEqual(h.statuses, []);
 });
 
-test("Pi literal-only output bypasses config, model, storage and UI in zero calls", async () => {
+test("Pi literal-only output bypasses model, storage and UI in zero calls", async () => {
   const h = harness();
   const never = () => assert.fail("Literal-only output must not touch runtime state");
-  h.handle = createOutputHandler(h.pi, { getConfig: never });
   h.ctx.sessionManager.getBranch = never;
   for (const text of ["报告.md", "src/组件.ts", "用户表_v2 LABEL=中文", String.raw`C:\资料\报告.docx`]) {
     const event = { ...h.event, message: { ...answer, content: [{ type: "text", text }] } };

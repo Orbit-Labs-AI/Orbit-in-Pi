@@ -19,7 +19,7 @@ export interface RequestOptions {
 
 interface SessionOptions {
   send(frame: string): void;
-  onRequest(method: string, params: unknown): Promise<unknown>;
+  onRequest(method: string, params: unknown, signal: AbortSignal): Promise<unknown>;
   onNotification(method: string, params: unknown): void;
   /** One frame grew beyond the limit; the session is over. */
   onOverflow(detail: string): void;
@@ -34,8 +34,8 @@ interface PendingRequest {
 }
 
 export class JsonRpcTimeoutError extends Error {
-  constructor(method: string, timeoutMs: number, advice = "") {
-    super(`ACP request timed out after ${timeoutMs}ms: ${method}${advice}`);
+  constructor(method: string, timeoutMs: number) {
+    super(`ACP request timed out after ${timeoutMs}ms: ${method}`);
   }
 }
 
@@ -80,6 +80,7 @@ export class ErrorTail {
 export class JsonRpcSession {
   readonly #options: SessionOptions;
   readonly #pending = new Map<number, PendingRequest>();
+  readonly #incoming = new Map<unknown, AbortController>();
   readonly #late = new Map<number, () => void>();
   #nextId = 1;
   #ended = false;
@@ -140,6 +141,8 @@ export class JsonRpcSession {
 
   end(reason: string): void {
     this.#ended = true;
+    for (const request of this.#incoming.values()) request.abort();
+    this.#incoming.clear();
     for (const [id, { method }] of this.#pending) this.#take(id)?.reject(new Error(`${reason} (request: ${method})`));
   }
 
@@ -162,7 +165,12 @@ export class JsonRpcSession {
       return;
     }
     if (id !== undefined && id !== null) {
-      void this.#answer(id, method, message.params);
+      if ((typeof id === "string" || Number.isSafeInteger(id)) && !this.#incoming.has(id))
+        void this.#answer(id, method, message.params);
+      return;
+    }
+    if (method === "$/cancel_request") {
+      this.#incoming.get(plainObject(message.params)?.requestId)?.abort();
       return;
     }
     try {
@@ -189,10 +197,18 @@ export class JsonRpcSession {
   }
 
   async #answer(id: unknown, method: string, params: unknown): Promise<void> {
-    const reply = await this.#options.onRequest(method, params).then(
-      (result) => ({ result: result ?? {} }),
-      (error: unknown) => ({ error: { code: -32000, message: redactSecrets(errorMessage(error)) } }),
-    );
+    const active = new AbortController();
+    this.#incoming.set(id, active);
+    let reply: object;
+    try {
+      const result = await this.#options.onRequest(method, params, active.signal);
+      reply = { result: result ?? {} };
+    } catch (error) {
+      const code = error instanceof JsonRpcResponseError ? error.code : -32000;
+      reply = { error: { code, message: redactSecrets(errorMessage(error)) } };
+    } finally {
+      this.#incoming.delete(id);
+    }
     if (!this.#ended) this.#send({ id, ...reply });
   }
 }

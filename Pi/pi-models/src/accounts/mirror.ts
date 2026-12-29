@@ -9,7 +9,7 @@ import {
 import type { Alias } from "./alias.ts";
 import type { Catalog } from "./catalog.ts";
 import type { Channel } from "./channel.ts";
-import { accountAuth } from "./sign-in.ts";
+import { accountAuth, type SignInStart } from "./sign-in.ts";
 
 interface AccountParts {
   readonly channel: Channel;
@@ -17,7 +17,7 @@ interface AccountParts {
   readonly rank: number;
   readonly alias: Alias;
   readonly catalog: Catalog;
-  signedIn(): void;
+  readonly signIn: SignInStart;
 }
 
 const isChat = (model: AnyModel): model is Model<Api> => isModelType(model, "chat");
@@ -86,7 +86,7 @@ function otherOperations(base: Provider, alias: Alias): Partial<Provider> {
 
 /** The base under an id and a sign-in of its own. A plain object of closures: Pi takes functions off a provider. */
 export function mirrorProvider(base: Provider, parts: AccountParts): Provider {
-  const { channel, name, alias, catalog, signedIn } = parts;
+  const { channel, name, alias, catalog, signIn } = parts;
   const listing = new Listing(parts);
   const request =
     <M extends Model<Api>, C extends Parameters<Provider["streamSimple"]>[1], O>(
@@ -99,7 +99,7 @@ export function mirrorProvider(base: Provider, parts: AccountParts): Provider {
     name,
     baseUrl: base.baseUrl,
     headers: base.headers,
-    auth: accountAuth(base, channel, signedIn),
+    auth: accountAuth(base, channel, signIn),
     getModels: () => listing.chat,
     getAllModels: () => listing.all,
     filterModels: base.filterModels?.bind(base),

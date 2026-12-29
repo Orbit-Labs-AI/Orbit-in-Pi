@@ -46,7 +46,7 @@ const startParameters = Type.Object({
 });
 
 export const startTool = (
-  pi: Pick<ExtensionAPI, "appendEntry">,
+  pi: Pick<ExtensionAPI, "appendEntry" | "getSettings">,
 ): TaskTool<typeof startParameters, typeof taskValue, TaskSummary> => ({
   name: "task_start",
   label: "Background Task",
@@ -60,7 +60,14 @@ export const startTool = (
   value: taskValue,
   async run({ args: { cwd, ...args }, tasks, ctx }) {
     const project = await workingDirectory(cwd, ctx.cwd);
-    const task = await tasks.start({ ...args, cwd: project, sessionEnv: sessionVariables(ctx) });
+    const { shellPath, shellCommandPrefix } = pi.getSettings();
+    const task = await tasks.start({
+      ...args,
+      cwd: project,
+      shellPath,
+      shellCommandPrefix,
+      sessionEnv: sessionVariables(ctx),
+    });
     try {
       pi.appendEntry(STARTED_ENTRY, { taskId: task.taskId });
     } catch {

@@ -1,6 +1,7 @@
 import type { MarkdownTheme, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { hasMethods, hasWritableMethods } from "../host/compatibility.ts";
 import { patchMethods } from "../host/patch.ts";
+import { plainText } from "../kit/text.ts";
 import { installSurfaces } from "./background.ts";
 import type { Token } from "./layout.ts";
 import type { AdapterOptions, NativeMarkdown, NativeMethods, Tui } from "./render-frame.ts";
@@ -78,12 +79,33 @@ export function checkMarkdown(tui: Tui, version: string) {
   assertComponentShape(tui);
 }
 
+/** What `plainText` takes out of a text. Hardly any text has it, and an answer is drawn anew with each of its words. */
+const OBEYED = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/;
+
+/** Draws text of a model, a page or a file, which a terminal must show and not obey. The styles come after this. */
+function drawPlain(component: NativeMarkdown, draw: () => readonly string[]): readonly string[] {
+  if (!OBEYED.test(component.text)) return draw();
+  const { options } = component;
+  const { transform } = options;
+  const plainly = (text: string, columns: number): string => {
+    const plain = plainText(text);
+    return transform ? transform(plain, columns) : plain;
+  };
+  component.options = { ...options, transform: plainly };
+  try {
+    return draw();
+  } finally {
+    component.options = options;
+  }
+}
+
 export function bindMarkdown(tui: Tui, options: AdapterOptions, roles: CopyRoles, hooks: Hooks) {
   const prototype = tui.Markdown.prototype as unknown as NativeMarkdown & { handleMouse?: MouseHandler };
-  // Capture once: the token hot path should never look up an original method in a proxy.
-  const invalidate = prototype.invalidate;
+  const { invalidate, render } = prototype;
   const native: NativeMethods = {
-    render: prototype.render,
+    render(this: NativeMarkdown, width: number) {
+      return options.enabled() ? drawPlain(this, () => render.call(this, width)) : render.call(this, width);
+    },
     renderToken: prototype.renderToken,
     renderInline: prototype.renderInlineTokens,
     invalidate(this: NativeMarkdown) {

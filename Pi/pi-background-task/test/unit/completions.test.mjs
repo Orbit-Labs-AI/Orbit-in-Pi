@@ -5,10 +5,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { recordingPi } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { CompletionNotices } from "../../src/completions/notices.ts";
+import { TaskRecord } from "../../src/records/record.ts";
 import { COMPLETION_MESSAGE } from "../../src/transcript/entries.ts";
-import { fakeTasks, TASK_A, TASK_B } from "../support/tasks.mjs";
+import { exitedPi, fakeTasks, plant, taskId, TASK_A, TASK_B } from "../support/tasks.mjs";
 
-const summary = (taskId) => ({ taskId, name: taskId.slice(-1), status: "completed", exitCode: 0, logPath: "/log" });
+const summary = (taskId) => ({
+  taskId,
+  ownedByCurrentInstance: true,
+  name: taskId.slice(-1),
+  status: "completed",
+  exitCode: 0,
+  logPath: "/log",
+});
 
 /** Notices on a ledger that a test steers; `store` puts what was sent on the branch, as Pi does. */
 function notices(t, registry = Object.assign(new EventEmitter(), { unannounced: async () => [] })) {
@@ -43,6 +51,68 @@ test("ends that come together wake the agent once, and count as told only when t
   store();
   await notifier.settled();
   assert.deepEqual([settled, messages.length], [[TASK_A, TASK_B], 1]);
+});
+
+test("a resume corrects the branch's stale tasks once, without starting a request or announcing waits", async (t) => {
+  const { registry, project, branch } = fakeTasks(t);
+  const old = exitedPi("owner0");
+  const add = (id, result, meta) => {
+    plant(project, old, id, { result, meta });
+    branch.add(id);
+  };
+  add(TASK_A, { status: "cancelled", reason: "quit" });
+  add(TASK_B, { status: "interrupted" });
+  add(taskId("c"), { status: "completed" }, { notifiedAt: new Date().toISOString() });
+  add(taskId("d"), { status: "cancelled", reason: "cancelled" });
+  add(taskId("e"), { status: "completed" }, { notifyOnCompletion: false });
+  plant(project, old, taskId("f"), { result: { status: "failed" } });
+  // That Pi still runs, and tells it itself.
+  plant(project, `run_20260101T000000000_p${process.ppid}_live00`, taskId("9"), { result: { status: "failed" } });
+  branch.add(taskId("9"));
+  const { notifier, messages, store, told } = notices(t, registry);
+  await notifier.catchUp();
+  assert.deepEqual(
+    told().map((ids) => ids.toSorted()),
+    [[TASK_A, TASK_B]],
+  );
+  assert.equal(messages[0].options.triggerTurn, false);
+  store();
+  await notifier.catchUp();
+  assert.equal(messages.length, 1);
+});
+
+test("when Pi resumes before the previous runner exits it still hears how the task ended", async (t) => {
+  const { registry, project, branch, server } = fakeTasks(t);
+  const old = exitedPi("owner0");
+  const pending = plant(project, old, TASK_A);
+  branch.add(TASK_A);
+  server.sessions.add(`pi-${TASK_A}`);
+  const { notifier, messages } = notices(t, registry);
+  await notifier.catchUp();
+  assert.equal(messages.length, 0);
+  new TaskRecord(pending, TASK_A).finish({ status: "interrupted", exitCode: null, signal: "SIGTERM" });
+  await until(() => messages.length, "the final outcome");
+  assert.equal(messages[0].options.triggerTurn, false);
+  assert.match(messages[0].message.content, /interrupted/);
+});
+
+test("what Pi still looks up for a branch is not told on the one the user went to meanwhile", async (t) => {
+  const { registry, project, branch, server } = fakeTasks(t);
+  plant(project, exitedPi("owner0"), TASK_A);
+  branch.add(TASK_A);
+  server.sessions.add(`pi-${TASK_A}`);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { notifier, messages } = notices(t, registry);
+  await notifier.catchUp();
+  const found = Promise.withResolvers();
+  const get = t.mock.method(registry, "get", () => found.promise);
+  t.mock.timers.tick(1_000);
+  assert.equal(get.mock.callCount(), 1);
+  branch.clear();
+  await notifier.catchUp();
+  found.resolve({ ...summary(TASK_A), ownedByCurrentInstance: false });
+  await new Promise(setImmediate);
+  assert.equal(messages.length, 0);
 });
 
 test("a message that Pi dropped is sent again when the run is over", async (t) => {

@@ -1,140 +1,117 @@
+import { clean } from "../format.ts";
+import type { Column } from "../kit/layout/columns.ts";
+import { Line } from "../kit/layout/line.ts";
+import type { Look } from "../kit/layout/look.ts";
+import { Reader, type Reading } from "../kit/layout/reader.ts";
+import type { Action } from "../kit/layout/view.ts";
+import { plural } from "../kit/text.ts";
 import type { TrajectoryEvent, TrajectoryPoint } from "../protocol/snapshot.ts";
 import { equivalentNote } from "../usage/totals.ts";
-import { field, padCells, truncateCells } from "./cells.ts";
-import type { DashboardHost, Frame, Hint, Tab, Update } from "./contract.ts";
+import { Chart, promptOf } from "./chart.ts";
+import { cacheMark, type Mark } from "./colors.ts";
+import type { Preview, Surroundings, Tab, Update } from "./contract.ts";
+import { flow, group, tiles, type Fact, type Remark } from "./figures.ts";
 import { fmtClock, fmtMs, fmtRate, fmtTok, fmtUsd } from "./format.ts";
-import { History } from "./history.ts";
-import { sparkline, STEPS } from "./meters.ts";
-import { cacheLoss, mark, type Mark, type Palette } from "./palette.ts";
-import { Line, windowStart, type Row } from "./rows.ts";
-import { group, groupWidth, heading, tiles, type Fact } from "./sheet.ts";
+import { History, type Toward } from "./history.ts";
+import { indented, PagedList } from "./list-tab.ts";
+import { sparkline } from "./meters.ts";
+import { TurnReader } from "./turn-reader.ts";
 
 const EVENT_MARKS = new Map<string, Mark>([
-  ["compaction", ["fg2", "◆"]],
-  ["branch_switch", ["fg2", "◆"]],
-  ["model_switch", ["fg2", "⇄"]],
-  ["retry_http", ["warn", "↻"]],
-  ["cache_eviction", ["warn", "✕"]],
-  ["cache_miss", ["warn", "✕"]],
-  ["abort", ["warn", "!"]],
-  ["error", ["warn", "!"]],
+  ["compaction", ["text", "◆"]],
+  ["branch_switch", ["text", "◆"]],
+  ["model_switch", ["text", "⇄"]],
+  ["retry_http", ["warning", "↻"]],
+  ["cache_eviction", ["warning", "✕"]],
+  ["cache_miss", ["warning", "✕"]],
+  ["abort", ["warning", "!"]],
+  ["error", ["warning", "!"]],
 ]);
-/** Where the columns of the chart begin, below the names of the groups. */
-const AXIS = 8;
-/** What a row of events needs before it tells what happened: the time, its sign and a name. */
-const EVENT_NAME = 22;
-/** A higher chart would not tell more. */
-const TALLEST = 13;
+const markOf = ({ kind }: TrajectoryEvent): Mark => EVENT_MARKS.get(kind) ?? ["muted", "•"];
 
-/** Columns as wide as all steps allow, with a gap between them where there is room for one. */
-function columnsFor(steps: number, room: number): { width: number; gap: number } {
-  const width = steps ? Math.floor(room / steps) : 1;
-  if (width < 3) return { width: Math.max(1, width), gap: 0 };
-  return { width: Math.min(width, 4) - 1, gap: 1 };
-}
+/** A higher chart would not tell more, and a lower one nothing. */
+const TALLEST = 14;
+const LOWEST = 4;
+/** From here on the figures of the step stand above the chart, instead of below it in as few rows as they need. */
+const ROOMY = 14;
 
-interface Chart {
-  readonly visible: readonly TrajectoryPoint[];
-  readonly offset: number;
-  readonly cursor: number;
-  readonly width: number;
-  readonly gap: number;
-  readonly max: number;
-  readonly height: number;
-}
+/** The steps go from left to right, and of the events the latest comes first. */
+const STEPS_TOWARD: Readonly<Record<string, Toward>> = { home: "oldest", left: "older", right: "newer", end: "latest" };
+const EVENTS_TOWARD: Readonly<Record<string, Toward>> = {
+  home: "latest",
+  up: "newer",
+  pageUp: "newer",
+  down: "older",
+  pageDown: "older",
+  end: "oldest",
+};
 
-const promptOf = ({ cacheRead, freshInput, cacheWrite }: TrajectoryPoint): number =>
-  cacheRead + freshInput + cacheWrite;
-
-/** The steps that fit. They end at the latest, or at the selected one once that is left of them. */
-function layout(points: readonly TrajectoryPoint[], cursor: number | null, cols: number, height: number): Chart {
-  const room = Math.max(10, cols - AXIS);
-  const { width, gap } = columnsFor(points.length, room);
-  const most = Math.max(1, Math.floor((room + gap) / (width + gap)));
-  const last = Math.max(0, points.length - 1);
-  const selected = cursor === null ? last : Math.min(Math.max(0, cursor), last);
-  const end = cursor === null ? points.length : Math.min(points.length, Math.max(most, selected + 1));
-  const offset = Math.max(0, end - most);
-  const visible = points.slice(offset, end);
-  return { visible, offset, cursor: selected - offset, width, gap, max: Math.max(1, ...visible.map(promptOf)), height };
-}
-
-/** One row of a column: below what came from the cache, above it what was sent anew. */
-function cell({ max, height, width, cursor }: Chart, i: number, point: TrajectoryPoint, row: number, p: Palette) {
-  const top = (promptOf(point) / max) * height;
-  if (top <= row) return " ".repeat(width);
-  const cached = (row + 0.5) / height <= point.cacheRead / max;
-  const part = Math.min(1, top - row);
-  const full = cached ? "░" : "█";
-  const glyph = part >= 0.88 ? full : cached ? "░" : (STEPS[Math.floor(part * 8)] ?? full);
-  const paint = i === cursor ? p.accent : cached ? p.muted : p.fg2;
-  return paint(glyph.repeat(width));
-}
-
-function axisLabel(row: number, { height, max }: Chart): string {
-  const value = row === height - 1 ? max : row === Math.floor(height / 2) ? max / 2 : row === 0 ? 0 : undefined;
-  return padCells(value === undefined ? "" : fmtTok(value), AXIS - 2, "right") + "  ";
-}
-
-function chartLines(
-  chart: Chart,
-  marks: ReadonlyMap<number, Mark>,
-  p: Palette,
-  select: (step: number) => void,
-): Line[] {
-  const gap = " ".repeat(chart.gap);
-  const pick = (i: number) => () => select(chart.offset + i);
-  const lines: Line[] = [];
-  for (let row = chart.height - 1; row >= 0; row--) {
-    const line = new Line().add(p.muted(axisLabel(row, chart)));
-    for (const [i, point] of chart.visible.entries()) line.add(cell(chart, i, point, row, p) + gap, pick(i));
-    lines.push(line);
-  }
-  const signs = new Line().add(" ".repeat(AXIS));
-  for (const [i, point] of chart.visible.entries()) {
-    const event = marks.get(point.stepIndex);
-    const sign = i === chart.cursor ? p.accent("▲") : event ? mark(p, event) : " ";
-    signs.add(padCells(" ".repeat(Math.floor((chart.width - 1) / 2)) + sign, chart.width) + gap, pick(i));
-  }
-  return [...lines, signs];
-}
-
-function stepTiles(point: TrajectoryPoint, steps: number, cols: number, p: Palette): string[] {
-  const { cacheRead, freshInput, cacheWrite, output, ttftMs, effTps } = point;
-  const model = point.model ? field(point, point.model) : "";
-  const cached = [
+function stepFacts(point: TrajectoryPoint, steps: number): Remark[] {
+  const { cacheRead, freshInput, cacheWrite, output, reasoning, ttftMs, effTps, costUsd, equivalentCost } = point;
+  return [
+    ["accent", `Step ${point.stepIndex + 1} of ${steps}`],
+    ["text", `${fmtTok(promptOf(point))} prompt`],
+    ["text", `${fmtUsd(costUsd)}${equivalentNote({ cost: costUsd, equivalentCost })}`],
+    lossOf(point),
     `${fmtTok(cacheRead)} cached`,
     freshInput > 0 && `${fmtTok(freshInput)} new`,
     cacheWrite > 0 && `${fmtTok(cacheWrite)} written`,
-  ].filter(Boolean);
-  const speed = [ttftMs !== null && `TTFT ${fmtMs(ttftMs)}`, effTps !== null && fmtRate(effTps)].filter(Boolean);
+    `${fmtTok(output)} out`,
+    reasoning > 0 && `${fmtTok(reasoning)} thinking`,
+    ttftMs !== null && `TTFT ${fmtMs(ttftMs)}`,
+    effTps !== null && fmtRate(effTps),
+    point.model && clean(point.model),
+  ];
+}
+
+/** What went wrong with the cache; false when nothing did. */
+function lossOf({ cacheStatus }: TrajectoryPoint): Mark | false {
+  const [color, word] = cacheMark(cacheStatus);
+  return color === "warning" && [color, word.replace("! ", "! cache ")];
+}
+
+function stepTiles(point: TrajectoryPoint, steps: number, width: number, look: Look): string[] {
+  const { cacheRead, freshInput, cacheWrite, output, ttftMs, effTps, costUsd, equivalentCost } = point;
   return tiles(
     [
-      { name: "Step", value: `${point.stepIndex + 1} of ${steps}`, tone: "accent", remarks: [model] },
+      {
+        name: "Step",
+        value: `${point.stepIndex + 1} of ${steps}`,
+        color: "accent",
+        remarks: [fmtClock(point.timestampMs), point.model && clean(point.model)],
+      },
       {
         name: "Prompt",
         value: fmtTok(promptOf(point)),
-        remarks: [cached.join(", "), cached.slice(0, 2).join(", "), cached[0]],
+        remarks: [
+          `${fmtTok(cacheRead)} cached`,
+          freshInput > 0 && `${fmtTok(freshInput)} new`,
+          cacheWrite > 0 && `${fmtTok(cacheWrite)} written`,
+        ],
       },
-      { name: "Output", value: fmtTok(output), remarks: [speed.join(", "), speed[0]] },
       {
-        name: `Cost${equivalentNote({ cost: point.costUsd, equivalentCost: point.equivalentCost })}`,
-        value: fmtUsd(point.costUsd),
-        remarks: [cacheLoss(p, point.cacheStatus)],
+        name: "Output",
+        value: fmtTok(output),
+        remarks: [ttftMs !== null && `TTFT ${fmtMs(ttftMs)}`, effTps !== null && fmtRate(effTps)],
+      },
+      {
+        name: "Cost",
+        value: fmtUsd(costUsd),
+        remarks: [equivalentNote({ cost: costUsd, equivalentCost }).trim(), lossOf(point)],
       },
     ],
-    cols,
-    p,
+    width,
+    look,
   );
 }
 
 /** The highest value of each figure, and its course over the steps on display. */
-function courses(points: readonly TrajectoryPoint[], cols: number, p: Palette): readonly string[] {
+function courses(points: readonly TrajectoryPoint[], width: number, look: Look): string[] {
   type Series = readonly [name: string, values: readonly (number | null)[], format: (value: number) => string];
   const series: readonly Series[] = [
     ["Cost", points.map(({ costUsd }) => costUsd), fmtUsd],
     ["TTFT", points.map(({ ttftMs }) => ttftMs), fmtMs],
-    ["EFF TPS", points.map(({ effTps }) => effTps), fmtRate],
+    ["Speed", points.map(({ effTps }) => effTps), fmtRate],
   ];
   const facts = series.map(([name, values, format]): Fact | false => {
     const known = values.filter((value): value is number => value !== null);
@@ -142,155 +119,193 @@ function courses(points: readonly TrajectoryPoint[], cols: number, p: Palette): 
       known.length > 0 && {
         name,
         value: format(Math.max(...known)),
-        remarks: [p.fg2(sparkline(values, Math.max(8, cols - 34)))],
+        remarks: [["text", sparkline(values, Math.max(8, width - 34))]],
       }
     );
   });
-  return group("Per step", facts, cols, p, { value: p.muted("highest") }).rows;
+  return group("Per step", facts, width, look, { value: "highest", color: "muted" });
 }
 
+/** How the prompt grew from step to step, and what happened on the way. */
 export class Trajectory implements Tab {
   readonly label = "Trajectory";
-  readonly short = "Trj";
-  readonly hints: readonly Hint[] = [
-    ["←→", "step"],
-    ["Home End", "first and latest"],
-    ["↑↓", "events"],
-    ["q", "close"],
-  ];
-
+  readonly about = "the prompt of every step, and what happened";
+  readonly beside = 200;
+  readonly #around: Surroundings;
   readonly #points: History<"points">;
   readonly #events: History<"events">;
+  readonly #turns: TurnReader;
+  readonly #list: PagedList<TrajectoryEvent>;
   readonly #marks = new Map<number, Mark>();
-  #indexed?: readonly TrajectoryEvent[];
-  #seen = 0;
+  #latestFirst: readonly TrajectoryEvent[] = [];
+  #steps = 0;
+  #eventCount = 0;
+  /** The selected step among those that are here; null goes on with the latest. */
   #cursor: number | null = null;
-  #scroll = 0;
 
-  constructor(host: DashboardHost) {
-    this.#points = new History(host, "points");
-    this.#events = new History(host, "events");
+  constructor(around: Surroundings) {
+    this.#around = around;
+    this.#points = new History(around, "points");
+    this.#events = new History(around, "events");
+    this.#turns = new TurnReader(around);
+    this.#list = new PagedList<TrajectoryEvent>(
+      around,
+      {
+        title: "Events",
+        items: () => this.#latestFirst,
+        id: ({ id }) => id,
+        columns: this.#columns(),
+        empty: "Nothing out of the ordinary.",
+        detail: (event) => this.#readEvent(event),
+      },
+      (key) => this.#turnEvents(key),
+    );
   }
 
-  receive({ snapshot, trim }: Update) {
+  get actions(): readonly Action[] {
+    const move = (key: string, label: string, rank?: number): Action => ({
+      key,
+      label,
+      ...(rank ? { rank } : {}),
+      run: () => void this.press(key, ""),
+    });
+    const label = this.#eventCount ? plural(this.#eventCount, "event") : "events";
+    if (!this.#points.items.length) return this.#eventCount ? [move("e", label)] : [];
+    return [
+      move("left", "step"),
+      move("right", ""),
+      move("enter", "read this step", 1),
+      move("e", label, 1),
+      move("home", "first", 3),
+      move("end", "latest", 3),
+    ];
+  }
+
+  receive({ snapshot, delta, trim }: Update): void {
+    if (delta.type === "live_tick") return;
+    this.#turns.receive(delta);
+    if (delta.type === "patch" && !delta.pointsAppend && !delta.eventsAppend) return;
     const { trajectory, listTotals } = snapshot;
-    this.#points.update(trajectory.points, listTotals.points);
-    this.#events.update(trajectory.events, listTotals.events);
+    this.#steps = listTotals.points;
+    this.#eventCount = listTotals.events;
+    this.#points.update(trajectory.points, listTotals.points, delta.type === "snapshot");
+    this.#events.update(trajectory.events, listTotals.events, delta.type === "snapshot");
     if (trim && this.#cursor !== null && !this.#points.reading) this.#cursor = Math.max(0, this.#cursor - trim.points);
-    this.#indexEvents(!!trim?.events && !this.#events.reading);
-  }
-
-  #indexEvents(trimmed = false) {
-    const events = this.#events.items;
-    if (this.#indexed !== events || trimmed) {
-      this.#marks.clear();
-      this.#indexed = events;
-      this.#seen = 0;
-    }
-    // Keep the last marked event per step, not a scan of the whole event log for every repaint.
-    for (; this.#seen < events.length; this.#seen++) {
-      const event = events[this.#seen];
-      if (!event || event.stepIndex === null) continue;
-      const mark = EVENT_MARKS.get(event.kind);
-      if (mark) this.#marks.set(event.stepIndex, mark);
+    const wasFirst = this.#list.selected === this.#latestFirst[0];
+    if (this.#indexEvents() && wasFirst && !this.#events.reading && this.#list.reading === undefined) {
+      const [latest] = this.#latestFirst;
+      if (latest) this.#list.select(latest.id);
     }
   }
 
-  #moveStep(key: string) {
-    const points = this.#points;
-    const last = points.items.length - 1;
-    const current = this.#cursor ?? last;
-    if (key === "end") {
-      points.resume();
-      this.#cursor = null;
-      return;
-    }
-    if (key === "home" || (key === "left" && current <= 0)) {
-      const target = key === "home" ? 0 : points.first - 1;
-      points.go(target, "older", (index) => {
-        this.#cursor = index;
-      });
-    } else if (key === "right" && current >= last && points.reading) {
-      points.go(points.last + 1, "newer", (index) => {
-        this.#cursor = index;
-      });
-    } else if (last >= 0) this.#cursor = Math.max(0, Math.min(last, current + (key === "left" ? -1 : 1)));
+  press(key: string, _text = ""): boolean {
+    const toward = STEPS_TOWARD[key];
+    if (toward) this.#moveStep(toward);
+    else if (key === "enter") this.#readStep();
+    else if (key === "e" || key === "up" || key === "down") this.#openEvents();
+    else return false;
+    return true;
   }
 
-  #moveEvent(key: string) {
-    const events = this.#events;
-    const last = events.items.length - 1;
-    const older = key === "down" && this.#scroll >= last && events.first > 0;
-    const newer = key === "up" && this.#scroll === 0 && events.reading;
-    if (older || newer) {
-      events.go(older ? events.first - 1 : events.last + 1, older ? "older" : "newer", (index) => {
-        this.#scroll = Math.max(0, events.items.length - 1 - index);
-        this.#indexEvents();
-      });
-    } else this.#scroll = Math.max(0, Math.min(last, this.#scroll + (key === "down" ? 1 : -1)));
+  scroll(rows: number): void {
+    this.#moveStep(rows < 0 ? "older" : "newer");
   }
 
-  press(key: string) {
-    if (key === "up" || key === "down") this.#moveEvent(key);
-    if (["left", "right", "home", "end"].includes(key)) this.#moveStep(key);
+  preview(): Preview | undefined {
+    if (!this.#latestFirst.length) return undefined;
+    return { view: this.#list, open: () => this.#openEvents() };
   }
 
-  /** The latest event first, from the one the user scrolled to. */
-  #eventRows(cols: number, room: number, p: Palette): string[] {
-    const events = this.#events.items;
-    if (room < 2 || !events.length) return [];
-    const { note } = this.#events;
-    const start = windowStart(this.#scroll, events.length, room - 1);
-    const part = events.length > room - 1 && `${start + 1} to ${start + room - 1}`;
-    // One remark, so that the heading stays in its row and the last event below it in sight.
-    const rows = heading("Events", { value: String(events.length), remarks: [note || part] }, cols, p);
-    for (let i = events.length - 1 - start; i >= 0 && rows.length < room; i--) {
-      const event = events[i];
-      if (!event) break;
-      const name = `${mark(p, EVENT_MARKS.get(event.kind) ?? ["muted", "•"])} ${p.fg2(field(event, event.label))}`;
-      const row = `  ${p.muted(fmtClock(event.timestampMs))}  ${padCells(name, EVENT_NAME)} ${p.muted(field(event, event.detail))}`;
-      rows.push(truncateCells(row, cols));
-    }
-    return rows;
-  }
-
-  /** Courses and events, side by side where there is room for both. */
-  #below(points: readonly TrajectoryPoint[], cols: number, room: number, p: Palette): string[] {
-    const width = groupWidth(cols);
-    const left = courses(points, width, p);
-    if (width === cols) {
-      const rest = this.#eventRows(cols, room - left.length - 1, p);
-      if (rest.length > 2) return [...left, "", ...rest];
-      const events = this.#eventRows(cols, room, p);
-      return events.length ? events : left.slice(0, room);
-    }
-    const right = this.#eventRows(width, room, p);
-    const height = Math.min(room, Math.max(left.length, right.length));
-    return Array.from({ length: height }, (_, i) => padCells(left[i] ?? "", cols - width) + (right[i] ?? ""));
-  }
-
-  draw({ snap, cols, p, bodyRows }: Frame): Row[] {
+  draw(width: number, rows: number, look: Look): Line[] {
     const points = this.#points.items;
     if (!points.length)
-      return [
-        p.fg(p.bold("No step yet")),
-        p.muted("  The prompt of each request appears here, and what of it was cached."),
-      ];
-    // Figures, heading, axis and blank rows take seven; what stands below needs its heading and a few rows.
-    const below = Math.min(8, Math.max(4, this.#events.items.length + 1));
-    const height = Math.max(3, Math.min(TALLEST, bodyRows - 7 - below));
-    const chart = layout(points, this.#cursor, cols, height);
-    const selected = chart.visible[chart.cursor];
-    const legend = [`${p.fg2("█")} ${p.muted("sent anew")}`, `${p.muted("░ from the cache")}`, this.#points.note];
-    const out: Row[] = [
-      ...(selected ? stepTiles(selected, snap.listTotals.points, cols, p) : []),
-      "",
-      ...heading("Prompt", { remarks: legend }, cols, p),
-      ...chartLines(chart, this.#marks, p, (step) => {
-        this.#cursor = step;
-      }),
+      return indented([
+        look.fg("text", look.bold("No step yet")),
+        ...flow(["The chart shows the prompt of each request, and what of it was cached."], width - 3, look),
+      ]);
+    const chart = new Chart(points, this.#cursor, width);
+    const step = points[this.#cursor ?? points.length - 1] ?? points.at(-1)!;
+    const inner = width - 3;
+    const draw = (height: number): Line[] =>
+      chart.draw(height, this.#marks, look, (at) => {
+        this.#cursor = at;
+      });
+    if (rows < ROOMY) {
+      const facts = flow(stepFacts(step, this.#steps), inner, look);
+      return [...draw(Math.max(LOWEST, rows - facts.length)), ...indented(facts)].slice(0, rows);
+    }
+    const legend = `${look.fg("text", look.bold("Prompt"))}   ${look.fg("text", "█ new")}  ${look.fg("muted", "░ cached")}`;
+    const above = [...stepTiles(step, this.#steps, inner, look), "", legend, ...flow([this.#pageNote()], inner, look)];
+    const below = ["", ...courses(chart.visible, inner, look)];
+    const room = rows - above.length;
+    const hasCourses = room - below.length >= LOWEST + 2;
+    const height = Math.min(TALLEST, hasCourses ? room - below.length : room);
+    return [...indented(above), ...draw(height), ...(hasCourses ? indented(below) : [])];
+  }
+
+  #columns(): Column<TrajectoryEvent>[] {
+    const { look } = this.#around;
+    const muted = (text: string): string => look.fg("muted", text);
+    return [
+      { head: "", cell: (event) => markOf(event)[1], paint: (text, event) => look.fg(markOf(event)[0], text) },
+      { head: "latest first", min: 14, lines: 2, cell: ({ label }) => clean(label) },
+      { head: "what happened", min: 16, lines: 1, rank: 2, cell: ({ detail }) => clean(detail), paint: muted },
+      { head: "time", align: "right", rank: 1, cell: ({ timestampMs }) => fmtClock(timestampMs), paint: muted },
     ];
-    const room = bodyRows - out.length - 1;
-    return room > 2 ? [...out, "", ...this.#below(chart.visible, cols, room, p)] : out;
+  }
+
+  #readEvent({ label, detail, timestampMs, stepIndex }: TrajectoryEvent): Reading {
+    const facts = [fmtClock(timestampMs), stepIndex !== null && `at step ${stepIndex + 1}`];
+    return { title: clean(label), head: [(width, look) => flow(facts, width, look)], body: detail };
+  }
+
+  #pageNote(): string {
+    const { reading, first, last } = this.#points;
+    return reading ? `steps ${first + 1} to ${last + 1}, End: the latest` : "";
+  }
+
+  /** The last mark of each step, and the events for the list. True when there are others than before. */
+  #indexEvents(): boolean {
+    const { items } = this.#events;
+    if (items.length === this.#latestFirst.length && items.at(-1) === this.#latestFirst[0]) return false;
+    this.#latestFirst = items.toReversed();
+    this.#marks.clear();
+    for (const event of items)
+      if (event.stepIndex !== null && EVENT_MARKS.has(event.kind)) this.#marks.set(event.stepIndex, markOf(event));
+    return true;
+  }
+
+  #readStep(): void {
+    const { items } = this.#points;
+    const step = items[this.#cursor ?? items.length - 1];
+    if (step) this.#around.open(new Reader(() => this.#turns.read(step.entryId)));
+  }
+
+  #openEvents(): void {
+    this.#around.open(this.#list);
+  }
+
+  #moveStep(toward: Toward): void {
+    const last = this.#points.items.length - 1;
+    const at = this.#cursor ?? last;
+    const isTurned = this.#points.turn(toward, at === (toward === "older" ? 0 : last), (index) => {
+      this.#cursor = index;
+    });
+    if (toward === "latest") this.#cursor = null;
+    else if (!isTurned)
+      this.#cursor = toward === "oldest" ? 0 : Math.max(0, Math.min(last, at + (toward === "older" ? -1 : 1)));
+  }
+
+  #turnEvents(key: string): boolean {
+    const toward = EVENTS_TOWARD[key];
+    const { selected } = this.#list;
+    if (!toward || !selected) return false;
+    const events = this.#events;
+    const edge = this.#latestFirst.at(toward === "older" ? -1 : 0);
+    return events.turn(toward, selected === edge, (index) => {
+      this.#indexEvents();
+      const id = events.items[index]?.id;
+      if (id !== undefined) this.#list.select(id);
+    });
   }
 }

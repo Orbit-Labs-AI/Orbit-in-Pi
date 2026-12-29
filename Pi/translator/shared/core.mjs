@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULTS, THINKING_LEVELS } from "./features.mjs";
 import { assertFileSnapshot, atomicWrite, readFileSnapshot, withFileLock } from "./file-update.mjs";
-import { needsTranslation, outputSegments, splitLiterals } from "./literals.mjs";
+import { analyzeOutput, inputSpans, needsTranslation, outputSegments, splitLiterals } from "./literals.mjs";
 
 export { DEFAULTS, THINKING_LEVELS };
 
@@ -176,48 +176,74 @@ export function updateConfig(change, { path = configPath(), host, reset = [] } =
   });
 }
 
+function untranslatedLines(text, spans) {
+  const runs = [];
+  let start = 0;
+  // Keep UTF-16 offsets even for supplementary characters. A multiline literal is indivisible.
+  const prose = spans.map((part) => (part.literal ? " ".repeat(part.text.length) : part.text)).join("");
+  for (const line of prose.split("\n")) {
+    const end = start + line.length;
+    if (!/\p{Script=Han}/u.test(line) && text.slice(start, end).trim()) {
+      const last = runs.at(-1);
+      if (last && !text.slice(last.end, start).trim()) last.end = end;
+      else runs.push({ start, end, block: true });
+    }
+    start = end + 1;
+  }
+  return runs;
+}
+
+function requestSpans(text, options) {
+  let spans = options?.spans ?? splitLiterals(text, options);
+  let ranges = [];
+  let offset = 0;
+  if (options?.output) {
+    for (const part of options.segments ?? outputSegments(text, { ...options, spans })) {
+      if (!part.translate) ranges.push({ start: offset, end: offset + part.text.length });
+      offset += part.text.length;
+    }
+  } else if (options?.lines && text.includes("\n")) {
+    ranges = untranslatedLines(text, spans);
+  }
+  if (!ranges.length) return spans;
+  offset = 0;
+  for (const part of spans) {
+    if (part.literal)
+      ranges.push({ start: offset, end: offset + part.text.length, block: part.block, line: part.line });
+    offset += part.text.length;
+  }
+  const merged = [];
+  for (const range of ranges.sort((a, b) => a.start - b.start || b.end - a.end)) {
+    const last = merged.at(-1);
+    if (last && range.start < last.end) {
+      last.end = Math.max(last.end, range.end);
+      last.block ||= range.block;
+    } else merged.push({ ...range });
+  }
+  spans = [];
+  offset = 0;
+  for (const { start, end, ...kind } of merged) {
+    if (start > offset) spans.push({ text: text.slice(offset, start), literal: false });
+    spans.push({ text: text.slice(start, end), literal: true, ...kind });
+    offset = end;
+  }
+  if (offset < text.length) spans.push({ text: text.slice(offset), literal: false });
+  return spans;
+}
+
 export function protectLiterals(text, options) {
   let prefix;
   do prefix = `__PT_${randomBytes(4).toString("hex")}_`;
   while (text.includes(prefix));
   const literals = [];
-  let spans = splitLiterals(text, options);
-  if (options?.output) {
-    // Mask Chinese sections with the same pass so the remaining prose keeps its Markdown context.
-    const ranges = [];
-    let offset = 0;
-    for (const part of spans) {
-      if (part.literal) ranges.push({ start: offset, end: offset + part.text.length, block: part.block });
-      offset += part.text.length;
-    }
-    offset = 0;
-    for (const part of outputSegments(text, options)) {
-      if (!part.translate) ranges.push({ start: offset, end: offset + part.text.length });
-      offset += part.text.length;
-    }
-    const merged = [];
-    for (const range of ranges.sort((a, b) => a.start - b.start || b.end - a.end)) {
-      const last = merged.at(-1);
-      if (last && range.start < last.end) {
-        last.end = Math.max(last.end, range.end);
-        last.block ||= range.block;
-      } else merged.push({ ...range });
-    }
-    spans = [];
-    offset = 0;
-    for (const { start, end, block } of merged) {
-      if (start > offset) spans.push({ text: text.slice(offset, start), literal: false });
-      spans.push({ text: text.slice(start, end), literal: true, block });
-      offset = end;
-    }
-    if (offset < text.length) spans.push({ text: text.slice(offset), literal: false });
-  }
+  const spans = requestSpans(text, options);
   const masked = spans
     .map((part) => {
       if (!part.literal) return part.text;
       const token = `${prefix}${literals.length}__`;
-      literals.push({ token, value: part.text, block: part.block === true });
-      return token;
+      literals.push({ token, value: part.text, block: part.block === true, ...(part.line && { line: true }) });
+      // In one line with a comment, the marker reads like the object of its sentence and moves into it.
+      return part.line ? token + "\n" : token;
     })
     .join("");
   const state = {
@@ -256,7 +282,8 @@ function restoreLiterals({ prefix, literals, expectedOrder }, translated, { orde
     throw new Error("Translator reordered protected code blocks");
   }
   let restored = translated;
-  for (const { token, value } of literals) restored = restored.replace(token, () => value);
+  for (const { token, value, line } of literals)
+    restored = restored.replace(line ? new RegExp(token + "\\s*", "u") : token, () => value);
   if (restored.includes(prefix)) throw new Error("Unrecognized translation marker");
   return restored;
 }
@@ -270,37 +297,21 @@ export const failureDetail = (text) =>
         .slice(0, 200)
     : "";
 
-const responseError = (message, retryable = true) =>
-  Object.assign(new Error(message), { translationResponseFailure: retryable });
+const replyText = (response) =>
+  (response?.content ?? [])
+    .filter((part) => part.type === "text")
+    .map((part) => part.text)
+    .join("\n")
+    .trim();
 
 export function responseText(response) {
   if (response?.stopReason !== "stop") {
     const detail = failureDetail(response?.errorMessage);
-    throw responseError(
-      `Translation did not finish (${response?.stopReason || "no response"}${detail && `: ${detail}`})`,
-      response?.stopReason !== "aborted",
-    );
+    throw new Error(`Translation did not finish (${response?.stopReason || "no response"}${detail && `: ${detail}`})`);
   }
-  const text = response.content
-    ?.filter((part) => part.type === "text")
-    .map((part) => part.text)
-    .join("\n")
-    .trim();
-  if (!text) throw responseError("Translator returned an empty response");
+  const text = replyText(response);
+  if (!text) throw new Error("Translator returned an empty response");
   return text;
-}
-
-function retryableResponse(error) {
-  if (error?.translationResponseFailure !== undefined) return error.translationResponseFailure;
-  if (error?.name === "AbortError") return false;
-  return (
-    Number.isInteger(error?.status) ||
-    Number.isInteger(error?.statusCode) ||
-    /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND)$/u.test(error?.code ?? "") ||
-    /(?:fetch failed|network|socket|connection|offline|timed? out|rate.?limit|overload|\bHTTP\s+[45]\d\d\b|backend returned no assistant response)/iu.test(
-      error?.message ?? "",
-    )
-  );
 }
 
 // Split at block or line boundaries, never inside a masked literal.
@@ -358,17 +369,20 @@ export function addUsage(total, usage) {
 
 export const fallbackFamily = (model) => (/sonnet/i.test(model) ? "haiku" : "sonnet");
 
-function translationRequest(text, config, output, split = output, task = false) {
+function translationRequest(text, config, { output = false, split = output, task = false, spans, segments }) {
   if (!(output ? config.outputEnabled : config.enabled)) return undefined;
-  const { text: masked, state } = protectLiterals(text, { output, task });
+  const { text: masked, state } = protectLiterals(text, { output, task, lines: !output, spans, segments });
   const pieces =
     split && masked.trim().length > OUTPUT_PART_LENGTH ? outputParts(masked.trim()) : [{ text: masked, separator: "" }];
   const parts = pieces.map(({ text: prompt, separator }) => {
-    const literals = {
-      ...state,
-      literals: state.literals.filter(({ token }) => prompt.includes(token)),
-      expectedOrder: state.expectedOrder.filter((token) => prompt.includes(token)),
-    };
+    const literals =
+      pieces.length === 1
+        ? state
+        : {
+            ...state,
+            literals: state.literals.filter(({ token }) => prompt.includes(token)),
+            expectedOrder: state.expectedOrder.filter((token) => prompt.includes(token)),
+          };
     const kept = pieces.length > 1 ? restoreLiterals(literals, prompt, { ordered: false }) : undefined;
     return kept !== undefined && !needsTranslation(kept, { output: true, task })
       ? { kept, separator }
@@ -383,7 +397,7 @@ function translationRequest(text, config, output, split = output, task = false) 
   };
 }
 export const askedParts = (prepared) => prepared.parts.filter((part) => part.prompt !== undefined);
-export const requestContext = (prepared, part) => ({
+const requestContext = (prepared, part) => ({
   systemPrompt: prepared.systemPrompt,
   messages: [{ role: "user", content: [{ type: "text", text: part.prompt }], timestamp: Date.now() }],
 });
@@ -391,8 +405,14 @@ export const requestContext = (prepared, part) => ({
 // Serializable requests let the sandbox call its own model without changing the checks.
 export function prepareTranslation(text, { config, output = false, split = output, task = false } = {}) {
   if (typeof text !== "string") throw new TypeError("Translation text must be a string");
-  if (!needsTranslation(text, { output, task })) return { status: "skipped", text };
-  return translationRequest(text, config ?? loadConfig(), output, split, task) ?? { status: "skipped", text };
+  const analyzed = output ? analyzeOutput(text, { task }) : { spans: inputSpans(text, { task }) };
+  if (!analyzed?.spans) return { status: "skipped", text };
+  return (
+    translationRequest(text, config ?? loadConfig(), { output, split, task, ...analyzed }) ?? {
+      status: "skipped",
+      text,
+    }
+  );
 }
 
 const partFailure = (error, index, count) =>
@@ -427,18 +447,18 @@ export function finishTranslation(prepared, responses) {
 }
 
 // Only source literals determine cache integrity; completed translations are not classified again.
-export function canReuseTranslation(original, translated) {
+export function canReuseTranslation(original, translated, spans) {
   if (typeof translated !== "string" || !translated.trim()) return false;
   const count = (text, value) => text.split(value).length - 1;
-  const values = splitLiterals(original)
+  const values = requestSpans(original, { lines: true, spans })
     .filter((part) => part.literal)
     .map((part) => part.text);
   return values.every((value) => count(translated, value) === count(original, value));
 }
 
-export function reusedTranslation(text, history) {
+export function reusedTranslation(text, history, spans) {
   const cached = history?.get(text);
-  if (!cached || !canReuseTranslation(text, cached.translated)) return undefined;
+  if (!cached || !canReuseTranslation(text, cached.translated, spans)) return undefined;
   return {
     status: "translated",
     text: cached.translated,
@@ -470,36 +490,42 @@ async function withDeadline(run, timeoutMs, parentSignal) {
   }
 }
 
-// Transport failures and refusals share a single retry budget per part.
-async function completeAll(prepared, { complete, fallback, config, signal }) {
+/** A reply that is empty or was cut off may be whole the next time. */
+const incomplete = (response) =>
+  response?.stopReason === "length" || (response?.stopReason === "stop" && !replyText(response));
+
+// Only the host knows which errors a provider recovers from and how long to wait, so it brings `repeat`.
+async function completeAll(prepared, { complete, fallback, repeat = (attempt) => attempt(), config, signal }) {
   const asked = askedParts(prepared),
     texts = [],
     stop = new AbortController();
   const batch = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
   let next = 0,
     usage;
-  const ask = (run, context) =>
-    withDeadline((requestSignal) => run(context, { signal: requestSignal, config }), config.timeoutMs, batch);
+  const ask = async (run, context) => {
+    let thrown;
+    const response = await repeat(async () => {
+      thrown = undefined;
+      try {
+        const reply = await withDeadline((signal) => run(context, { signal, config }), config.timeoutMs, batch);
+        usage = addUsage(usage, reply?.usage);
+        return reply;
+      } catch (error) {
+        if (batch.aborted) throw error;
+        thrown = error;
+        return { stopReason: "error", errorMessage: error.message };
+      }
+    }, batch);
+    if (thrown) throw thrown;
+    return response;
+  };
   const work = async () => {
     for (let index = next++; index < asked.length; index = next++) {
-      batch.throwIfAborted();
       const context = requestContext(prepared, asked[index]);
       try {
-        let response,
-          run = complete;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            response = undefined;
-            response = await ask(run, context);
-            usage = addUsage(usage, response?.usage);
-            responseText(response);
-            break;
-          } catch (error) {
-            if (batch.aborted || attempt || !retryableResponse(error)) throw error;
-            // Do not reset the budget if the second response is itself refused.
-            run = fallback && response?.rawStopReason === "refusal" ? fallback : complete;
-          }
-        }
+        let response = await ask(complete, context);
+        if (response?.rawStopReason === "refusal" && fallback) response = await ask(fallback, context);
+        else if (incomplete(response)) response = await ask(complete, context);
         texts[index] = finishPart(prepared, asked[index], response);
       } catch (error) {
         // A cancellation, or a stop after another part failed, names no part.
@@ -522,32 +548,38 @@ const failure = (error, signal, fallbackText) => ({
   error: error instanceof Error ? error.message : fallbackText,
 });
 
-export async function translateOutput(text, { complete, fallback, config, signal, onStart, task = false } = {}) {
+export async function translateOutput(
+  text,
+  { complete, fallback, repeat, config, signal, onStart, task = false, analysis } = {},
+) {
   if (typeof text !== "string") throw new TypeError("Output must be a string");
-  if (!needsTranslation(text, { output: true, task })) return { status: "skipped", text };
+  if (!(analysis ??= analyzeOutput(text, { task }))) return { status: "skipped", text };
   try {
     config ??= loadConfig();
-    const prepared = translationRequest(text, config, true, true, task);
+    const prepared = translationRequest(text, config, { output: true, task, ...analysis });
     if (!prepared) return { status: "skipped", text };
     onStart?.();
-    return await completeAll(prepared, { complete, fallback, config, signal });
+    return await completeAll(prepared, { complete, fallback, repeat, config, signal });
   } catch (error) {
     return failure(error, signal, "Output translation failed");
   }
 }
 
 // The caller decides whether to submit; a failed translation must not fall back to the original.
-export async function translatePrompt(text, { complete, fallback, config, signal, source, onStart, history } = {}) {
+export async function translatePrompt(
+  text,
+  { complete, fallback, repeat, config, signal, source, onStart, history, spans } = {},
+) {
   if (typeof text !== "string") throw new TypeError("Prompt must be a string");
-  if (source === "extension" || !needsTranslation(text)) return { status: "skipped", text };
+  if (source === "extension" || !(spans ??= inputSpans(text))) return { status: "skipped", text };
   try {
     config ??= loadConfig();
-    const prepared = translationRequest(text, config, false);
+    const prepared = translationRequest(text, config, { spans });
     if (!prepared) return { status: "skipped", text };
     onStart?.();
     signal?.throwIfAborted();
-    const reused = config.cacheEnabled !== false && reusedTranslation(text, history);
-    return reused || (await completeAll(prepared, { complete, fallback, config, signal }));
+    const reused = config.cacheEnabled !== false && reusedTranslation(text, history, spans);
+    return reused || (await completeAll(prepared, { complete, fallback, repeat, config, signal }));
   } catch (error) {
     return failure(error, signal, "Translation failed");
   }

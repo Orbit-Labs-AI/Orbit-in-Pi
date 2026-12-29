@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FileKind } from "../files/types.ts";
-import type { Quote } from "../replies/quote.ts";
+import type { Reply, WaitingReply } from "../replies/reply.ts";
 
 export type AttachmentMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 export interface ImageDimensions {
@@ -30,11 +31,8 @@ export interface ImageAttachment extends BaseAttachment {
 export interface FileAttachment extends BaseAttachment {
   readonly kind: Exclude<FileKind, "image">;
 }
-/** A passage the user answers to. What they say about it is text of the prompt, behind the chip. */
-export interface ReplyAttachment {
-  readonly id: number;
+export interface ReplyAttachment extends WaitingReply {
   readonly kind: "reply";
-  readonly quote: Quote;
 }
 export type Attachment = ImageAttachment | FileAttachment | ReplyAttachment;
 
@@ -44,12 +42,13 @@ export const isReply = (item: Attachment): item is ReplyAttachment => item.kind 
 export const isFile = (item: Attachment): item is ImageAttachment | FileAttachment => item.kind !== "reply";
 
 /** The passages among some attachments, by the numbers of their chips. */
-export const quotesOf = (items: readonly Attachment[]): Map<number, Quote> =>
-  new Map(items.filter(isReply).map(({ id, quote }) => [id, quote]));
+export const repliesOf = (items: readonly Attachment[]): Map<number, Reply> =>
+  new Map(items.filter(isReply).map((item) => [item.id, item]));
 
 /** Whether two attachments send the same thing, whatever their numbers. */
 export function sameContent(one: Attachment, other: Attachment): boolean {
-  if (isReply(one)) return isReply(other) && JSON.stringify(one.quote) === JSON.stringify(other.quote);
+  if (isReply(one))
+    return isReply(other) && one.comment === other.comment && isDeepStrictEqual(one.passages, other.passages);
   if (isImage(one)) return isImage(other) && one.base64 === other.base64;
   return isFile(other) && one.path === other.path;
 }

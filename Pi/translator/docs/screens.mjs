@@ -6,8 +6,8 @@ import { textOf } from "../../../scripts/pi/testkit/model.mjs";
 export default [
   {
     name: "screen",
-    title: "Pi · Translator",
-    folder: "example",
+    title: "pi",
+    folder: "harbor",
     columns: 94,
     rows: 23,
     sandbox: {

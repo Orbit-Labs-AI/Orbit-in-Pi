@@ -88,9 +88,21 @@ export class SessionStore {
     }
   }
 
-  #write(others: Bindings = new Map()): void {
-    editState(this.#file, (record = {}) =>
-      Object.fromEntries(this.#withChanges(new Map([...others, ...recent(bindingsIn(record))]))),
+  #write(others?: Bindings): void {
+    let written: Bindings;
+    editState(
+      this.#file,
+      (record = {}) => {
+        const sameFile = this.#stamp && this.#stamp === fileStamp(this.#file);
+        const current = recent(sameFile ? this.#bindings : bindingsIn(record));
+        written = this.#withChanges(others ? new Map([...others, ...current]) : current);
+        return Object.fromEntries(written);
+      },
+      () => {
+        // Still under the lock: the stamp belongs to this write, not to another Pi's.
+        this.#stamp = fileStamp(this.#file);
+        this.#bindings = written;
+      },
     );
   }
 

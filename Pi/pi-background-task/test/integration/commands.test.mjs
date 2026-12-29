@@ -20,6 +20,12 @@ test("/bg is the only command until commands.aliases brings the short ones back"
   assert.match(app.last.message, /Automatic panes on/);
 });
 
+test("a configured shortcut survives loading and none leaves the key free", (t) => {
+  const keys = (tasks) => [...loaded(t, { config: { schema: 1, keys: { tasks } } }).api.shortcuts.keys()];
+  assert.deepEqual(keys("alt+f3"), ["alt+f3"]);
+  assert.deepEqual(keys(""), []);
+});
+
 test("status shows the version, the branch's tasks and where each setting comes from", async (t) => {
   const app = await session(t, {
     env: { PI_REX_BG_PANES: "0" },
@@ -30,13 +36,29 @@ test("status shows the version, the branch's tasks and where each setting comes 
     app.last.message,
     `${IDENTITY.product} ${IDENTITY.version}
 0 running tasks, 0 other tasks on this branch
+Model: enable codemode or tool_search to discover background tasks (pi --tools +codemode).
 Rex panes: Automatic panes off, interactive; not running inside Rex.
 Settings:
   rex.panes = off (environment)
   rex.attach = interactive (file)
+  keys.tasks = ${process.platform === "darwin" ? "ctrl+shift+t" : "ctrl+alt+b"} (default)
   commands.aliases = off (default)
   update.check = off (default)`,
   );
+});
+
+test("status reports the active discovery tool without enabling one", async (t) => {
+  const tools = ["read", "bash"];
+  const app = await session(t, { getActiveTools: () => tools });
+  for (const name of ["codemode", "tool_search"]) {
+    tools.push(name);
+    await app.run("status");
+    assert.ok(app.last.message.includes(`Model: background tasks via ${name}.`));
+    tools.pop();
+  }
+  tools.push("task_start");
+  await app.run("status");
+  assert.match(app.last.message, /Model: task_start is active directly/);
 });
 
 test("the pane switches are the settings, and opening a pane outside Rex says why it cannot", async (t) => {

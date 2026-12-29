@@ -6,45 +6,36 @@ import {
   SettingsManager,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { readJsonRecord } from "./json.ts";
-import { npmName } from "./lifecycle/versions.ts";
+import { registerChangelogNotice } from "./lifecycle/changelog-notice.ts";
+import { loadedCopies, onlySources, registeredSources, standaloneSources } from "./lifecycle/sources.ts";
 import { installationOf, type PackageIdentity } from "./package.ts";
 import { processState } from "./process-state.ts";
+import { quitsInTime } from "./quit.ts";
 import { plainLine } from "./text.ts";
 
+/** The registration that loads this plugin on its own. Without a candidate the bundled copy registers at once. */
 function standalone(plugin: PackageIdentity, agentDir: string): Promise<string | undefined> | undefined {
   // Pi's runtime getters aren't bound while factories register commands, flags and tools.
   const cwd = process.cwd();
   const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
   const trusted = new ProjectTrustStore(agentDir).get(cwd) ?? settings.getDefaultProjectTrust() === "always";
   if (trusted) settings.setProjectTrusted(true);
-  const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager: settings, commandOutput: "capture" });
-  const names = new Set([plugin.packageName, ...plugin.legacyPackageNames]);
-  const candidates = manager.listConfiguredPackages().filter(({ source, installedPath }) => {
-    const name = npmName(source) ?? (installedPath && readJsonRecord(join(installedPath, "package.json")).name);
-    return typeof name === "string" && names.has(name);
-  });
+  const managerOf = (settingsManager: SettingsManager): DefaultPackageManager =>
+    new DefaultPackageManager({ cwd, agentDir, settingsManager, commandOutput: "capture" });
+  const candidates = standaloneSources(registeredSources(settings, managerOf(settings)), plugin);
   if (!candidates.length) return;
-  // Let Pi resolve filtering and project overrides. A missing package must not install itself here.
-  return manager
-    .resolve(async () => "skip")
-    .then(
-      ({ extensions }) =>
-        candidates.find(({ source, scope }) =>
-          extensions.some(({ enabled, metadata }) => enabled && metadata.source === source && metadata.scope === scope),
-        )?.source,
-    );
+  return loadedCopies(managerOf(onlySources(settings, candidates)), plugin).then(([copy]) => copy?.source);
 }
 
 export function pluginEntry(plugin: PackageIdentity, register: ExtensionFactory): ExtensionFactory {
   const owner = installationOf(plugin);
-  if (!owner.bundleEntry) return register;
   return (pi) => {
     const agentDir = getAgentDir();
-    const candidate = standalone(plugin, agentDir);
-    if (!candidate) return register(pi);
+    registerChangelogNotice(pi, agentDir, owner);
+    const candidate = owner.bundleEntry ? standalone(plugin, agentDir) : undefined;
+    if (!candidate) return register(quitsInTime(pi));
     return candidate.then((source) => {
-      if (!source) return register(pi);
+      if (!source) return register(quitsInTime(pi));
       pi.on("session_start", (_, ctx) => {
         if (!ctx.hasUI) return;
         const warned = processState(

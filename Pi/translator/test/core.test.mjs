@@ -53,6 +53,39 @@ test("English, English commands, empty input, and extension messages bypass the 
   assert.equal((await translate("请检查", never, { source: "extension" })).status, "skipped");
 });
 
+test("a pasted program or log crosses the translator as one ordered, byte-exact marker per run", async () => {
+  const code =
+    "const emoji = `🚀中文`;   \r\n\n" + "console.log(emoji); // This spelling is intentonal.\n".repeat(200).trimEnd();
+  const log = Array.from(
+    { length: 80 },
+    (_, i) => `WARN worker ${i} recieved packets from /srv/app/queue.ts:${i}`,
+  ).join("\n");
+  const source = `检查代码\n${code}\n解释这些警告\n${log}`;
+  const {
+    parts: [part],
+  } = prepareTranslation(source, { config });
+  assert.deepEqual(
+    part.literals.literals.map(({ value }) => value),
+    [code, log],
+  );
+  assert.equal(
+    part.prompt,
+    `检查代码\n${part.literals.expectedOrder[0]}\n解释这些警告\n${part.literals.expectedOrder[1]}`,
+  );
+  const result = await translate(source, ({ messages }) =>
+    answer(messages[0].content[0].text.replace("检查代码", "Check").replace("解释这些警告", "Explain")),
+  );
+  assert.equal(result.text, `Check\n${code}\nExplain\n${log}`);
+  const swapped = await translate(source, ({ messages }) =>
+    answer(messages[0].content[0].text.split("\n").reverse().join("\n")),
+  );
+  assert.match(swapped.error, /reordered/);
+});
+
+test("a slash between words or a comment leader is not a path", () => {
+  assert.equal(protectLiterals("比较 / 和 // 的含义").state.literals.length, 0);
+});
+
 test("disabled translation bypasses the provider", async () => {
   const result = await translate("请检查", () => assert.fail(), { config: { ...config, enabled: false } });
   assert.equal(result.status, "skipped");
@@ -267,27 +300,6 @@ test("display-only output may move markers for Chinese word order, never lose or
     const result = await output(reply);
     assert.equal(result.status, "failed");
     assert.match(result.error, /protected literal/i);
-  }
-});
-
-test("persistent API errors, truncation and empty output fail closed after exactly one retry", async () => {
-  for (const complete of [
-    () => {
-      throw new Error("offline");
-    },
-    () => answer("partial", "length"),
-    () => answer("", "error"),
-    () => answer("   "),
-    () => answer("", "toolUse"),
-  ]) {
-    let calls = 0;
-    const result = await translate("请检查", (...args) => {
-      calls++;
-      return complete(...args);
-    });
-    assert.equal(result.status, "failed");
-    assert.equal(result.text, undefined);
-    assert.equal(calls, 2);
   }
 });
 

@@ -15,6 +15,7 @@ interface CommandParts {
 
 const REPORT = {
   none: "No alert is configured for this session. Choose a banner, dialog or sound.",
+  elsewhere: `Banners, dialogs and sounds need macOS. The terminal bell works here: /${IDENTITY.command} set alert.bell on`,
   bell: "Rang the terminal bell.",
   sound: "Played the selected sound.",
   desktop:
@@ -39,10 +40,15 @@ export function registerCommands(pi: Pick<ExtensionAPI, "registerCommand">, part
   const test: Subcommand = {
     name: "test",
     about: "Notify now, to see whether macOS shows it",
-    run: async ({ text }, ctx) => {
+    run: ({ text }, ctx) => {
       noArgs(text, "test");
-      const { problem, action } = await alert.send("This is how Pi tells you that it waits.", ctx);
-      if (action !== "cancelled") notify(ctx, problem ?? REPORT[action], problem ? "error" : "info");
+      const told = alert.send("This is how Pi tells you that it waits.", ctx).then(({ problem, action }) => {
+        if (action === "cancelled") return;
+        const kind = action === "none" && process.platform !== "darwin" ? "elsewhere" : action;
+        notify(ctx, problem ?? REPORT[kind], problem ? "error" : "info");
+      });
+      // Pi takes no message while a command runs, and a dialog can stay open for minutes. A print run ends with it.
+      return ctx.hasUI ? undefined : told;
     },
   };
   const about = "Notifications when Pi waits: test, settings, update and uninstall";

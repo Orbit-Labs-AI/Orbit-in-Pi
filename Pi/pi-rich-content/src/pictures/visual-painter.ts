@@ -25,8 +25,9 @@ interface Picture {
 }
 
 export interface VisualPainter {
+  /** Asks the terminal, Pi's setting and the master switch. Who has the answer can pass it on to `paint`. */
   mode(): VisualPaintMode;
-  paint(picture: Picture, key: string, columns: number, rows: number): string[] | undefined;
+  paint(picture: Picture, key: string, columns: number, rows: number, mode?: VisualPaintMode): string[] | undefined;
   clear(): void;
   retain(rows: readonly string[]): void;
   renew(): void;
@@ -84,11 +85,10 @@ class Painter implements VisualPainter {
     return result;
   }
 
-  paint(picture: Picture, key: string, columns: number, rows: number): string[] | undefined {
-    const path = this.mode();
-    if (path === "off" || !Number.isSafeInteger(columns) || !Number.isSafeInteger(rows) || columns < 1 || rows < 1)
+  paint(picture: Picture, key: string, columns: number, rows: number, mode = this.mode()): string[] | undefined {
+    if (mode === "off" || !Number.isSafeInteger(columns) || !Number.isSafeInteger(rows) || columns < 1 || rows < 1)
       return undefined;
-    if (path === "kitty") {
+    if (mode === "kitty") {
       const id = this.#transport.id(`${key}\0${columns}x${rows}`);
       const placed = this.#kitty(picture, id, { key, columns, rows });
       if (placed) return placed;

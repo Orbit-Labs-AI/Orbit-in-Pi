@@ -12,6 +12,9 @@ interface Surface {
 const SGRS = /\x1b\[[\d;:]*m/g;
 const SGR = /^\x1b\[([\d;:]*)m$/;
 const SENTINEL = "\0pi-rich-background\0";
+const RESET = "\x1b[49m";
+// Only an empty parameter, zero or 49 can end the color. Let the SGR parser distinguish them from color operands.
+const MAY_RESET = /\x1b\[(?:[\d:]*;)*0*(?:49)?[:;m]/;
 const imageLine = (line: string) => /\x1b_G|\x1b\]1337;File=/.test(line);
 
 /** 38/48/58;5;n and 38/48/58;2;[space;]r;g;b with semicolons consume their operands; only a complete 48 sets the background. */
@@ -135,10 +138,18 @@ export function paintBackground(
 ): string {
   if (imageLine(line)) return line;
   const columns = tui.visibleWidth(line);
+  const code = surface?.code;
+  // Pi pads but does not clip. A row that fits only needs repair if its background ended early.
+  if (columns === width && code && line.startsWith(code) && line.endsWith(RESET)) {
+    const inside = line.slice(code.length, -RESET.length);
+    if (!MAY_RESET.test(inside)) return line;
+    const fixed = restoreBackground(inside, code);
+    return fixed === inside ? line : code + fixed + RESET;
+  }
   const clipped = columns > width ? tui.truncateToWidth(line, Math.max(0, width), "") : line;
   const used = clipped === line ? columns : tui.visibleWidth(clipped);
   const padded = clipped + " ".repeat(Math.max(0, width - used));
-  return background(surface?.code ? restoreBackground(padded, surface.code) : padded);
+  return background(code ? restoreBackground(padded, code) : padded);
 }
 
 export function paintRows(
@@ -149,10 +160,14 @@ export function paintRows(
   surface = sampleBackground(background),
 ): readonly string[] {
   if (!background || !surface?.code || !lines.length) return lines;
-  const images = lines.some(imageLine);
-  return lines.map((line) =>
-    images && (line === "" || imageLine(line)) ? line : paintBackground(tui, line, width, background, surface),
-  );
+  const reservations = lines.includes("") && lines.some(imageLine);
+  let painted: string[] | undefined;
+  for (const [index, line] of lines.entries()) {
+    if (reservations && !line) continue;
+    const row = paintBackground(tui, line, width, background, surface);
+    if (row !== line) (painted ??= lines.slice())[index] = row;
+  }
+  return painted ?? lines;
 }
 
 interface Painted {

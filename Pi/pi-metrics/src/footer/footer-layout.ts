@@ -1,11 +1,16 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { clean } from "../format.ts";
+import { cellWidth, shorten } from "../kit/layout/cells.ts";
+import { Line, type Act } from "../kit/layout/line.ts";
+import { pack } from "../kit/layout/pack.ts";
 import type { FooterState } from "./footer-state.ts";
 import {
   agentChip,
+  BILLING,
+  note,
+  costOf,
   contextRisk,
   contextShare,
   modelName,
@@ -18,13 +23,21 @@ import {
   type Status,
 } from "./footer-values.ts";
 
-export interface FooterLayout {
-  readonly lines: string[];
-  readonly button: { readonly start: number; readonly end: number };
+interface Part {
+  readonly text: string;
+  readonly rank: number;
+  readonly size: number;
 }
 
-const GAP = 3;
-/** Below this share of a full context, a folded footer has more urgent things to show. */
+interface Controls {
+  readonly more: Act;
+  readonly toggle: Act;
+}
+
+const part = (text: string, rank = 0): Part => ({ text, rank, size: cellWidth(text) });
+
+/** Space for Pi's input, chat and other extensions comes before the two extra rows, also on a phone held sideways. */
+const SHORT = 20;
 const HIGH_RISK = 70;
 
 function shortPath(cwd: string): string {
@@ -33,116 +46,141 @@ function shortPath(cwd: string): string {
   return isAbsolute(path) || path === ".." || path.startsWith(`..${sep}`) ? cwd : `~${sep}${path}`;
 }
 
-/** As many groups as fit, the first always, and how many are missing. They never wrap: the footer keeps its height. */
-function fit(groups: readonly string[], width: number, theme: Theme): string {
-  const [first] = groups;
-  if (width <= 0 || first === undefined) return "";
-  const widths = groups.map(visibleWidth);
-  const rest = (missing: number): string => (missing ? `  … +${missing}` : "");
-  const all = widths.reduce((sum, size) => sum + size, GAP * (groups.length - 1));
-  if (all <= width) return groups.join(" ".repeat(GAP));
-
-  const note = rest(groups.length - 1);
-  let used = widths[0] ?? 0;
-  if (used + note.length > width) {
-    const room = width - note.length;
-    return room < 4 ? truncateToWidth(first, width, "…") : truncateToWidth(first, room, "…") + theme.fg("dim", note);
-  }
-  const shown = [first];
-  for (const [index, group] of groups.entries()) {
-    if (index === 0) continue;
-    const next = used + GAP + (widths[index] ?? 0);
-    if (next + rest(groups.length - shown.length - 1).length > width) continue;
-    shown.push(group);
-    used = next;
-  }
-  return shown.join(" ".repeat(GAP)) + theme.fg("dim", rest(groups.length - shown.length));
-}
-
-/** The end of the path tells more than its beginning. */
-function clipPath(path: string, width: number): string {
-  const size = visibleWidth(path);
-  if (size <= width) return path;
-  return width < 2 ? "…" : `…${sliceByColumn(path, size - width + 1, width - 1, true)}`;
-}
-
-/** The folder, with the Git branch and the name of the session as far as they fit. */
-function location({ cwd, branch, name }: FooterState, theme: Theme, width: number): string {
-  if (width <= 0) return "";
-  const path = clipPath(clean(shortPath(cwd)), width);
-  let text = theme.fg("accent", theme.bold(path));
-  for (const detail of [branch ? `⎇ ${clean(branch)}` : "", clean(name ?? "")]) {
-    if (!detail) continue;
-    if (visibleWidth(text) + GAP + visibleWidth(detail) > width) break;
-    text += theme.fg("dim", " · ") + theme.fg("muted", detail);
-  }
-  return text;
-}
-
-/** The location on the left and the model on the right, which gives way when it is long. */
-function openHeader(state: FooterState, theme: Theme, width: number): string {
-  const model = theme.fg("muted", modelName(state));
-  const size = visibleWidth(model);
-  const reserved = Math.min(24, Math.floor(width * 0.3));
-  if (!size || size > width - reserved - GAP) return location(state, theme, width);
-  const left = location(state, theme, width - size - GAP);
-  return left + " ".repeat(Math.max(GAP, width - visibleWidth(left) - size)) + model;
-}
-
-const statusText = (theme: Theme, { text, warning }: Status): string => theme.fg(warning ? "warning" : "muted", text);
-
-function foldedLine(state: FooterState, theme: Theme, active: readonly Status[], width: number): string {
-  const { ttft, rate, qualifier, failure } = performance(state);
-  const risk = contextRisk(state);
-  const context = theme.fg(riskColor(risk), `◫ CTX ${contextShare(state, 0)}`);
-  const speed = `${theme.fg("success", "TPS")} ${theme.bold(rate === null ? "—" : rate.toFixed(1))}${qualifier}${failure}`;
-  const groups = [
-    `${theme.fg("muted", "TTFT")} ${theme.bold(ttft)}  ${speed}`,
-    ...(risk >= HIGH_RISK ? [context] : []),
-    ...active.map((status) => statusText(theme, status)),
-    ...(state.run?.state === "running" ? [theme.fg("accent", "active")] : []),
-    ...agentChip(state, theme),
-    ...(risk >= HIGH_RISK ? [] : [context]),
-    theme.fg("muted", modelName(state)),
-    location(state, theme, width),
+function location({ cwd, branch, name }: FooterState, theme: Theme): Part[] {
+  return [
+    part(theme.fg("accent", theme.bold(clean(shortPath(cwd)))), 5),
+    ...(branch ? [part(theme.fg("muted", "⎇ " + clean(branch)), 6)] : []),
+    ...(name ? [part(theme.fg("text", clean(name)), 7)] : []),
   ];
-  return fit(groups, width, theme);
 }
 
-function usageLine(state: FooterState, theme: Theme, active: readonly Status[], width: number): string {
-  const chips = usageChips(state, theme);
-  if (!active.length) return fit(chips, width, theme);
-  const texts = active.map((status) => statusText(theme, status));
-  const wanted = active.reduce((sum, { text }) => sum + visibleWidth(text), GAP * (active.length - 1));
-  const statusWidth = Math.min(Math.floor(width * 0.45), Math.max(24, wanted));
-  const usageWidth = Math.max(0, width - statusWidth - GAP);
-  if (usageWidth < 4) return fit(texts, width, theme);
-  const usage = fit(chips, usageWidth, theme);
-  const pad = " ".repeat(Math.max(0, usageWidth - visibleWidth(usage)));
-  return usage + pad + theme.fg("dim", " │ ") + fit(texts, statusWidth, theme);
+/** Whole figures only. One More button in the first row opens the rest of all three. */
+function row(parts: readonly Part[], width: number, gap = 2) {
+  const fit = parts.filter(({ size }) => size <= width);
+  const { rows } = pack(fit, width + gap, { width: ({ size }) => size + gap, more: () => 0 });
+  const shown = rows[0] ?? [];
+  return { line: new Line(shown.map(({ text }) => text).join(" ".repeat(gap))), hidden: parts.length - shown.length };
 }
 
-function buttonLabel(collapsed: boolean, width: number): string {
-  const arrow = collapsed ? "▸" : "▾";
-  if (width >= 72) return `[${arrow} ${collapsed ? "Expand" : "Collapse"}]`;
-  return width >= 3 ? `[${arrow}]` : arrow;
+function model(state: FooterState, theme: Theme, room: number): Part {
+  const whole = modelName(state);
+  const paid = state.billing ? BILLING[state.billing] : "";
+  const brief = shorten(clean(state.model), Math.max(0, room - paid.length)) + paid;
+  return part(theme.fg("muted", cellWidth(whole) <= room ? whole : brief), 3);
 }
 
-export function layoutFooter(state: FooterState, theme: Theme, columns: number): FooterLayout {
-  const width = Math.max(0, Math.floor(columns));
-  if (!width) return { lines: [], button: { start: 0, end: 0 } };
-  const active = statuses(state).filter(({ idle }) => !idle);
-  const label = buttonLabel(state.collapsed, width);
-  const start = Math.max(0, width - visibleWidth(label));
-  const room = Math.max(0, start - 2);
-  const header = state.collapsed ? foldedLine(state, theme, active, room) : openHeader(state, theme, room);
-  const pad = " ".repeat(Math.max(0, start - visibleWidth(header)));
-  const lines = [header + pad + theme.fg("accent", theme.bold(label))];
-  if (!state.collapsed) {
-    lines.push(fit([...performanceChips(state, theme), ...tokenChips(state, theme)], width, theme));
-    lines.push(usageLine(state, theme, active, width));
+function notices(active: readonly Status[], theme: Theme, room: number): Part[] {
+  return active.map(({ text, warning }) =>
+    part(theme.fg(warning ? "warning" : "muted", warning ? shorten(text, room) : text), warning ? 1 : 3),
+  );
+}
+
+function timing(state: FooterState, theme: Theme, width: number, folded: boolean): Part[] {
+  const measured = performance(state);
+  const { ttft, rate, qualifier, failure } = measured;
+  const speed = rate === null ? "—" : rate.toFixed(1);
+  if (!folded) {
+    const chips = performanceChips(state, theme, measured);
+    if (cellWidth(chips.slice(0, 2).join("  ")) <= width) return chips.map((text, i) => part(text, i < 2 ? 0 : 2));
   }
-  // Pi ends, and writes the lines into a crash log, when one is a single column too wide.
-  const safe = lines.map((line) => (visibleWidth(line) > width ? truncateToWidth(line, width, "…") : line));
-  return { lines: safe, button: { start, end: width } };
+  const time = theme.fg("muted", "TTFT") + " " + theme.bold(ttft) + note(failure);
+  const perSecond = theme.fg("success", "TPS") + " " + theme.bold(speed) + note(qualifier);
+  if (cellWidth(time + (folded ? " " : "  ") + perSecond) <= width) return [part(time), part(perSecond)];
+  const mark = failure ? theme.fg("error", "!") : "";
+  const size = cellWidth(mark + ttft + " " + speed) + 2;
+  const last = qualifier === "last" ? (size + 5 <= width ? " last" : "*") : "";
+  return [
+    part(mark + theme.fg("accent", "◷") + theme.bold(ttft.replace("… ", "…"))),
+    part(theme.fg("success", "↯") + theme.bold(speed) + last),
+  ];
+}
+
+function folded(state: FooterState, theme: Theme, active: readonly Status[], width: number) {
+  const problem = active.find(({ warning }) => warning);
+  const risk = contextRisk(state);
+  const color = riskColor(risk);
+  const ctx = contextShare(state, 0);
+  const urgent = risk >= HIGH_RISK;
+  const reserve = problem ? 2 : 0;
+  const label = width >= 42 ? "◫ CTX " : "◫";
+  const context = part(theme.fg(color, label + ctx));
+  const cost = part(theme.fg("text", costOf(state)), 2);
+  const room = width - context.size - reserve - 1;
+  const hasPlan = state.totals.equivalentCost || state.agentTotals.equivalentCost;
+  // Two prices are worth the labels of the times, where they fit without them.
+  const brief = hasPlan ? timing(state, theme, room - cost.size - 1, true) : [];
+  const fits = hasPlan && brief.reduce((sum, { size }) => sum + size + 1, cost.size) <= room;
+  const times = fits ? brief : timing(state, theme, room, true);
+  const spare = width - context.size - times.reduce((n, t) => n + t.size + 1, 0) - 1;
+  const warning = problem ? [part(theme.fg("warning", spare >= cellWidth(problem.text) ? problem.text : "!"))] : [];
+  const chips = [
+    ...warning,
+    ...(urgent ? [context] : []),
+    ...times.map((item) => ({ ...item, rank: 1 })),
+    ...(!urgent ? [context] : []),
+    ...notices(active.slice(problem ? 1 : 0), theme, width),
+    ...agentChip(state, theme).map((text) => part(text, 4)),
+    cost,
+    { ...model(state, theme, width), rank: 4 },
+    ...location(state, theme),
+  ];
+  return row(chips, width, 1);
+}
+
+function expanded(state: FooterState, theme: Theme, active: readonly Status[], width: number, top: number) {
+  const head = row([...location(state, theme), model(state, theme, top)], top);
+  const speed = row(
+    [...timing(state, theme, width, false), ...tokenChips(state, theme).map((text) => part(text, 3))],
+    width,
+  );
+  const [ctx, cost, ...rest] = usageChips(state, theme);
+  const compact = theme.fg(riskColor(contextRisk(state)), `◫ CTX ${contextShare(state, 0)}`);
+  const required = [cost, ...active.filter((a) => a.warning).map((a) => a.text)].join("  ");
+  const context = ctx && cellWidth(ctx + "  " + required) <= width ? ctx : compact;
+  const usage = row(
+    [
+      part(context),
+      ...(cost ? [part(cost, 2)] : []),
+      ...rest.map((text) => part(text, 4)),
+      ...notices(active, theme, width - cellWidth(context) - 2),
+    ],
+    width,
+  );
+  return { line: head.line, hidden: head.hidden + speed.hidden + usage.hidden, below: [speed.line, usage.line] };
+}
+
+export function layoutFooter(
+  state: FooterState,
+  theme: Theme,
+  columns: number,
+  rows: number,
+  controls: Controls,
+): Line[] {
+  const width = Math.max(0, Math.floor(columns));
+  if (!width) return [];
+  const low = rows < SHORT;
+  const single = state.collapsed || low;
+  const arrow = state.collapsed ? "▸" : "▾";
+  const toggle = low
+    ? ""
+    : width >= 72
+      ? `[${arrow} ${state.collapsed ? "Expand" : "Collapse"}]`
+      : width >= 3
+        ? `[${arrow}]`
+        : arrow;
+  const room = width - cellWidth(toggle);
+  const active = statuses(state).filter(({ idle }) => !idle);
+  const count = room >= 44;
+  const reserve = count ? 7 + String(active.length + 16).length : 6;
+  const top = Math.max(0, room - reserve);
+  const packed = single
+    ? { ...folded(state, theme, active, top), below: [] }
+    : expanded(state, theme, active, width, top);
+  const { line, hidden } = packed;
+  const label = count && hidden ? `More ${hidden}` : "More";
+  const more = room >= label.length + 2 ? ` ${label} ` : "";
+  line.add(" ".repeat(Math.max(0, room - line.width - more.length)));
+  if (more) line.add(theme.fg("accent", theme.bold(more)), controls.more);
+  if (toggle) line.add(theme.fg("accent", theme.bold(toggle)), controls.toggle);
+  return [line, ...packed.below];
 }

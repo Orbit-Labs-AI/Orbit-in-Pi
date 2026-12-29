@@ -1,58 +1,58 @@
+/* A finger hits what is this large. A cell of a terminal is about 9 by 18 px, so no cell lies on two buttons. */
+:root { --tap: 44px; }
 html, body { height: 100%; }
 body { display: flex; flex-direction: column; margin: 0; background: var(--desk); color: var(--fg); font: 14px/1.4 var(--sans); }
 
-/* One row at every width: below 680 px the search takes the place of the other controls while it is open. */
-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 5px 10px; background: var(--bar); border-bottom: 1px solid var(--line); }
-.group { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.group[hidden] { display: none; }
+header { display: flex; align-items: center; justify-content: space-between; min-height: var(--tap); padding: 0 4px; overflow: hidden; background: var(--bar); border-bottom: 1px solid var(--line); }
+header > * { flex-shrink: 0; }
+.group { display: flex; align-items: center; }
+[hidden] { display: none !important; }
 
-/* A terminal cell is about 8 by 17 px: with this size and gap no cell lies on two buttons. */
-button { min-width: 34px; height: 34px; padding: 0 8px; border: 0; border-radius: 7px; background: transparent; color: var(--fg); font: 500 16px/1 var(--sans); cursor: pointer; }
+button { min-width: var(--tap); height: var(--tap); padding: 0 8px; border: 0; background: transparent; color: var(--fg); font: 500 16px/1 var(--sans); cursor: pointer; }
 button:hover, button:focus-visible { background: var(--code); color: var(--accent); outline: none; }
-.scale { min-width: 60px; font-size: 13px; font-variant-numeric: tabular-nums; }
-input { height: 34px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--fg); font: 14px/1 var(--sans); padding: 0 9px; outline: none; }
+.scale { min-width: 56px; padding: 0 2px; font-size: 13px; font-variant-numeric: tabular-nums; }
+input:not([type=checkbox]) { height: var(--tap); border: 1px solid var(--line); border-radius: 7px; background: var(--paper); color: var(--fg); font: 16px/var(--tap) var(--sans); padding: 0 9px; outline: none; }
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
 input[aria-invalid="true"] { border-color: light-dark(#c94a4a, #e88); }
-.at { min-width: 42px; padding: 0 4px; text-align: center; font-variant-numeric: tabular-nums; }
+.at { min-width: var(--tap); padding: 0 4px; text-align: center; font-variant-numeric: tabular-nums; }
 .of, output { padding: 0 4px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 output { min-width: 34px; text-align: right; }
-.note { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.find { flex: 1 1 200px; justify-content: flex-end; min-width: 0; }
-.find input { flex: 1 1 100px; min-width: 84px; max-width: 260px; }
-.toggle, .done { display: none; }
-@media (max-width: 679px) {
-  .toggle { display: block; }
-  header:not([data-finding]) .find, header[data-finding] > :not(.find) { display: none; }
-  header[data-finding] .find input { max-width: none; }
-  header[data-finding] .done { display: block; }
-}
+.note { max-width: 24em; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.find { flex: 1 1 250px; justify-content: flex-end; min-width: 250px; }
+.find input { flex: 1; min-width: 84px; max-width: 260px; }
+.switch-source { order: -1; font-size: 14px; }
 
-.switch-source {font-size:13px; order:-1; padding-inline:4px;}
-.reader-alert {background:var(--math);color:var(--fg);padding:6px 12px;max-height:5.2em;overflow:auto;overflow-wrap:anywhere;border-bottom:1px solid var(--line);}
-@media(max-width:760px){header:has(.switch-source) .of {display:none;}}
-@media(max-width:460px){header:has(.switch-source) .group:not(.find) button:not(.scale){min-width:24px;}header:has(.switch-source) .at {max-width:48px;} header:has(.switch-source){gap:1px;padding-inline:1px;}}
-.index { position:absolute; top:48px; left:6px; z-index:50; max-height:75%; max-width:min(400px,96vw); overflow:auto; padding:4px; background:var(--paper); border:1px solid var(--line); box-shadow:var(--page-shadow); }
-.index button {display:block; width:100%; text-align:left; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
-@media (max-width: 520px) {
-  header { gap:3px; padding-inline:4px; }
-  header .note, header .of {display:none;}
-  header button {min-width:30px;padding-inline:5px;}
-  .scale {min-width:45px;}
-  .group {gap:1px;}
-  .at {max-width:70px;}
-}
+/* Without room for its field, the search takes the place of the other controls while it is open. */
+.toggle, .done { display: none; }
+[data-narrow] .toggle { display: block; }
+[data-narrow]:not([data-finding]) .find, [data-narrow][data-finding] > :not(.find) { display: none; }
+[data-narrow][data-finding] .find input { min-width: var(--tap); max-width: none; }
+[data-narrow][data-finding] .done { display: block; }
+[data-tight] .of { display: none; }
+
+.reader-alert { background: var(--math); color: var(--fg); padding: 6px 12px; max-height: 5.2em; overflow: auto; overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.index { position: absolute; top: calc(var(--tap) + 1px); left: 0; z-index: 50; max-height: 75%; max-width: min(400px, 100vw); overflow: auto; background: var(--paper); border: 1px solid var(--line); box-shadow: var(--page-shadow); }
+.index > button { display: block; width: 100%; text-align: left; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; height: auto; min-height: var(--tap); padding: 6px 14px; }
+.menu { left: auto; right: 0; min-width: 200px; }
+.menu .group { justify-content: space-between; }
+.menu .note { display: block; padding: 10px 14px; white-space: normal; }
 
 #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; }
 #stage > canvas { display: block; width: 100%; height: 100%; }
 .scroller { position: absolute; inset: 0; overflow: auto; }
 .layer { position: absolute; inset: 0; }
+.whole-value { display:flex; position:absolute; inset:auto 0 0; max-height:45%; border-top:1px solid var(--line); background:var(--bar); }
+.whole-value div { flex:1; overflow:auto; padding:6px 12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.whole-value button::before { content:"×"; }
+.whole-value b { display:block; color:var(--muted); font-size:13px; font-weight:500; }
 .waiting { visibility: hidden; }
 .sheet-data { z-index:10; background:var(--paper); }
 [tabindex]:focus { outline: none; }
 .pdfViewer { padding: 14px 0; }
 .pdfViewer .page { border: 0 !important; margin: 0 auto 14px !important; box-shadow: 0 0 0 1px var(--page-ring), var(--page-shadow); }
 
-.card { position: absolute; inset: 0; margin: auto; width: min(440px, calc(100% - 32px)); height: fit-content; padding: 26px 28px; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); text-align: center; }
+header:has(~ #stage > .card) { display: none; }
+.card { position: absolute; inset: 0; margin: auto; width: min(440px, calc(100% - 32px)); height: fit-content; max-height: 100%; overflow: auto; padding: min(26px, 5vh) min(28px, 5vw); border: 1px solid var(--line); border-radius: 14px; background: var(--paper); text-align: center; }
 .card h1 { margin: 0 0 6px; font-size: 16px; line-height: 1.4; overflow-wrap: anywhere; }
 .card p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 .card form { display: flex; gap: 8px; margin-top: 16px; }

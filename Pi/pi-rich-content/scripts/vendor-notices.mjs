@@ -72,6 +72,8 @@ const bundles = {
   "pdfjs-dist": mappedPackages("pdfjs-dist", pdf),
   xlcalc: [...xlcalc].sort().map((name) => name + "@" + version(name)),
   katex: ["katex@" + version("katex")],
+  "marked-footnote": ["marked-footnote@" + version("marked-footnote")],
+  "viewer-tui": [],
 };
 
 async function download(url) {
@@ -218,7 +220,7 @@ function katexNotices(ofl) {
 
 async function generate() {
   const github = "https://raw.githubusercontent.com/";
-  const [parser, lock, decoder, brotli, mpl, babel, jquery, fonts] = await Promise.all(
+  const [parser, lock, decoder, brotli, mpl, babel, jquery, fonts, footnote, tui] = await Promise.all(
     [
       github + "mermaid-js/mermaid/mermaid%40" + version("mermaid") + "/packages/parser/package.json",
       github + "mozilla/pdf.js/v" + version("pdfjs-dist") + "/package-lock.json",
@@ -228,6 +230,9 @@ async function generate() {
       github + "babel/babel/v7.28.4/packages/babel-helpers/LICENSE",
       github + "jquery/jquery/3.7.1/LICENSE.txt",
       github + "liberationfonts/liberation-fonts/2.1.5/LICENSE",
+      // This npm package omits the license. Use the gitHead of the release, not the default branch.
+      github + "bent10/marked-extensions/faab750f00af4788397948286fb8f7fe0c929a7e/license",
+      github + "earendil-works/pi/v" + version("viewer-tui") + "/LICENSE",
     ].map(download),
   );
   assert.ok(bundles.mermaid.includes("@mermaid-js/parser@" + JSON.parse(parser).version));
@@ -246,6 +251,11 @@ async function generate() {
       .join("\n"),
     katex: katexNotices(ofl),
     hyparquet: snappyNotice(),
+    "marked-footnote": section("marked-footnote@1.4.0", footnote),
+    "viewer-tui": section(
+      "viewer-tui@" + version("viewer-tui"),
+      `@earendil-works/pi-tui, https://github.com/earendil-works/pi/tree/v${version("viewer-tui")}/packages/tui\n\n${tui}`,
+    ),
   };
   for (const [name, text] of Object.entries(made)) {
     mkdirSync(join(root, "vendor", name), { recursive: true });
@@ -257,7 +267,7 @@ export function checkNotices(folder = root) {
   const { vendor, bundle } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).orbit;
   for (const [name, files] of Object.entries({ ...vendor, ...bundle })) {
     const notices = readdirSync(join(root, "node_modules", name)).filter((file) => licenseFile.test(file));
-    assert.ok(notices.length, "Missing license for " + name);
+    assert.ok(notices.length || bundles[name], "Missing license for " + name);
     for (const file of notices) {
       if (file === "THIRD_PARTY_NOTICES" && bundles[name]) continue;
       assert.ok(files.includes(file), "Missing from vendored files: " + name + "/" + file);

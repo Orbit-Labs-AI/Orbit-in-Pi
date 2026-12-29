@@ -1,180 +1,319 @@
+import { Line } from "../kit/layout/line.ts";
+import { List } from "../kit/layout/list.ts";
+import type { Look } from "../kit/layout/look.ts";
+import { titleRow, type Panel } from "../kit/layout/panel.ts";
+import type { Action, View } from "../kit/layout/view.ts";
 import { applyDashboardDelta, type DashboardDelta, type WindowTrim } from "../protocol/delta.ts";
 import type { DashboardSnapshot } from "../protocol/snapshot.ts";
 import { Agents } from "./agents.ts";
-import { padCells } from "./cells.ts";
-import { footer, help, tabBar, title, waitingLines } from "./chrome.ts";
 import { Codemode } from "./codemode.ts";
+import type { Colors } from "./colors.ts";
 import { Context } from "./context.ts";
-import type { DashboardHost, DashboardLook, DashboardPointer, Tab } from "./contract.ts";
+import type { DashboardHost, Surroundings, Tab } from "./contract.ts";
 import { Inspector } from "./inspector.ts";
 import { Overview } from "./overview.ts";
-import { createPalette, type Palette } from "./palette.ts";
-import { Line, type Row } from "./rows.ts";
-import { groupWidth, Groups, WIDEST } from "./sheet.ts";
+import { helpView, sessionRow, tabRows } from "./tabs.ts";
 import { Trajectory } from "./trajectory.ts";
 
-export type { DashboardHost, DashboardLook, DashboardPointer } from "./contract.ts";
+export type { DashboardHost } from "./contract.ts";
 
-const shortcuts = new Map([
-  ["h", "left"],
-  ["j", "down"],
-  ["k", "up"],
-  ["l", "right"],
-  ["g", "home"],
-  ["G", "end"],
-  ["ctrl+u", "pageUp"],
-  ["ctrl+d", "pageDown"],
-  ["backspace", "escape"],
-  [" ", "space"],
+/** From this height on, what belongs to the selected item stands below the tab, which has this part of the rows or more. */
+const HIGH = 26;
+const UPPER = 0.45;
+
+const ALIASES: Readonly<Record<string, string>> = {
+  h: "left",
+  j: "down",
+  k: "up",
+  l: "right",
+  g: "home",
+  G: "end",
+  "ctrl+u": "pageUp",
+  "ctrl+d": "pageDown",
+  backspace: "escape",
+};
+
+/** Keys that belong to what is open, whatever they do in the tab below it. */
+const MOVES: ReadonlySet<string> = new Set([
+  "enter",
+  "escape",
+  "space",
+  "up",
+  "down",
+  "left",
+  "right",
+  "home",
+  "end",
+  "pageUp",
+  "pageDown",
 ]);
 
-/** Free columns at both sides, so that nothing sticks to the edge of the pane. */
-const MARGIN = 1;
-/** From this height on there is a blank row above and below what a tab shows. */
-const AIRY = 20;
+type Screen = Pick<Panel, "open" | "back" | "close" | "redraw" | "view">;
 
-const indented = (row: Row): Row => (typeof row === "string" ? " ".repeat(MARGIN) + row : row.indent(MARGIN));
+const filled = (lines: readonly Line[], rows: number): Line[] =>
+  Array.from({ length: rows }, (_, row) => lines[row] ?? new Line());
 
-export class DashboardView {
+/** A view under a title of its own, for a place that is not the whole screen. */
+function framed(view: View, width: number, rows: number, look: Look, open?: () => void): Line[] {
+  const lines = view.draw(width, Math.max(1, rows - 1), look);
+  const all = [titleRow(view.title, view.place, width, look, !open), ...lines];
+  return open ? all.map((line) => new Line("", open).add(line).add(" ".repeat(Math.max(0, width - line.width)))) : all;
+}
+
+/**
+ * The dashboard on the screen of a panel, in a pane of its own as well as over Pi. What is opened from a tab stands
+ * beside it or below it where there is room for both, and takes its place where there is not; that is decided anew for
+ * every frame, so a turned phone or a dragged pane changes the layout and nothing else.
+ */
+export class DashboardView implements View {
+  readonly title = "Pi Metrics";
+  readonly place = "";
+  readonly #screen: Screen;
   readonly #host: DashboardHost;
-  readonly #tabs: readonly Tab[];
-  readonly #truecolor: boolean;
+  readonly #colors: Colors;
+  readonly #tabs: readonly [Tab, ...Tab[]];
+  readonly #opened = new WeakMap<View, Opened>();
   #active: Tab;
-  #hostTheme: DashboardLook["theme"];
-  #theme: DashboardLook["theme"];
-  #palette: Palette;
-  #all = true;
-  #help = false;
   #snapshot: DashboardSnapshot | null = null;
-  #columns = 80;
-  #screen: Row[] = [];
 
-  constructor(host: DashboardHost, look: DashboardLook) {
+  constructor(screen: Screen, host: DashboardHost, colors: Colors) {
+    this.#screen = screen;
     this.#host = host;
-    this.#truecolor = look.truecolor;
-    this.#hostTheme = look.theme;
-    this.#theme = look.theme;
-    this.#palette = createPalette(this.#theme, this.#truecolor);
-    const inspector = new Inspector(host);
-    const read = (blockId: string) => {
-      this.#active = inspector;
-      inspector.readContext(blockId);
+    this.#colors = colors;
+    const around: Surroundings = {
+      look: colors,
+      open: (view, above) => this.#open(view, above),
+      back: () => screen.back(),
+      redraw: () => screen.redraw(),
+      ask: (question, receive) => host.ask(question, receive),
+      refresh: () => host.refresh(),
     };
-    const tabs = [
+    this.#tabs = [
       new Overview(),
-      new Agents(host),
-      new Context(read),
-      inspector,
-      new Trajectory(host),
-      new Codemode(host),
-    ] as const;
-    this.#tabs = tabs;
-    this.#active = tabs[0];
+      new Agents(around),
+      new Context(around),
+      new Inspector(around),
+      new Trajectory(around),
+      new Codemode(around),
+    ];
+    this.#active = this.#tabs[0];
   }
 
-  // Repeated reports on a redraw must not undo a manual switch with t.
-  appearance(theme: DashboardLook["theme"]): void {
-    if (theme === this.#hostTheme) return;
-    this.#hostTheme = theme;
-    this.#useTheme(theme);
+  get typing(): boolean {
+    return this.#active.typing ?? false;
   }
 
-  #useTheme(theme: DashboardLook["theme"]) {
-    if (theme === this.#theme) return;
-    this.#theme = theme;
-    this.#palette = createPalette(theme, this.#truecolor);
+  get actions(): readonly Action[] {
+    if (this.typing) return this.#active.actions;
+    const { shown } = this.#colors;
+    return [
+      ...(this.#snapshot ? this.#active.actions : []),
+      { key: "?", label: "help", rank: 6, run: () => this.steer("?") },
+      { key: "t", label: shown === "dark" ? "light" : "dark", rank: 7, run: () => this.steer("t") },
+      { key: "r", label: "refresh", rank: 7, run: () => this.steer("r") },
+    ];
   }
 
-  receive(delta: DashboardDelta): void {
+  /** A tick has nothing to repaint on a tab without a clock. */
+  receive(delta: DashboardDelta): boolean {
+    const before = this.#snapshot;
     let trim: WindowTrim | undefined;
     const snapshot = applyDashboardDelta(this.#snapshot, delta, (_next, removed) => {
       trim = removed;
     });
-    if (!snapshot) return;
+    if (!snapshot) return false;
     this.#snapshot = snapshot;
-    for (const tab of this.#tabs) tab.receive?.({ snapshot, delta, trim });
+    this.#colors.follow(snapshot.session.appearance);
+    for (const tab of this.#tabs) tab.receive({ snapshot, delta, trim });
+    return (
+      delta.type !== "live_tick" ||
+      before?.session.status !== snapshot.session.status ||
+      this.#active instanceof Overview ||
+      (this.#active instanceof Codemode && !!delta.codemodeLive)
+    );
+  }
+
+  bar(width: number, rows: number, look: Look): Line[] {
+    if (this.#host.appearance) this.#colors.follow(this.#host.appearance());
+    const signed = rows === 1;
+    const bar = {
+      tabs: this.#tabs,
+      active: this.#active,
+      snapshot: this.#snapshot,
+      signed,
+      select: (tab: Tab) => this.#select(tab),
+      more: () => this.#menu(),
+    };
+    if (signed) return tabRows(bar, width, 1, look);
+    return [sessionRow(this.#snapshot, width, look), ...tabRows(bar, width, rows - 1, look)];
+  }
+
+  draw(width: number, rows: number, look: Look): Line[] {
+    return this.lay(width, rows, look);
+  }
+
+  press(key: string, text = ""): boolean {
+    const active = this.#active;
+    if (active.typing) return active.press(key, text);
+    const name = ALIASES[key] ?? key;
+    return this.steer(name) || (this.#snapshot !== null && active.press(name, text));
+  }
+
+  scroll(rows: number): void {
+    if (this.#snapshot) this.#active.scroll(rows);
+  }
+
+  /** The keys that do the same everywhere. */
+  steer(key: string): boolean {
+    const tabs = this.#tabs;
+    const step = key === "tab" ? 1 : key === "shift+tab" ? tabs.length - 1 : 0;
+    const at = step ? (tabs.indexOf(this.#active) + step) % tabs.length : Number(key) - 1;
+    const tab = step || /^\d$/.test(key) ? tabs[at] : undefined;
+    if (tab) this.#select(tab);
+    else if (key === "?") {
+      const current = this.#screen.view;
+      if (current instanceof Opened && current.isAlone) this.#screen.back();
+      else this.#open(helpView(tabs.length), current, true);
+    } else if (key === "t") this.#colors.toggle();
+    else if (key === "r") this.#host.refresh();
+    else if (key === "q" || key === "ctrl+c") this.#screen.close();
+    else return false;
+    return true;
+  }
+
+  /** An action of the tab from within what was opened there, which is closed first. */
+  act(key: string): boolean {
+    const action = MOVES.has(key) ? undefined : this.#active.actions.find((one) => one.key === key);
+    if (!action) return false;
+    this.#select(this.#active);
+    action.run();
+    return true;
+  }
+
+  isBeside(width: number): boolean {
+    return width >= this.#active.beside;
+  }
+
+  /** The tab, with what was opened from it or belongs to its selected item. */
+  lay(width: number, rows: number, look: Look, opened?: Opened): Line[] {
+    const tab = this.#active;
+    if (!this.#snapshot) return filled(waiting(look), rows);
+    const beside = this.isBeside(width);
+    const preview = !opened && (beside || rows >= HIGH) ? tab.preview?.() : undefined;
+    const view = opened?.view ?? preview?.view;
+    if (!view) return filled(tab.draw(width, rows, look), rows);
+    const open = preview && (() => preview.open());
+    if (!opened?.isAlone && beside) {
+      const left = (width - 3) >> 1;
+      const main = filled(tab.draw(left, rows, look), rows);
+      const other = filled(framed(view, width - left - 3, rows, look, open), rows);
+      const between = ` ${look.fg("borderMuted", "│")} `;
+      return main.map((line, row) =>
+        new Line()
+          .add(line.add(" ".repeat(Math.max(0, left - line.width))))
+          .add(between)
+          .add(other[row] ?? ""),
+      );
+    }
+    if (!opened?.isAlone && rows >= HIGH) {
+      const most = Math.floor(rows * UPPER);
+      const upper = tab.draw(width, most, look);
+      const lower = framed(view, width, rows - upper.length - 1, look, open);
+      const spare = rows - upper.length - 1 - lower.length;
+      const main = spare > 0 && upper.length === most ? tab.draw(width, most + spare, look) : upper;
+      return filled([...main, new Line(), ...lower], rows);
+    }
+    if (!opened) return filled(tab.draw(width, rows, look), rows);
+    return filled(opened.isTitled ? view.draw(width, rows, look) : framed(view, width, rows, look), rows);
+  }
+
+  back(): void {
+    this.#screen.back();
   }
 
   #select(tab: Tab): void {
+    while (this.#screen.view && this.#screen.view !== this) this.#screen.back();
     this.#active = tab;
-    if (this.#snapshot) tab.enter?.();
   }
 
-  #scope(): void {
-    this.#all = !this.#all;
+  #open(view: View, above: View = this, isAlone = false): void {
+    const opened = new Opened(this, view, isAlone);
+    this.#opened.set(view, opened);
+    this.#screen.open(opened, this.#opened.get(above) ?? above);
   }
 
-  press(key: string): void {
-    if (!key) return;
-    if (key === "ctrl+c") return this.#host.close();
-    if (this.#active.capture?.(key)) return;
-    if (this.#help) {
-      if (key === "escape" || key === "?" || key === "q") this.#help = false;
-      return;
-    }
-    switch (key) {
-      case "q":
-        return this.#host.close();
-      case "r":
-        return this.#host.refresh();
-      case "?":
-        this.#help = true;
-        return;
-      case "t":
-        return this.#useTheme(this.#theme === "dark" ? "light" : "dark");
-      case "a":
-        return this.#scope();
-      case "tab":
-      case "shift+tab": {
-        const count = this.#tabs.length;
-        const next = this.#tabs[(this.#tabs.indexOf(this.#active) + (key === "tab" ? 1 : count - 1)) % count];
-        if (next) this.#select(next);
-        return;
-      }
-    }
-    const target = /^[1-9]$/.test(key) ? this.#tabs[Number(key) - 1] : undefined;
-    if (target) this.#select(target);
-    else if (this.#snapshot) this.#active.press(shortcuts.get(key) ?? key, this.#inner(this.#columns));
-  }
-
-  point({ kind, column, row }: DashboardPointer): void {
-    if (kind !== "click") return this.press(kind === "wheelUp" ? "up" : "down");
-    const line = this.#screen[row];
-    if (column >= 0 && column < this.#columns && line instanceof Line) line.click(column);
-  }
-
-  #inner(columns: number): number {
-    return Math.min(columns - 2 * MARGIN, WIDEST);
-  }
-
-  render(columns: number, rows: number): string[] {
-    // A Rex split can briefly shrink below the minimum that the charts can lay out.
-    this.#columns = Math.max(0, Math.floor(columns));
-    const visible = Math.max(0, Math.floor(rows));
-    const cols = Math.max(20, this.#columns);
-    const height = Math.max(8, visible);
-    const snap = this.#snapshot;
-    const p = this.#palette;
-    const active = this.#active;
-    const inner = this.#inner(cols);
-    const blank = height < AIRY ? [] : [""];
-    const scope = active.scoped && { all: this.#all, toggle: () => this.#scope() };
-    const top: Row[] = [
-      indented(title(snap, p, inner, scope)),
-      tabBar(this.#tabs, active, snap, p, cols, (tab) => this.#select(tab)),
-      ...blank,
-    ];
-    const bodyRows = height - top.length - blank.length - 1;
-    const body = this.#help
-      ? new Groups().draw(help(this.#tabs, groupWidth(inner), p), inner, bodyRows, p)
-      : snap
-        ? active.draw({ snap, cols: inner, p, bodyRows, includeAllAgents: this.#all })
-        : waitingLines(p);
-    const screen = [...top];
-    for (let i = 0; i < bodyRows; i++) screen.push(indented(body[i] ?? ""));
-    screen.push(...blank, indented(footer(active, p, inner, this.#tabs.length)));
-    screen.length = visible;
-    this.#screen = screen;
-    return screen.map((line) => padCells(typeof line === "string" ? line : line.text, this.#columns));
+  #menu(): void {
+    const tabs = this.#tabs;
+    const badge = (tab: Tab): string => (this.#snapshot && tab.badge?.(this.#snapshot)) || "";
+    const list = new List<Tab>(this.#screen, {
+      title: "Tabs",
+      items: () => tabs,
+      id: ({ label }) => label,
+      columns: [{ head: "", min: 10, cell: (tab) => tab.label + badge(tab) }],
+      note: ({ about }) => about,
+      empty: "",
+      choose: { label: "go there", run: (tab) => this.#select(tab) },
+    });
+    list.select(this.#active.label);
+    this.#screen.open(list);
   }
 }
+
+/** What was opened from a tab. The keys of the dashboard go on working in it. */
+class Opened implements View {
+  readonly isAlone: boolean;
+  /** Whether the panel shows its title, so that it needs none here. */
+  isTitled = false;
+  readonly view: View;
+  readonly #dashboard: DashboardView;
+
+  constructor(dashboard: DashboardView, view: View, isAlone: boolean) {
+    this.#dashboard = dashboard;
+    this.view = view;
+    this.isAlone = isAlone;
+  }
+
+  get title(): string {
+    return this.view.title;
+  }
+
+  get place(): string {
+    return this.view.place;
+  }
+
+  get actions(): readonly Action[] {
+    return this.view.actions;
+  }
+
+  get typing(): boolean {
+    return this.view.typing ?? false;
+  }
+
+  bar(width: number, rows: number, look: Look): Line[] | undefined {
+    this.isTitled = rows === 1 && (this.isAlone || !this.#dashboard.isBeside(width));
+    return this.isTitled ? undefined : this.#dashboard.bar(width, rows, look);
+  }
+
+  draw(width: number, rows: number, look: Look): readonly Line[] {
+    return this.#dashboard.lay(width, rows, look, this);
+  }
+
+  press(key: string, text = ""): boolean {
+    if (this.typing) return this.view.press(key, text);
+    const name = ALIASES[key] ?? key;
+    if (this.view.press(name, text) || this.#dashboard.steer(name) || this.#dashboard.act(name)) return true;
+    if (key !== "backspace") return false;
+    this.#dashboard.back();
+    return true;
+  }
+
+  scroll(rows: number): void {
+    this.view.scroll(rows);
+  }
+
+  dispose(): void {
+    this.view.dispose?.();
+  }
+}
+
+const waiting = (look: Look): Line[] => [new Line(`  ${look.fg("accent", "Connecting to the session…")}`)];

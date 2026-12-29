@@ -1,117 +1,277 @@
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { SwarmObservations } from "../../src/metrics/swarm-observations.ts";
+import { addressees } from "../../src/swarm/mentions.ts";
 import { SwarmReader } from "../../src/swarm/reader.ts";
 import { SwarmWatch } from "../../src/swarm/watch.ts";
 import { TelemetryReader } from "../../src/telemetry/reader.ts";
-import { AgyData, answer } from "../support/agy-data.mjs";
+import {
+  AgyData,
+  answer,
+  callOf,
+  CANCELED,
+  GENERATING,
+  mail,
+  modelError,
+  ownTool,
+  RUNNING,
+  speaks,
+} from "../support/agy-data.mjs";
 
-const COORDINATOR = { conversation_id: "coord", role: "Coordinator", phase: "RUNNING" };
+const SLEEPS = { phase: "RUNNING", wake_mode: "mentions" };
+const worker = (conversation_id, extra = {}) => ({ conversation_id, role: "worker", phase: "RUNNING", ...extra });
 
 /** A Swarm in AGY's data folder. */
 function swarm(t, members = {}, title = "Plan review") {
   const dir = tempDir(t);
-  const folder = join(dir, "brain", "coord", ".system_generated", "swarm");
-  mkdirSync(folder, { recursive: true });
-  const [roster, board] = [join(folder, "members.json"), join(folder, "board.jsonl")];
-  const write = (next) =>
-    writeFileSync(roster, JSON.stringify({ title, members: { coordinator: COORDINATOR, ...next } }));
+  const data = new AgyData(dir);
+  const folder = data.swarmFolder("coord");
+  const write = (next) => data.swarm("coord", { coordinator: worker("coord", SLEEPS), ...next }, { title });
   write(members);
-  const reader = new SwarmReader(dir);
-  return { dir, folder, board, write, read: () => reader.read("coord") };
+  const reader = new TelemetryReader(dir);
+  t.after(() => reader.dispose());
+  const age = (minutes) => data.age("coord", minutes);
+  const read = () => reader.readSwarmStatus("coord");
+  return { dir, data, folder, write, age, read, board: join(folder, "board.jsonl") };
 }
 
-test("the phase of a member says whether it works, waits to be woken, or is gone", (t) => {
+const states = ({ members }) => members.map(({ name, state }) => `${name}: ${state}`);
+
+test("without its steps a member's state is what the roster says of it", (t) => {
   const { read } = swarm(t, {
-    busy: { conversation_id: "1", phase: "RUNNING" },
-    listening: { conversation_id: "2", phase: "running", wake_mode: "mentions" },
-    idle: { conversation_id: "3", phase: "RUNNING", wake_mode: "anything" },
-    flagged: { conversation_id: "4", phase: "RUNNING", killed: true },
-    dead: { conversation_id: "5", phase: "KILLED" },
-    done: { conversation_id: "6", phase: "STOPPED" },
+    busy: worker("1"),
+    listening: worker("2", { phase: "running", wake_mode: "mentions" }),
+    idle: worker("3", { wake_mode: "anything" }),
+    flagged: worker("4", { killed: true }),
+    dead: worker("5", { phase: "KILLED" }),
+    over: worker("6", { phase: "STOPPED" }),
     unnamed: { phase: "RUNNING" },
   });
-  const status = read();
+  assert.deepEqual(states(read()), [
+    "coordinator: waiting",
+    "busy: working",
+    "listening: waiting",
+    "idle: waiting",
+    "flagged: ended",
+    "dead: ended",
+    "over: ended",
+  ]);
   assert.deepEqual(
-    status.members.map(({ name, phase }) => `${name}: ${phase}`),
+    [...read().tally],
     [
-      "coordinator: working",
-      "busy: working",
-      "listening: waiting",
-      "idle: waiting",
-      "flagged: killed",
-      "dead: killed",
-      "done: stopped",
+      ["waiting", 3],
+      ["working", 1],
+      ["ended", 3],
     ],
   );
-  assert.deepEqual(status.counts, { working: 2, waiting: 2, killed: 2, live: 5 });
-  assert.equal(status.hasLiveWorkers, true);
-  assert.equal(
-    status.workers.some(({ name }) => name === "coordinator"),
-    false,
-  );
-});
-
-test("a Swarm is over when no worker works or waits, and not before it has any member", (t) => {
-  const { read, write } = swarm(t, { w: { conversation_id: "1", phase: "RUNNING", wake_mode: "mentions" } });
-  assert.equal(read().isSettled, false);
-  write({ w: { conversation_id: "1", phase: "STOPPED" } });
-  assert.equal(read().isSettled, true);
   assert.equal(new SwarmReader(tempDir(t)).read("coord"), undefined);
 });
 
-test("names, roles and models of AGY's reach the screen as plain text", (t) => {
-  const escape = "\u001b]0;pwned\u0007";
-  const { read } = swarm(
-    t,
-    {
-      [`${escape}worker`]: { conversation_id: "1", phase: "RUNNING", role: `${escape}Worker`, model: `${escape}model` },
-    },
-    `${escape}Plan review`,
+const WAIT = callOf("swarm_wait", { since: 1 });
+/** An agent that has reported and sleeps until the board calls it. */
+const parked = () => [
+  speaks("", [callOf("post_message", { text: "Done." }), WAIT]),
+  ownTool(callOf("post_message")),
+  ownTool(WAIT),
+];
+
+test("a member's own steps say what it does, whatever its wake mode is", (t) => {
+  const gone = { killed: true, phase: "KILLED" };
+  const { data, read } = swarm(t, {
+    parked: worker("parked", { wake_mode: "working" }),
+    woken: worker("woken", SLEEPS),
+    writing: worker("writing", SLEEPS),
+    building: worker("building", SLEEPS),
+    timed: worker("timed", SLEEPS),
+    serving: worker("serving", SLEEPS),
+    finished: worker("finished", gone),
+    "cut off": worker("cut", gone),
+  });
+  const build = callOf("run_command", { CommandLine: "make" });
+  const serve = callOf("run_command", { CommandLine: "serve", IsDaemon: true });
+  data.write("parked", mail("Your brief"), ...parked());
+  data.write("woken", ...parked(), mail("[Message] sender=coord"));
+  data.write("writing", mail("Your brief"), speaks("", [], { status: GENERATING }));
+  data.write(
+    "building",
+    speaks("", [build]),
+    ownTool(build, { status: RUNNING }),
+    speaks("It runs in the background."),
   );
-  const status = read();
-  assert.equal(status.title, "Plan review");
+  data.write(
+    "timed",
+    speaks("", [callOf("schedule")]),
+    ownTool(callOf("schedule"), { status: RUNNING }),
+    speaks("Later."),
+  );
+  data.write("serving", speaks("", [serve]), ownTool(serve, { status: RUNNING }), speaks("The server is up."));
+  data.write("finished", ...parked());
+  data.write("cut", speaks("", [build]), ownTool(build, { status: CANCELED }), speaks("", [], { status: GENERATING }));
+  assert.deepEqual(states(read()), [
+    "coordinator: waiting",
+    "parked: waiting",
+    "woken: working",
+    "writing: working",
+    "building: working",
+    "timed: waiting",
+    "serving: waiting",
+    "finished: done",
+    "cut off: stopped",
+  ]);
+});
+
+test("a member needs approval once Pi has not answered at once, and has failed once AGY tries no more", (t) => {
+  const { data, read } = swarm(t, { asks: worker("asks"), broken: worker("broken"), retried: worker("retried") });
+  const push = callOf("run_command", { CommandLine: "git push" });
+  const seconds = (count) => Date.now() - count * 1000;
+  const asking = (since) => data.write("asks", { ...ownTool(push, { status: 9, since }), idx: 1 });
+  data.write("asks", speaks("", [push]));
+  data.write("broken", mail("Go"), modelError("No capacity.", seconds(60)));
+  data.write("retried", mail("Go"), modelError("No capacity.", seconds(2)));
+  asking(seconds(0));
+  assert.deepEqual(states(read()).slice(1), ["asks: working", "broken: failed", "retried: working"]);
+  asking(seconds(5));
+  assert.equal(states(read())[1], "asks: asking");
+});
+
+test("a Swarm works while somebody can still wake the others, and for two minutes after its last sign", (t) => {
+  const { data, read, write, age } = swarm(t, { a: worker("a", SLEEPS), b: worker("b", SLEEPS) });
+  assert.equal(read().isWorking(), true, "between two messages everybody waits");
+  age(3);
+  assert.equal(read().isWorking(), false, "nobody is left to wake them");
+  data.write("b", mail("[Message] sender=coord"));
+  age(3);
+  assert.equal(read().isWorking(), true, "one of them was woken");
+  data.write("b", ...parked());
+  data.write("coord", speaks("", [], { status: GENERATING }));
+  age(3);
+  assert.equal(read().isWorking(), true, "the coordinator can wake them");
+  write({ a: worker("a", { killed: true }), b: worker("b", { killed: true }) });
+  assert.equal(read().isWorking(), true, "the coordinator is writing its summary");
+  data.write("coord", { ...speaks("All done."), idx: 0 });
+  assert.equal(read().isWorking(), false, "without workers there is no need to wait two more minutes");
+});
+
+test("a roster alone cannot hold a session after the workers have gone", (t) => {
+  const { read } = swarm(t, { coordinator: worker("coord"), a: worker("a", { killed: true }) });
+  assert.equal(read().isWorking(), false);
+});
+
+test("a monitor or a narrator holds no Swarm, and does not count among those who do the work", (t) => {
+  const watching = { wake_mode: "anything" };
+  const { read, write } = swarm(t, { monitor: worker("m", watching) });
+  assert.deepEqual([read().isWorking(), read().hands.length], [false, 0]);
+  const ended = worker("a", { killed: true });
+  write({ a: ended, monitor: worker("m"), "narrator-2": worker("n"), critic: worker("c", { role: "narrator" }) });
+  assert.deepEqual([read().isWorking(), read().hands.length], [false, 1]);
   assert.deepEqual(
-    [status.members[1].name, status.members[1].role, status.members[1].model],
-    ["worker", "worker", "model"],
+    read().members.map(({ role }) => role),
+    ["coordinator", "worker", "monitor", "narrator", "narrator"],
   );
+});
+
+test("names, roles, models and messages of AGY's reach the screen as plain text and without secrets", (t) => {
+  const escape = "\u001b]0;pwned\u0007";
+  const named = worker("1", { role: `${escape}Worker`, model: `${escape}model` });
+  const { data, read } = swarm(t, { [`${escape}worker`]: named }, `${escape}Plan review`);
+  data.post("coord", { agent: `${escape}worker`, text: `${escape}key: AIza${"x".repeat(30)}\n\tend` });
+  const { title, members, posts } = read();
+  assert.equal(title, "Plan review");
+  assert.deepEqual([members[1].name, members[1].role, members[1].model], ["worker", "worker", "model"]);
+  assert.deepEqual([posts[0].author, posts[0].text], ["worker", "key: [REDACTED_KEY]\n\tend"]);
 });
 
 test("a roster larger than a settings file may be is still read", (t) => {
-  const { read } = swarm(t, { w: { conversation_id: "1", phase: "RUNNING", prompt: "x".repeat(400_000) } });
+  const { read } = swarm(t, { w: worker("1", { prompt: "x".repeat(400_000) }) });
   assert.equal(read().members.length, 2);
 });
 
-test("the number of the newest message follows the board, and starts over when AGY replaces it", (t) => {
+test("a board is read as it grows, each message once, and anew when AGY replaces it", (t) => {
   const { board, read } = swarm(t);
-  assert.equal(read().boardHead, 0);
-  writeFileSync(board, '{"seq":1}\n{"seq":2}\n');
-  assert.equal(read().boardHead, 2);
-  appendFileSync(board, '{"seq":3}\n{"seq":');
-  assert.equal(read().boardHead, 3, "a line that is still being written does not count yet");
-  appendFileSync(board, "4}\n");
-  assert.equal(read().boardHead, 4);
-  writeFileSync(board, '{"seq":1}\n');
-  assert.equal(read().boardHead, 1);
+  const numbers = () => read().posts.map(({ seq, text }) => `${seq} ${text}`);
+  assert.deepEqual(numbers(), []);
+  writeFileSync(board, '{"seq":1,"text":"one"}\n{"seq":2,"text":"zwei ü"}\n');
+  assert.deepEqual(numbers(), ["1 one", "2 zwei ü"]);
+  const third = Buffer.from('{"seq":3,"text":"三"}\n');
+  appendFileSync(board, third.subarray(0, -5));
+  assert.equal(numbers().length, 2, "a line that is still being written, in the middle of a character");
+  appendFileSync(board, third.subarray(-5));
+  appendFileSync(board, '{"seq":4,"text":"no end yet"}');
+  assert.deepEqual(numbers().slice(2), ["3 三", "4 no end yet"]);
+  appendFileSync(board, "\n");
+  assert.equal(numbers().length, 4);
+  writeFileSync(board, '{"seq":1,"text":"anew"}\n');
+  assert.deepEqual(numbers(), ["1 anew"]);
 });
 
-test("a watch tells of every change until the workers are done, and then ends", async (t) => {
-  const { folder, read, write } = swarm(t, { w: { conversation_id: "1", phase: "RUNNING" } });
-  const seen = [];
-  const watch = new SwarmWatch({ folder, read, onStatus: (status) => seen.push(status.counts.working), everyMs: 20 });
-  t.after(() => watch.stop());
-  watch.start();
-  assert.deepEqual(seen, [2], "it looks at once");
-  write({ w: { conversation_id: "1", phase: "STOPPED" } });
-  await until(() => seen.at(-1) === 1, "the end of the Swarm");
-  const looks = seen.length;
-  write({ w: { conversation_id: "1", phase: "RUNNING" } });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(seen.length, looks);
+test("a message is for those AGY wakes with it", () => {
+  const names = ["coordinator", "scale", "scale-2", "scale-x", "测试"];
+  const cases = {
+    "@Scale: done": ["scale", "scale-2"],
+    "@scale-2 and @scale-x, see mail@scale.example": ["scale-2", "scale-x"],
+    "ask @测试。then @nobody": ["测试"],
+    "@ALL @#parser stop": ["all", "#parser"],
+    "@scaled @coordinator_ x@coordinator": [],
+    "@coordinator (@coordinator) twice": ["coordinator"],
+  };
+  for (const [text, wanted] of Object.entries(cases)) assert.deepEqual(addressees(text, names), wanted, text);
+});
+
+test("a brief is for the worker it names first, and tells its task where no plan does", (t) => {
+  const { data, read } = swarm(t);
+  const members = { "adoption-2": worker("3"), adoption: worker("1"), history: worker("2") };
+  data.swarm("coord", members, { plan: { history: "Find the races" } });
+  data.post(
+    "coord",
+    {
+      agent: "coordinator",
+      kind: "brief",
+      text: "@adoption: Count the users.\nPost to @coordinator, never @all; ask @history.",
+    },
+    { agent: "coordinator", kind: "brief", text: "@adoption-2：检查遗漏项。" },
+    { agent: "adoption", text: "@coordinator @history Counted by @adoption." },
+  );
+  const status = read();
+  assert.deepEqual(
+    status.posts.map((post) => status.recipientsOf(post)),
+    [["adoption"], ["adoption-2"], ["coordinator", "history", "adoption-2"]],
+  );
+  assert.deepEqual(
+    status.workers.map(({ task }) => task),
+    ["检查遗漏项。", "Count the users.", "Find the races"],
+  );
+});
+
+test("a watch looks at once, at every change and in between, until it is stopped", async (t) => {
+  const { folder, write } = swarm(t);
+  let looks = 0;
+  const start = (everyMs) => {
+    const watch = new SwarmWatch({ folder, onLook: () => looks++, everyMs });
+    t.after(() => watch.stop());
+    watch.start();
+    return watch;
+  };
+  const idle = start(60_000);
+  assert.equal(looks, 1);
+  // macOS can miss a change made while the watch only begins, and a burst of them counts once it is over.
+  for (let change = 0; looks < 2 && change < 10; change++) {
+    write({ w: worker(String(change)) });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+  assert.ok(looks > 1, "it has seen a change");
+  idle.stop();
+  const regular = start(10);
+  const irregular = looks;
+  await until(() => looks > irregular + 3, "the regular looks");
+  regular.stop();
+  const before = looks;
+  write({});
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(looks, before);
 });
 
 test("each step of a worker is reported to Pi Metrics once, on the account that ran it", (t) => {

@@ -1,6 +1,9 @@
 /** The function a page's script reports to Pi with; the page itself never sees it. */
 export const BINDING = "__piArtifact";
 
+/** The field for a comment has a frame of its own. What is typed there is no business of the page, and gives it no leave. */
+export const IN_OUR_FRAME = "globalThis.frameElement?.getRootNode().host?.localName === 'pi-replies'";
+
 interface PageReport {
   type: "send" | "copy" | "open" | "caret" | "toolbar";
   value: string;
@@ -15,6 +18,7 @@ interface PageReport {
 const SCRIPT = String.raw`(state => {
   const post = globalThis.__piArtifact;
   delete globalThis.__piArtifact;
+  if (${IN_OUR_FRAME}) return;
   for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[name];
   if (typeof post !== 'function') return;
   const tell = (type, value) => post(JSON.stringify({ type, value }));
@@ -69,13 +73,17 @@ const SCRIPT = String.raw`(state => {
       const width = parseFloat(style.paddingLeft) + measure.measureText(line.at(-1)).width - field.scrollLeft;
       const height = field instanceof HTMLTextAreaElement ? parseFloat(style.paddingTop) + (parseFloat(style.lineHeight) || 20) * (line.length - 0.5) - field.scrollTop : area.height / 2;
       box = [area.left + Math.max(0, Math.min(width, area.width)), area.top + Math.max(0, Math.min(height, area.height))];
-    } else if (field?.isContentEditable && getSelection()?.rangeCount) {
-      const rect = getSelection().getRangeAt(0).getClientRects()[0];
-      if (rect) box = [rect.left, rect.top + rect.height / 2];
+    } else if (field?.isContentEditable) {
+      // A newly focused, empty field may not even have a range yet.
+      const selection = getSelection();
+      const rect = (selection?.rangeCount ? selection.getRangeAt(0).getClientRects()[0] : undefined) ?? field.getBoundingClientRect();
+      box = [rect.left, rect.top + rect.height / 2];
     }
     tell('caret', box ? box.map(Math.round).join(',') : field && field !== document.body ? 'field' : '');
   };
-  for (const name of ['focusin', 'focusout', 'selectionchange', 'input']) document.addEventListener(name, () => setTimeout(caret, 0), true);
+  // A key can follow the click before a page's timers run. Report a change of field in the click itself.
+  for (const name of ['focusin', 'focusout']) document.addEventListener(name, caret, true);
+  for (const name of ['selectionchange', 'input']) document.addEventListener(name, () => setTimeout(caret, 0), true);
   try {
     if (!localStorage.length) for (const [name, value] of Object.entries(state)) localStorage.setItem(name, value);
   } catch { /* A sandboxed frame has no storage. */ }
@@ -184,6 +192,14 @@ export const DRAWN = `Promise.race([
   document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))),
   new Promise((done) => setTimeout(done, 1500)),
 ]).then(() => new Promise((done) => setTimeout(done, 150)))`;
+export interface PageDescription {
+  readonly width: number;
+  readonly height: number;
+  readonly contentWidth: number;
+  readonly contentHeight: number;
+  readonly text: string;
+}
+
 export const DESCRIPTION = `({
   contentWidth: document.documentElement.scrollWidth,
   contentHeight: document.documentElement.scrollHeight,

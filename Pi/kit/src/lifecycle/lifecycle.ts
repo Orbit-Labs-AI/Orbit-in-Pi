@@ -1,10 +1,11 @@
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Subcommand } from "../command/hub.ts";
 import { lazy } from "../lazy.ts";
 import { installationOf, slash, type PackageIdentity } from "../package.ts";
-import { registerChangelogNotice } from "./changelog-notice.ts";
+import { processState } from "../process-state.ts";
 import { NpmPackage } from "./npm.ts";
-import { VersionLog } from "./record.ts";
+import { DAY_MS, VersionLog } from "./record.ts";
 import type { UninstallPlan } from "./uninstall.ts";
 import { compareVersions } from "./versions.ts";
 
@@ -12,14 +13,22 @@ const updateModule = lazy(() => import("./update.ts"));
 const uninstallModule = lazy(() => import("./uninstall.ts"));
 const sourcesModule = lazy(() => import("./registrations.ts"));
 
+/** When this Pi asked npm about a package: the plugins of Orbit in Pi share one, and one answer does for all. */
+const asked = processState(
+  "orbit.lifecycle.update-checks.v1",
+  () => new Map<string, number>(),
+  (value): value is Map<string, number> => value instanceof Map,
+);
+
 type LifecycleHost = Pick<ExtensionAPI, "exec" | "getSettings" | "setModel">;
 
 export class PackageLifecycle {
   readonly identity: PackageIdentity;
   readonly agentDir: string;
   readonly log: VersionLog;
+  /** What an update replaces: the plugin's own package, or Orbit in Pi around it. */
+  readonly installation: PackageIdentity;
   readonly #pi: LifecycleHost;
-  readonly #installation: PackageIdentity;
   #checking?: Promise<string | undefined>;
 
   constructor(pi: LifecycleHost, agentDir: string, identity: PackageIdentity) {
@@ -27,32 +36,33 @@ export class PackageLifecycle {
     this.agentDir = agentDir;
     this.identity = identity;
     this.log = new VersionLog(agentDir, identity);
-    this.#installation = installationOf(identity);
+    this.installation = installationOf(identity);
   }
 
-  #npm(identity: PackageIdentity): NpmPackage {
+  #npm(): NpmPackage {
     const pi = this.#pi;
-    return new NpmPackage(identity, {
+    return new NpmPackage(this.installation, {
       exec: (command, args, options) => pi.exec(command, args, options),
       npmCommand: () => pi.getSettings().npmCommand,
       cwd: this.agentDir,
     });
   }
 
-  /** Call when the extension loads. */
-  register(pi: Pick<ExtensionAPI, "on" | "appendEntry" | "registerEntryRenderer">): void {
-    registerChangelogNotice(pi, this.agentDir, this.#installation);
-  }
-
-  /** A newer release on npm. Asked at most once a day, whatever the answer was. */
+  /** A newer release of the installation on npm. Asked at most once a day, whatever the answer was. */
   async newerVersion(now = Date.now()): Promise<string | undefined> {
-    if (process.env.PI_OFFLINE || (this.#installation.bundleEntry && this.#pi.getSettings().packages?.length))
-      return undefined;
+    const { packageName, version, bundleEntry, root } = this.installation;
+    // Pi itself looks for new commits of a clone.
+    const isClone = bundleEntry !== undefined && !root.endsWith(join("node_modules", packageName));
+    if (process.env.PI_OFFLINE || isClone) return undefined;
     if (this.#checking) return this.#checking;
-    if (!this.log.reserveCheck(now)) return undefined;
-    this.#checking = this.#npm(this.identity)
+    const key = join(this.agentDir, packageName);
+    const isKnown = now - (asked.get(key) ?? 0) < DAY_MS;
+    // The day is reserved in any case, so that the plugins that share the package stay due together.
+    if (!this.log.reserveCheck(now) || isKnown) return undefined;
+    asked.set(key, now);
+    this.#checking = this.#npm()
       .latest()
-      .then((latest) => (latest && compareVersions(latest, this.identity.version) > 0 ? latest : undefined));
+      .then((latest) => (latest && compareVersions(latest, version) > 0 ? latest : undefined));
     try {
       return await this.#checking;
     } finally {
@@ -65,7 +75,7 @@ export class PackageLifecycle {
     try {
       if (!ctx.hasUI) return;
       const latest = await this.newerVersion();
-      const { product, version } = this.identity;
+      const { product, version } = this.installation;
       if (latest)
         ctx.ui.notify(
           `${product} ${latest} is available (installed ${version}). Run ${slash(this.identity, "update")}.`,
@@ -78,20 +88,26 @@ export class PackageLifecycle {
 
   async update(ctx: ExtensionCommandContext, stop?: () => Promise<void>): Promise<void> {
     const [{ updatePackage }, { Registrations }] = await Promise.all([updateModule(), sourcesModule()]);
-    const identity = this.#installation;
+    const identity = this.installation;
     const registrations = new Registrations(ctx, this.agentDir, identity);
-    await updatePackage(ctx, { identity, npm: this.#npm(identity), registrations, ...(stop ? { stop } : {}) });
+    await updatePackage(ctx, { identity, npm: this.#npm(), registrations, ...(stop ? { stop } : {}) });
   }
 
-  async uninstall(ctx: ExtensionCommandContext, plan: UninstallPlan): Promise<void> {
+  /** `plan` is asked for only when the data goes too, since it may ask the user what to keep. */
+  async uninstall(
+    ctx: ExtensionCommandContext,
+    plan: () => UninstallPlan | Promise<UninstallPlan>,
+    stop?: () => Promise<void>,
+  ): Promise<void> {
     const [{ uninstallPackage }, { Registrations }] = await Promise.all([uninstallModule(), sourcesModule()]);
     const { agentDir, identity } = this;
-    const registrations = new Registrations(ctx, agentDir, this.#installation);
+    const registrations = new Registrations(ctx, agentDir, this.installation);
     await uninstallPackage(ctx, {
       agentDir,
       identity,
       registrations,
       plan,
+      ...(stop ? { stop } : {}),
       setModel: (model) => this.#pi.setModel(model),
     });
   }
@@ -118,7 +134,7 @@ export function maintenanceCommands(lifecycle: PackageLifecycle, options: Mainte
     {
       name: "uninstall",
       about: "Remove the package and its data",
-      run: whenIdle(async (ctx) => lifecycle.uninstall(ctx, await options.plan(ctx))),
+      run: whenIdle((ctx) => lifecycle.uninstall(ctx, () => options.plan(ctx), options.stop)),
     },
   ];
 }

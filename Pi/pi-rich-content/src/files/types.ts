@@ -1,17 +1,8 @@
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { basename, extname } from "node:path";
+import type { FileKind } from "../kit/prompt.ts";
 
-export type FileKind =
-  | "image"
-  | "pdf"
-  | "word"
-  | "sheet"
-  | "slides"
-  | "archive"
-  | "audio"
-  | "video"
-  | "folder"
-  | "file";
+export type { FileKind } from "../kit/prompt.ts";
 
 /** A view lives in page/<view>-view.mjs. Only formats Chrome cannot open directly need preparation. */
 interface Basics {

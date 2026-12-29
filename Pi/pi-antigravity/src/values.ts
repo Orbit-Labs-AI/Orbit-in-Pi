@@ -10,6 +10,14 @@ export function asRecord(value: unknown): JsonRecord {
   return plainObject(value) ?? {};
 }
 
+export function jsonObject(text: string): JsonRecord | undefined {
+  try {
+    return plainObject(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+}
+
 export function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
@@ -53,13 +61,6 @@ export function stringFields<K extends string>(record: JsonRecord, keys: readonl
     if (typeof value === "string") fields[key] = value;
   }
   return fields;
-}
-
-export function namedRecords(raw: readonly unknown[]): (JsonRecord & { name: string })[] {
-  return raw.flatMap((item) => {
-    const name = trimmedString(plainObject(item)?.name);
-    return name ? [{ ...asRecord(item), name }] : [];
-  });
 }
 
 /** `{ [key]: value }`, or nothing without a value, so that a field AGY left out stays out. */

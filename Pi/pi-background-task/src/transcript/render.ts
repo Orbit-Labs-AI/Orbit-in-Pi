@@ -1,8 +1,8 @@
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import type { Box, Component } from "@earendil-works/pi-tui";
 import { lazy } from "../kit/lazy.ts";
-import { plainLine, plainText } from "../kit/text.ts";
-import { isTaskLine } from "../tasks/summary.ts";
+import { formatDuration, plainLine, plainText } from "../kit/text.ts";
+import { isTaskLine, type TaskLine } from "../tasks/summary.ts";
 import { COMPLETION_MESSAGE, OUTPUT_ENTRY, type CompletionDetails, type OutputEntry } from "./entries.ts";
 import { word } from "./look.ts";
 
@@ -19,6 +19,17 @@ export function toolText(content: string, ctx: { invalidate(): void }): Componen
   return { render: () => [], invalidate() {} };
 }
 
+/** `failed build · exit 1 · 1m 40s`; unfolded also with the ID that tools and commands take. */
+function ending(theme: Theme, { durationMs, exitCode, name, status, taskId }: TaskLine, expanded: boolean): string {
+  const facts = [
+    ...(typeof exitCode === "number" && exitCode !== 0 ? [`exit ${exitCode}`] : []),
+    ...(typeof durationMs === "number" ? [formatDuration(durationMs)] : []),
+    ...(expanded ? [plainLine(taskId)] : []),
+  ];
+  const task = `${word(theme, status)} ${theme.fg("muted", plainLine(name))}`;
+  return [task, ...facts.map((fact) => theme.fg("dim", fact))].join(theme.fg("dim", " · "));
+}
+
 export async function registerRenderers(
   pi: Pick<ExtensionAPI, "registerMessageRenderer" | "registerEntryRenderer">,
 ): Promise<void> {
@@ -28,14 +39,9 @@ export async function registerRenderers(
     for (const line of [theme.fg("accent", theme.bold(title)), ...lines]) box.addChild(new Text(line, 0, 0));
     return box;
   }
-  pi.registerMessageRenderer<CompletionDetails>(COMPLETION_MESSAGE, ({ details }, _options, theme) => {
+  pi.registerMessageRenderer<CompletionDetails>(COMPLETION_MESSAGE, ({ details }, { expanded }, theme) => {
     if (!Array.isArray(details?.tasks)) return undefined;
-    const lines = details.tasks
-      .filter(isTaskLine)
-      .map(
-        ({ status, name, taskId }) =>
-          `${word(theme, status)} ${theme.fg("muted", plainLine(name))} ${theme.fg("dim", plainLine(taskId))}`,
-      );
+    const lines = details.tasks.filter(isTaskLine).map((task) => ending(theme, task, expanded));
     if (!lines.length) return undefined;
     return block(theme, "Background tasks finished", lines);
   });

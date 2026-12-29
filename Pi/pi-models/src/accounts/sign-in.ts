@@ -11,6 +11,9 @@ import {
 import { askForKey } from "../host/key-prompt.ts";
 import type { Channel } from "./channel.ts";
 
+/** Called as a sign-in begins. What it returns is called just before Pi stores the credential and can still refuse it. */
+export type SignInStart = () => () => void;
+
 /** The environment is the built-in provider's: ANTHROPIC_API_KEY must not sign an account in or pay for it. */
 function withoutEnvironment(context: AuthContext): AuthContext {
   return { env: async () => undefined, fileExists: (path) => context.fileExists(path) };
@@ -81,23 +84,23 @@ function keySignIn({ id, auth: { apiKey } }: Provider, channel: Channel): ApiKey
 
 function reporting<Credential, Input extends unknown[]>(
   login: (...input: Input) => Promise<Credential>,
-  signedIn: () => void,
+  begin: SignInStart,
 ): (...input: Input) => Promise<Credential> {
   return async (...input) => {
+    const finish = begin();
     const credential = await login(...input);
-    signedIn();
+    finish();
     return credential;
   };
 }
 
-/** `signedIn` is called just before Pi stores the credential. */
-export function accountAuth(base: Provider, channel: Channel, signedIn: () => void): ProviderAuth {
+export function accountAuth(base: Provider, channel: Channel, begin: SignInStart): ProviderAuth {
   if (channel.auth === "api_key") {
     const apiKey = keySignIn(base, channel);
-    return { apiKey: { ...apiKey, ...(apiKey.login ? { login: reporting(apiKey.login, signedIn) } : {}) } };
+    return { apiKey: { ...apiKey, ...(apiKey.login ? { login: reporting(apiKey.login, begin) } : {}) } };
   }
   const { oauth } = base.auth;
   if (!oauth) throw new Error(`${base.id} has no subscription login`);
   const login: OAuthAuth["login"] = (...input) => oauth.login(...input);
-  return { oauth: { ...oauth, login: reporting(login, signedIn) } };
+  return { oauth: { ...oauth, login: reporting(login, begin) } };
 }

@@ -20,8 +20,8 @@ function fixture(t) {
     second = join(root, "two", "notes.html");
   const branch = [];
   const { ctx } = recordingContext(project, { branch });
-  const session = ctx.sessionManager.getSessionId();
-  const folder = join(sessionFolder(root, session), "copies");
+  const { sessionManager: session } = ctx;
+  const folder = join(sessionFolder(root, session.getSessionId()), "copies");
   const resume = () => new WorkingCopies(ctx, root);
   const copies = resume();
   const ask = (path, toolName = "write", guard = copies) => guard.guard({ input: { path }, toolName });

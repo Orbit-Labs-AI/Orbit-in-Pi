@@ -63,6 +63,37 @@ test("a request of the other side gets an answer, also when it fails, without se
   );
 });
 
+test("incoming request IDs are distinct, reusable after completion, and cancelled on process death", async () => {
+  const active = [];
+  const { sent, receive, rpc } = session({
+    onRequest: async (_method, _params, signal) => {
+      active.push(signal);
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      return { action: "cancel" };
+    },
+  });
+  for (const id of ["1", 1, 1]) receive({ id, method: "elicitation/create" });
+  assert.equal(active.length, 2);
+  receive({ method: "$/cancel_request", params: { requestId: 1 } });
+  await new Promise(setImmediate);
+  assert.deepEqual(
+    active.map(({ aborted }) => aborted),
+    [false, true],
+  );
+  assert.deepEqual(
+    sent.map(({ id }) => id),
+    [1],
+  );
+  receive({ id: 1, method: "elicitation/create" });
+  rpc.end("process exited");
+  await new Promise(setImmediate);
+  assert.deepEqual(
+    active.map(({ aborted }) => aborted),
+    [true, true, true],
+  );
+  assert.equal(sent.length, 1, "nothing else goes to a dead process");
+});
+
 test("an error over one notification costs none of the others", () => {
   const seen = [];
   const { receive } = session({

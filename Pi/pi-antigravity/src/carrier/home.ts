@@ -6,9 +6,9 @@ import type { Account } from "../accounts/account.ts";
 import { linkFolder } from "../accounts/home.ts";
 import { BRIDGE_SERVER } from "../agy/bridge-names.ts";
 import { PARK_TIMEOUT_MS, TOKEN_HEADER, type McpEndpointInfo, type McpToolDefinition } from "../bridge/types.ts";
+import { isRunning } from "../kit/programs.ts";
 import { stateWritesBlocked } from "../state/files.ts";
 import { acpHomesDir } from "../state/paths.ts";
-import { isRunning } from "../system/processes.ts";
 import { agentFile, CARRIER_AGENT, eagerTools } from "./agent.ts";
 
 /** `strict-<random>-<process id>`: the id tells later starts whose homes are left over. */

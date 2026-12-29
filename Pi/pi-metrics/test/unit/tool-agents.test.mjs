@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { delegationOf, readChildren, readDelegation } from "../../src/agents/stored-children.ts";
+import { readChildren } from "../../src/agents/stored-children.ts";
 import { childrenIn } from "../../src/agents/tool-children.ts";
 import { modeOf } from "../../src/contract/observation.ts";
 import { agentsFixture, worker } from "../support/agents.mjs";
@@ -20,7 +20,7 @@ test("the name of a tool, of a kind of usage or of a source tells how its agents
     subagent: ["invoke_subagent", "delegate", "anything else", ""],
     codemode: ["codemode", "models.classify"],
     background: ["pi-background-task", "task_status", "bg"],
-    translator: ["orbit.translator.usage.v1"],
+    translator: ["translator"],
   };
   for (const [mode, hints] of Object.entries(names)) for (const hint of hints) assert.equal(modeOf(hint), mode, hint);
 });
@@ -218,57 +218,29 @@ const delegated = (mode, ...results) => ({
   })),
 });
 
-test("of a subagent's result its numbers are kept, each at its place, and read back the same", () => {
-  for (const mode of ["single", "parallel", "chain"]) {
-    const kept = delegationOf(
-      delegated(mode, {}, { exitCode: null, usage: { input: 5, cost: { total: 0.01, totalFromProvider: true } } }),
-      "call_X|fc_Y/1",
-      "entry-1",
-    );
-    assert.deepEqual(
-      kept.results.map(({ slot, exitCode, output, cost, costFromProvider }) => [
-        slot,
-        exitCode,
-        output,
-        cost,
-        costFromProvider,
-      ]),
-      [
-        [1, 0, 200, 0.2, undefined],
-        [2, null, null, 0.01, true],
-      ],
-    );
-    assert.doesNotMatch(JSON.stringify(kept), /PRIVATE|private|messages|stderr|contextTokens/);
-    assert.deepEqual(readDelegation(JSON.parse(JSON.stringify(kept))), kept);
-  }
-  const gaps = delegationOf(
-    delegated("parallel", { agent: "two words" }, { exitCode: "0" }, { exitCode: undefined }, { exitCode: 1.5 }, {}),
-    "c",
-    "e",
-  );
-  assert.deepEqual(
-    gaps.results.map(({ slot }) => slot),
-    [5],
-    "a result that is left out does not move the others",
-  );
-  for (const [details, call] of [
-    [{ ...delegated("single", {}), mode: "swarm" }, "c"],
-    [{ results: [] }, "c"],
-    [delegated("single"), "c"],
-    [delegated("single", {}), "a\nb"],
-  ])
-    assert.equal(delegationOf(details, call, "e"), undefined);
+const legacy = (details) => ({
+  version: 1,
+  toolCallId: "call-1",
+  toolResultEntryId: "entry-1",
+  mode: details.mode,
+  results: details.results.map(({ agent, model, exitCode, usage }, index) => ({
+    slot: index + 1,
+    agent,
+    model,
+    exitCode,
+    ...usage,
+  })),
 });
 
 test("a saved delegation fills missing results without charging a named or renumbered worker twice", () => {
   const details = delegated("parallel", { agentId: "first" }, { id: "second", step: 5 }, { agent: "third" });
-  const data = delegationOf(details, "call-1", "entry-1");
+  const data = legacy(details);
   const pruned = { ...details, results: [{ agent: "worker", agentId: "first" }, null, details.results[2]] };
   for (const retained of [details, pruned]) {
     const { agents, tool, view } = agentsFixture();
     tool("subagent", "call-1", retained, { entryId: "entry-1" });
-    agents.restoreDelegation({ data }, true);
-    agents.restoreDelegation({ data }, true);
+    agents.tools.restoreDelegation(data);
+    agents.tools.restoreDelegation(data);
     const shown = view();
     assert.equal(shown.totalAgents, 4);
     assert.equal(shown.unattributed.input, 90);
@@ -278,33 +250,15 @@ test("a saved delegation fills missing results without charging a named or renum
 });
 
 test("kept numbers stand for the details of a result that no longer has them", () => {
-  const delegation = delegationOf(delegated("parallel", {}, { agent: "other", exitCode: 1 }), "call-1", "entry-1");
+  const delegation = legacy(delegated("parallel", {}, { agent: "other", exitCode: 1 }));
   const { agents, tool, view } = agentsFixture();
-  agents.restoreDelegation({ data: delegation }, true);
+  agents.tools.restoreDelegation(delegation);
   assert.equal(view().totalAgents, 1, "its result is on another branch");
   tool("subagent", "call-1", undefined, { entryId: "entry-1" });
-  agents.restoreDelegation({ data: delegation }, true);
-  agents.restoreDelegation({ data: delegation }, true);
+  agents.tools.restoreDelegation(delegation);
+  agents.tools.restoreDelegation(delegation);
   assert.deepEqual(
     [view().node("worker").status, view().node("other").status, view().unattributed.cost],
     ["complete", "error", 0.4],
   );
-  assert.deepEqual(agents.delegations, [delegation]);
-  let saves = 0;
-  const result = { entryId: "entry-1", toolCallId: "call-1", details: delegated("parallel", {}) };
-  assert.equal(
-    agents.storeDelegation(result, () => ++saves),
-    false,
-    "the session has it already",
-  );
-  assert.equal(
-    agents.storeDelegation({ ...result, entryId: "entry-2" }, () => (saves++, false)),
-    false,
-  );
-  assert.equal(
-    agents.storeDelegation({ ...result, entryId: "entry-2" }, () => (saves++, true)),
-    true,
-    "tried again after it could not be saved",
-  );
-  assert.equal(saves, 2);
 });

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, rmSync, statSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
-import { nodeProgram, PANE_PROGRAM, ProgramFiles } from "../../src/dashboard/pane-files.ts";
+import { PANE_PROGRAM, ProgramFiles } from "../../src/dashboard/pane-files.ts";
 import { SocketFolder } from "../../src/dashboard/socket-folder.ts";
 
 const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
@@ -48,15 +48,6 @@ test("imports of types load nothing, and every other relative one does", (t) => 
     new ProgramFiles(join(root, "a.ts")).paths.map((file) => relative(root, file)),
     ["a.ts", "b.ts", "side.ts", join("deep", "d.ts")],
   );
-});
-
-test("the pane runs on Pi's own Node, or on the first one on PATH when Pi is a binary of Bun", (t) => {
-  assert.equal(nodeProgram({ execPath: "/usr/local/bin/node", bun: false, path: "" }), "/usr/local/bin/node");
-  const root = tempDir(t);
-  cpSync(process.execPath, join(root, "bin", basename(process.execPath)), { recursive: true });
-  const path = ["/nowhere", join(root, "bin")].join(process.platform === "win32" ? ";" : ":");
-  assert.equal(nodeProgram({ execPath: "/opt/pi", bun: true, path }), join(root, "bin", basename(process.execPath)));
-  assert.equal(nodeProgram({ execPath: "/opt/pi", bun: true, path: "/nowhere" }), undefined);
 });
 
 test("the socket lies in a folder of the user's alone, by a path macOS accepts, and goes with it", (t) => {

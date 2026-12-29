@@ -19,7 +19,7 @@ for (const native of [false, true]) {
     });
     const host = recordingPi();
     const registrations = t.mock.method(host.pi, "registerCommand");
-    const { ctx, record } = recordingContext(dir, { model: { provider: "other", id: "other-model" } });
+    const { ctx, record } = recordingContext(dir, { mode: "rpc", model: { provider: "other", id: "other-model" } });
     await antigravity(host.pi);
     cleanUp(t, async () => {
       await host.emit("session_shutdown", { reason: "quit" }, ctx);

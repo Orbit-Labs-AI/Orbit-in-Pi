@@ -51,12 +51,16 @@ export class Alias {
   }
 
   context<T extends { messages: Context["messages"] }>(context: T): T {
+    const siblings = BOUND_REASONING.has(this.base) ? undefined : new Set(this.#siblings());
+    let changed = false;
     const messages = context.messages.map((message) => {
       if (message.role !== "assistant") return message;
-      const provider = this.#seenByBase(message.provider);
-      return provider === message.provider ? message : { ...message, provider };
+      const provider = this.#seenByBase(message.provider, siblings);
+      if (provider === message.provider) return message;
+      changed = true;
+      return { ...message, provider };
     });
-    return messages.every((message, index) => message === context.messages[index]) ? context : { ...context, messages };
+    return changed ? { ...context, messages } : context;
   }
 
   reply(model: Model<Api>, reply: AssistantMessageEventStream): AssistantMessageEventStream {
@@ -70,8 +74,8 @@ export class Alias {
     return lazyStream(model, async () => Object.assign(events(), { result: async () => claim(await reply.result()) }));
   }
 
-  #seenByBase(provider: string): string {
-    if (!BOUND_REASONING.has(this.base)) return this.#siblings().includes(provider) ? this.base : provider;
+  #seenByBase(provider: string, siblings: ReadonlySet<string> | undefined): string {
+    if (siblings) return siblings.has(provider) ? this.base : provider;
     if (provider === this.id) return this.base;
     return provider === this.base ? `${provider} (another account)` : provider;
   }

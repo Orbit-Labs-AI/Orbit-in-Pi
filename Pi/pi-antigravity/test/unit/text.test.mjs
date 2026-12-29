@@ -17,7 +17,7 @@ test("AGY's text reaches Pi without terminal control, and a huge output as its h
   assert.equal(event.args.CommandLine, "clear");
   assert.ok(event.output.length < 17 * 1024);
   assert.match(event.output, /^BEGIN[^]*characters not kept[^]*END$/);
-  assert.equal(event.block.data.length, 40_000, "a picture stays whole");
+  assert.deepEqual(event.block, { type: "image", mimeType: "image/png", bytes: 30_000 }, "of a picture its size");
 });
 
 test("one event keeps at most 128 KB of text in all, wherever it stands", () => {

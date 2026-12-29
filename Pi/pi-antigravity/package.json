@@ -1,7 +1,7 @@
 {
   "name": "@orbit-labs-ai/pi-antigravity",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.11",
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org/"
@@ -51,7 +51,7 @@
     "extensions": [
       "./index.ts"
     ],
-    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-antigravity/assets/screen.dark.png"
+    "image": "https://cdn.jsdelivr.net/npm/@orbit-labs-ai/pi-antigravity/assets/swarm.dark.png"
   },
   "scripts": {
     "test": "node ../../scripts/pi/test.mjs --tool .",

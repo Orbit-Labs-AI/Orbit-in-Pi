@@ -11,5 +11,9 @@ export async function loadBuiltins(): Promise<Builtins> {
     allowModelNetwork: false,
     refreshOnCreate: false,
   });
-  return new Map(runtime.getProviders().map((provider) => [provider.id, provider]));
+  try {
+    return new Map(runtime.getProviders().map((provider) => [provider.id, provider]));
+  } finally {
+    await runtime.dispose();
+  }
 }

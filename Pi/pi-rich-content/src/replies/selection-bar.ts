@@ -9,7 +9,7 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { SessionScope } from "../host/scope.ts";
-import type { Selections } from "../host/selections.ts";
+import type { ChatPlace, Selections } from "../host/selections.ts";
 import { formatKey } from "../kit/keys.ts";
 
 interface BarAction {
@@ -40,6 +40,13 @@ function buttonsFor(actions: readonly BarAction[], room: number): Button[] {
   };
   const buttons = laidOut(true);
   return (buttons.at(-1)?.to ?? 0) <= room ? buttons : laidOut(false);
+}
+
+/** The first row of something so high: below a passage, else above it, or over its last rows when it fills the chat. */
+export function rowBeside({ chat, rows }: ChatPlace, height = 1): number {
+  const lowest = chat.last - height + 1;
+  if (rows.last < lowest) return Math.max(rows.last + 1, chat.first);
+  return rows.first - height < chat.first ? lowest : Math.min(rows.first - height, lowest);
 }
 
 /** What can be done with a selection, in one line right beside it. It goes with the next click elsewhere or key. */
@@ -117,18 +124,15 @@ export class SelectionBar implements Component {
     this.hide();
   }
 
-  /** Below the selection, or above it where there is no row left; over its last row when it fills the chat. */
   get #row(): number | undefined {
-    const place = this.#selections.place;
-    if (!place) return undefined;
-    const { chat, rows } = place;
-    if (rows.last < chat.last) return rows.last + 1;
-    return rows.first > chat.first ? rows.first - 1 : chat.last;
+    const { place } = this.#selections;
+    return place && rowBeside(place);
   }
 
   get #buttons(): Button[] {
     const { left, right } = this.#selections.place?.chat ?? { left: 0, right: Number.POSITIVE_INFINITY };
-    return buttonsFor(this.#actions, right - left);
+    const room = right - left;
+    return buttonsFor(room < 28 ? this.#actions.slice(0, 2) : this.#actions, room);
   }
 
   get #width(): number {

@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { MockAgy } from "../../../../Pi/pi-antigravity/test/support/agy.mjs";
 import { cleanUp } from "../../testkit/cleanup.mjs";
@@ -28,9 +29,7 @@ async function localMcp(t) {
   };
   const server = createServer(async (request, response) => {
     if (request.method !== "POST") return response.writeHead(405).end();
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    const { method, params, id } = JSON.parse(body);
+    const { method, params, id } = await json(request);
     if (id === undefined) return response.writeHead(202).end();
     let result;
     if (method === "initialize")

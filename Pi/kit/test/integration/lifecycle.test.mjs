@@ -5,17 +5,23 @@ import test from "node:test";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { recordingContext, recordingPi } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { readJson, setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
-import { CHANGELOG_ENTRY } from "../../src/lifecycle/changelog-notice.ts";
+import { piProgram } from "../../../../scripts/pi/testkit/sandbox.mjs";
+import { Screen } from "../../../../scripts/pi/testkit/screen.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { PackageLifecycle } from "../../src/lifecycle/lifecycle.ts";
+import { NpmPackage } from "../../src/lifecycle/npm.ts";
 import { changelogKey } from "../../src/lifecycle/sources.ts";
-import { CHANGELOG, installed, RECORD, RESET_CHANGELOG, sample, SOURCE } from "../support/sample.mjs";
+import { installed, NPM_FOLDER, sample, SOURCE } from "../support/sample.mjs";
 
 const LATEST = SOURCE.replace("0.0.3", "0.0.4");
 const NPM_ANSWERS = async () => ({ code: 0, stdout: '"0.0.4"', stderr: "", killed: false });
 const settingsOf = (agentDir) => readJson(join(agentDir, "settings.json"));
 
 /** The package in a real agent folder; npm itself is replaced, since nothing may be installed from a registry. */
-function setup(t, { settings, context, exec = NPM_ANSWERS, npm = async () => undefined, ...pi } = {}) {
+function setup(
+  t,
+  { settings, context, exec = NPM_ANSWERS, npm = async () => undefined, folder = NPM_FOLDER, ...pi } = {},
+) {
   setEnv(t, { PI_OFFLINE: undefined });
   const agentDir = tempDir(t);
   const data = installed(agentDir, settings);
@@ -32,7 +38,7 @@ function setup(t, { settings, context, exec = NPM_ANSWERS, npm = async () => und
   t.mock.method(manager, "getLegacyGlobalNpmInstallPath", () => undefined);
   t.mock.method(DefaultPackageManager.prototype, "remove", async () => undefined);
   const { ctx, record, expire } = recordingContext(agentDir, context);
-  const lifecycle = new PackageLifecycle(recordingPi({ exec, ...pi }).pi, agentDir, sample(join(agentDir, "pkg")));
+  const lifecycle = new PackageLifecycle(recordingPi({ exec, ...pi }).pi, agentDir, sample(join(agentDir, folder)));
   return { agentDir, data, ctx, record, expire, lifecycle, last: () => record.notices.at(-1) };
 }
 
@@ -42,6 +48,47 @@ async function elsewhere(agentDir, change) {
   await change(other);
   await other.flush();
 }
+
+test(
+  "before an update you can read the rest of every plugin's notes and still say no",
+  { timeout: 10_000 },
+  async (t) => {
+    const screen = new Screen(t, { columns: 40, rows: 10 });
+    const app = setup(t, { context: { ui: screen.ui } });
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    t.after(() => delete process.stdout.isTTY);
+    t.mock.method(NpmPackage.prototype, "notes", async () =>
+      [
+        "## @orbit-labs-ai/sample 0.0.4",
+        "### Pi Metrics 0.0.4",
+        "#### Dashboard",
+        "- **Tabs fit.** Extra details.",
+        ...Array.from({ length: 30 }, (_, i) => "- More " + i),
+        "### Pi Rich Content 0.0.4",
+        "#### Comments",
+        "- **Edit replies.**",
+        "  Also after resuming.",
+      ].join("\n"),
+    );
+    const update = app.lifecycle.update(app.ctx);
+    await until(() => screen.text.includes("Update Pi Sample"), "the question");
+    assert.match(screen.text, /Enter read on/);
+    screen.press("end");
+    assert.match(screen.text, /Pi Rich Content: Edit replies\./);
+    assert.doesNotMatch(screen.text, /####|More 29/);
+    screen.clickOn("All notes");
+    assert.match(screen.text, /Dashboard[^]*Extra details/);
+    screen.press("end");
+    assert.match(screen.text, /More 29[^]*Also after resuming/);
+    assert.doesNotMatch(screen.text, /####|Enter Yes/);
+    screen.press("escape");
+    assert.match(screen.text, /Enter Yes/);
+    screen.press("escape");
+    await update;
+    assert.deepEqual(settingsOf(app.agentDir).packages, [SOURCE]);
+    assert.equal(app.record.reloads, 0);
+  },
+);
 
 test("a pinned registration is moved to the new version, with Pi's changelog record and other sessions' changes kept", async (t) => {
   const key = (source) => changelogKey({ source, scope: "user" });
@@ -53,9 +100,14 @@ test("a pinned registration is moved to the new version, with Pi's changelog rec
   let stopped = 0;
   await app.lifecycle.update(app.ctx, async () => void stopped++);
   assert.match(app.record.questions[0].title, /Update Pi Sample 0\.0\.3 → 0\.0\.4\?/);
+  assert.match(app.record.questions[0].message, /shows what's new at its next start/);
+  assert.doesNotMatch(app.record.questions[0].message, /What's new since/);
   assert.deepEqual(settingsOf(app.agentDir).packages, [{ source: LATEST, extensions: ["x"] }, "npm:added"]);
   assert.deepEqual(settingsOf(app.agentDir).extensionChangelogVersions, { other: "1.0.0", [key(LATEST)]: "0.0.2" });
-  assert.deepEqual([stopped, app.record.reloads, app.last().message], [1, 1, "Pi Sample 0.0.4 installed. Reloading…"]);
+  assert.deepEqual(
+    [stopped, app.record.reloads, app.last().message],
+    [1, 1, "Reloaded. Pi Sample 0.0.4 is installed."],
+  );
 });
 
 test("an unpinned registration is updated in place, and one under an earlier name moves to the current one", async (t) => {
@@ -64,11 +116,14 @@ test("an unpinned registration is updated in place, and one under an earlier nam
   assert.deepEqual(settingsOf(plain.agentDir).packages, ["npm:@orbit-labs-ai/pi-sample"]);
   t.mock.restoreAll();
   const renamed = setup(t, {
+    folder: "npm/node_modules/@orbit/pi-sample",
     settings: { packages: ["npm:@orbit/pi-sample@0.0.1", "npm:other"] },
     exec: async () => ({ code: 0, stdout: '"0.0.3"' }),
   });
+  writeFiles(renamed.lifecycle.identity.root, { "package.json": { name: "@orbit/pi-sample", version: "0.0.1" } });
   await renamed.lifecycle.update(renamed.ctx);
   assert.deepEqual(settingsOf(renamed.agentDir).packages.toSorted(), ["npm:other", SOURCE].toSorted());
+  assert.equal(renamed.record.reloads, 1, renamed.last().message);
 });
 
 test("an update that finds its registration gone, or fails half way, says what is installed now", async (t) => {
@@ -146,7 +201,7 @@ test("an uninstall removes the registration, the data, the models and what refer
     setModel: async (model) => (moved.push(model.id), true),
   });
   const ran = [];
-  await app.lifecycle.uninstall(app.ctx, {
+  await app.lifecycle.uninstall(app.ctx, () => ({
     paths: [app.data, join(app.data, "logs")],
     providerPrefixes: ["sample/"],
     signIns: ["sample-2"],
@@ -160,7 +215,7 @@ test("an uninstall removes the registration, the data, the models and what refer
     ],
     stop: async () => void ran.push(existsSync(app.data)),
     freeze: () => void ran.push("frozen"),
-  });
+  }));
   const { message } = app.record.questions[0];
   assert.match(
     message,
@@ -178,15 +233,31 @@ test("an uninstall removes the registration, the data, the models and what refer
     enabled: true,
     modelOverrides: { "anthropic/claude": { reserveTokens: 2 } },
   });
-  assert.deepEqual(
-    [existsSync(app.data), moved, app.record.reloads],
-    [false, ["claude"], 0],
-    "a reload would clear the notes",
-  );
+  assert.deepEqual([existsSync(app.data), moved, app.record.reloads], [false, ["claude"], 1]);
   assert.match(
     app.last().message,
-    /was removed\. Run \/reload to unload it\..*moved from sample\/a to anthropic\/claude.*This session now uses anthropic\/claude/s,
+    /^Reloaded\. Pi Sample was removed\.\n.*moved from sample\/a to anthropic\/claude.*This session now uses anthropic\/claude/s,
   );
+});
+
+test("what an update and an uninstall did is said after the reload, which clears the chat, or how to go on without one", async (t) => {
+  for (const [command, done, next] of [
+    ["update", "Pi Sample 0.0.4 is installed.", "Run /reload to load it."],
+    ["uninstall", "Pi Sample was removed.", "Run /reload to unload it."],
+  ]) {
+    const run = async (reload) => {
+      const app = setup(t, { context: { reload: () => reload(app) } });
+      await app.lifecycle[command](app.ctx, command === "uninstall" ? () => ({ paths: [app.data] }) : undefined);
+      t.mock.restoreAll();
+      return app.record.notices.map(({ message }) => message);
+    };
+    const cleared = await run(async ({ record, expire }) => {
+      record.notices.length = 0;
+      expire();
+    });
+    assert.deepEqual(cleared, ["Reloaded. " + done]);
+    assert.deepEqual(await run(async () => {}), [done + " " + next], "Pi refuses during a turn");
+  }
 });
 
 for (const [obstacle, prepare, reason] of [
@@ -225,7 +296,7 @@ for (const [obstacle, prepare, reason] of [
     async (t) => {
       const app = setup(t, { settings: { enabledModels: ["sample/a"] } });
       const plan = { paths: [app.data], providerPrefixes: ["sample/"], ...prepare(app, t) };
-      await app.lifecycle.uninstall(app.ctx, plan);
+      await app.lifecycle.uninstall(app.ctx, () => plan);
       assert.equal(app.last().level, "error");
       assert.match(app.last().message, reason);
       assert.equal(readFileSync(join(app.data, "data.txt"), "utf8"), "keep");
@@ -238,77 +309,18 @@ for (const [obstacle, prepare, reason] of [
 
 test("an uninstall waits for a turn to end, and a package loaded with -e is only unloaded", async (t) => {
   const busy = setup(t, { context: { isIdle: () => false } });
-  await busy.lifecycle.uninstall(busy.ctx, { paths: [busy.data] });
+  await busy.lifecycle.uninstall(busy.ctx, () => ({ paths: [busy.data] }));
   assert.deepEqual([busy.record.questions, busy.last().level], [[], "warning"]);
   t.mock.restoreAll();
   const loose = setup(t, { settings: { packages: [] } });
-  await loose.lifecycle.uninstall(loose.ctx, { paths: [loose.data] });
+  await loose.lifecycle.uninstall(loose.ctx, () => ({ paths: [loose.data] }));
   assert.match(loose.last().message, /Stop passing it with -e/);
   assert.equal(existsSync(loose.data), false);
 });
 
-test("a shared changelog entry has one renderer per session even when several packages load it", async (t) => {
-  const agentDir = tempDir(t);
-  const { ctx } = recordingContext(agentDir);
-  const hosts = ["first", "second"].map((name) => {
-    const host = recordingPi();
-    const pkg = sample(join(agentDir, name));
-    new PackageLifecycle(host.pi, agentDir, { ...pkg, packageName: name }).register(host.pi);
-    return host;
-  });
-  const event = { type: "session_start", reason: "startup" };
-  for (const host of hosts) await host.emit("session_start", event, ctx);
-  assert.deepEqual(
-    hosts.map((host) => host.renderers.has(CHANGELOG_ENTRY)),
-    [true, false],
-  );
-  // Pi builds the registry anew on reload. The first package might be gone by then.
-  await hosts[1].emit("session_start", { type: "session_start", reason: "reload" }, ctx);
-  assert.ok(hosts[1].renderers.has(CHANGELOG_ENTRY));
-});
-
-const pinned = (version) => SOURCE.replace("0.0.3", version);
-const key = (version) => changelogKey({ source: pinned(version), scope: "user" });
-
-/** What the package shows by itself when Pi starts twice after an update by hand, with these records of Pi's. */
-async function startAfterUpdate(t, records, { version = "0.0.5", changelog = CHANGELOG, entries = [] } = {}) {
-  const agentDir = tempDir(t);
-  writeFiles(agentDir, {
-    "pkg/CHANGELOG.md": changelog,
-    "pi-sample/state.json": RECORD,
-    "settings.json": { packages: [pinned(version)], extensionChangelogVersions: records },
-  });
-  const api = recordingPi();
-  new PackageLifecycle(api.pi, agentDir, sample(join(agentDir, "pkg"), { version })).register(api.pi);
-  const { ctx } = recordingContext(agentDir, { branch: entries });
-  for (let time = 0; time < 2; time++) await api.emit("session_start", { reason: "startup" }, ctx);
-  return api.entries;
-}
-
-test("notes that Pi skips after a manual update are shown once, in a new session, and never when Pi shows them", async (t) => {
-  const start = (records, entries) => startAfterUpdate(t, records, { entries });
-  const [shown, ...more] = await start({ [key("0.0.4")]: "0.0.4", [key("0.0.3")]: "0.0.3" });
-  assert.deepEqual([shown.customType, shown.data.from, shown.data.to, more], [CHANGELOG_ENTRY, "0.0.4", "0.0.5", []]);
-  assert.match(shown.data.markdown, /pi-sample 0\.0\.5/);
-  assert.doesNotMatch(shown.data.markdown, /0\.0\.4 —/);
-  assert.deepEqual(await start({ [key("0.0.5")]: "0.0.3" }), [], "Pi has a record for this source and shows them");
-  assert.deepEqual(await start({}), [], "a first install");
-  assert.deepEqual(await start({ [key("0.0.4")]: "0.0.4" }, [{ type: "message" }]), [], "a resumed session");
-});
-
-test("after a version reset, a manual update shows what is new since the last release seen, not since the highest number", async (t) => {
-  const releases = async (...seen) => {
-    const records = Object.fromEntries(seen.map((version) => [key(version), version]));
-    const shown = await startAfterUpdate(t, records, { version: "0.1.1", changelog: RESET_CHANGELOG });
-    return shown.map(({ data }) => [data.from, ...data.markdown.match(/\d+\.\d+\.\d+/g)]);
-  };
-  assert.deepEqual(await releases("0.1.10", "0.1.0"), [["0.1.0", "0.1.1"]]);
-  assert.deepEqual(await releases("0.1.10", "0.1.9"), [["0.1.10", "0.1.1", "0.1.0"]]);
-  assert.deepEqual(await releases("0.1.0", "0.1.12"), [], "a downgrade");
-});
-
 test("uninstall resolves user and project registrations where Pi stored each one, never against cwd", async (t) => {
   const app = setup(t, {
+    folder: "pkg",
     settings: { packages: ["./pkg", { source: "./project/pkg", skills: [] }] },
     context: { isProjectTrusted: () => true },
   });
@@ -318,7 +330,7 @@ test("uninstall resolves user and project registrations where Pi stored each one
     "project/pkg/index.ts": "",
     "project/.pi/settings.json": { packages: [{ source: "../../pkg", extensions: [] }, "../pkg"] },
   });
-  await app.lifecycle.uninstall(app.ctx, { paths: [app.data] });
+  await app.lifecycle.uninstall(app.ctx, () => ({ paths: [app.data] }));
   assert.deepEqual(settingsOf(app.agentDir).packages, [{ source: "./project/pkg", skills: [] }]);
   assert.deepEqual(settingsOf(join(app.ctx.cwd, ".pi")).packages, ["../pkg"]);
   assert.equal(existsSync(app.data), false);
@@ -328,12 +340,12 @@ test("if Pi did not persist a removal the package keeps its data and stays live"
   const app = setup(t);
   t.mock.method(SettingsManager.prototype, "setPackages", () => {});
   let frozen = false;
-  await app.lifecycle.uninstall(app.ctx, {
+  await app.lifecycle.uninstall(app.ctx, () => ({
     paths: [app.data],
     freeze: () => {
       frozen = true;
     },
-  });
+  }));
   assert.equal(existsSync(app.data), true);
   assert.equal(frozen, false);
   assert.match(app.last().message, /its data was kept/);
@@ -345,14 +357,14 @@ for (const providerPrefixes of [[], ["sample/"]])
     async (t) => {
       const app = setup(t);
       writeFiles(app.agentDir, { "auth.json": { dummy: {} } });
-      await app.lifecycle.uninstall(app.ctx, {
+      await app.lifecycle.uninstall(app.ctx, () => ({
         paths: [app.data],
         providerPrefixes,
         signIns: ["dummy"],
         steps: [{ label: "Reinstall", run: () => elsewhere(app.agentDir, (other) => other.setPackages([SOURCE])) }],
-      });
+      }));
       assert.match(app.last().message, /partly removed.*registrations changed/is);
-      assert.doesNotMatch(app.last().message, /stay signed in|logout/i);
+      assert.doesNotMatch(app.last().message, /signed in|logout/i);
       assert.equal(app.record.reloads, 0);
     },
   );
@@ -422,7 +434,7 @@ test("an invalid scope cannot block removing other model references", async (t) 
     settings: { enabledModels: ["sample/a", "anthropic/[z-a]"] },
     context: { modelRegistry: { getAvailable: () => [{ provider: "anthropic", id: "claude" }] } },
   });
-  await app.lifecycle.uninstall(app.ctx, { paths: [], providerPrefixes: ["sample/"] });
+  await app.lifecycle.uninstall(app.ctx, () => ({ paths: [], providerPrefixes: ["sample/"] }));
   assert.deepEqual(settingsOf(app.agentDir).enabledModels, ["anthropic/[z-a]"]);
 });
 
@@ -468,17 +480,36 @@ test("an announcement nobody sees never runs npm or consumes a check", async (t)
   assert.equal(app.lifecycle.log.checkDue(), true);
 });
 
+test("uninstall signs out only the same accounts the user agreed to remove", async (t) => {
+  const app = setup(t);
+  const { argv } = process;
+  t.after(() => (process.argv = argv));
+  process.argv = [process.execPath, piProgram()];
+  const save = (key) =>
+    writeFiles(app.agentDir, {
+      "auth.json": { replaced: { type: "api_key", key }, same: { type: "api_key", key: "fixture" } },
+    });
+  save("before");
+  await app.lifecycle.uninstall(app.ctx, () => ({
+    paths: [],
+    signIns: ["replaced", "same"],
+    steps: [{ label: "Clean up", run: () => save("after") }],
+  }));
+  assert.deepEqual(readJson(join(app.agentDir, "auth.json")), { replaced: { type: "api_key", key: "after" } });
+  assert.match(app.last().message, /Still signed in: replaced/);
+});
+
 test("a large Pi auth file still lists the sign-ins that uninstall would remove", async (t) => {
   const app = setup(t);
   writeFiles(app.agentDir, { "auth.json": { padding: "x".repeat(300 * 1024), dummy: {} } });
-  await app.lifecycle.uninstall(app.ctx, { paths: [], signIns: ["dummy"] });
+  await app.lifecycle.uninstall(app.ctx, () => ({ paths: [], signIns: ["dummy"] }));
   assert.match(app.record.questions[0].message, /Sign out dummy/);
-  assert.match(app.last().message, /dummy stay signed in/);
+  assert.match(app.last().message, /Still signed in: dummy/);
 });
 
 test("uninstall started by a flag asks for a restart rather than promising a reload", async (t) => {
   const app = setup(t, { context: { reload: undefined } });
-  await app.lifecycle.uninstall(app.ctx, { paths: [] });
+  await app.lifecycle.uninstall(app.ctx, () => ({ paths: [] }));
   assert.match(app.record.questions[0].message, /Restart Pi/);
   assert.doesNotMatch(app.record.questions[0].message, /Pi reloads/);
   assert.match(app.last().message, /Restart Pi/);
@@ -487,12 +518,12 @@ test("uninstall started by a flag asks for a restart rather than promising a rel
 test("neither a file name nor an uninstall failure can steer the terminal", async (t) => {
   const app = setup(t);
   writeFiles(app.data, { "bad\u202ename": "" });
-  await app.lifecycle.uninstall(app.ctx, {
+  await app.lifecycle.uninstall(app.ctx, () => ({
     paths: [join(app.data, "bad\u202ename")],
     stop: async () => {
       throw Error("bad\u202epath");
     },
-  });
+  }));
   assert.doesNotMatch(app.record.questions[0].message, /\u202e/);
   assert.doesNotMatch(app.last().message, /\u202e/);
 });

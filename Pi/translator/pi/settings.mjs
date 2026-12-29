@@ -1,217 +1,128 @@
 import { FEATURES, LOCKED, THINKING_LEVELS, TOOL } from "../shared/features.mjs";
-import { displayText } from "../shared/preview.mjs";
+import { List } from "../src/kit/layout/list.ts";
 
-export function createSettingsPanel(
-  tui,
-  theme,
-  keybindings,
-  { getState, getModels, onChange, onClose, shortcutKeys, onShortcut },
-  { SettingsList, SelectList, Input, decodeKittyPrintable, fuzzyFilter, matchesKey, truncateToWidth },
-) {
-  let disposed = false,
-    focused = false,
-    search,
-    help = false;
-  let requestedThinking, effectiveThinking;
-  const listTop = 2,
-    maxWidth = 80;
-  const settingsTheme = {
-    label: (text, selected) => theme.fg(selected ? "accent" : "text", text),
-    value(text, selected) {
-      if (["on", "off", "LOCKED"].includes(text)) {
-        const color = text === "LOCKED" ? "warning" : text === "on" ? "success" : "dim";
-        return theme.fg(color, `[ ${text.toUpperCase().padEnd(3)} ]`);
-      }
-      const value = theme.fg(selected ? "accent" : "muted", text);
-      // Decorate only the display; native cycling still uses the raw level.
-      return text === requestedThinking && effectiveThinking !== requestedThinking
-        ? value + theme.fg("warning", ` → ${effectiveThinking}`)
-        : value;
+const modelId = (model) => (model ? `${model.provider}/${model.id}` : "follow");
+const actual = (requested, effective) => (requested === effective ? requested : `${requested} → ${effective}`);
+const names = { ...Object.fromEntries(FEATURES.map(({ id, label }) => [id, label])), cancel: "cancel" };
+
+// Pi parses modifiers in this order, independently of their order in the config.
+function parsed(key) {
+  const parts = key.split("+"),
+    name = parts.pop();
+  return [...["shift", "ctrl", "alt", "super"].filter((part) => parts.includes(part)), name].join("+");
+}
+
+function rows(state) {
+  if (!state) return [];
+  const { config, locked, translator: t } = state;
+  return [
+    ...FEATURES.map(({ label, field, description }) => {
+      const disabled = locked && field === "enabled";
+      return {
+        label,
+        field,
+        value: disabled ? "LOCKED" : config[field] ? "ON" : "OFF",
+        note: disabled ? LOCKED : description,
+        disabled,
+      };
+    }),
+    {
+      label: "Model",
+      field: "model",
+      value: config.model ? t.selected + (t.model ? "" : " · unavailable") : `Follow session · ${t.actual}`,
+      note: "Choose a model for translations on this branch. The main model stays the same.",
     },
-    description: (text) => theme.fg("dim", text),
-    cursor: theme.fg("accent", "› "),
-    hint: () => theme.fg("dim", `  ↑↓ move · Enter/Space change · ? ${help ? "less" : "help"} · Esc close`),
-  };
-  const selectTheme = {
-    selectedPrefix: (text) => theme.fg("accent", text),
-    selectedText: (text) => theme.fg("accent", text),
-    description: (text) => theme.fg("muted", text),
-    scrollInfo: (text) => theme.fg("dim", text),
-    noMatch: (text) => theme.fg("warning", text.replace("commands", "models")),
-  };
-  const modelPicker = (_current, done) => {
-    const state = getState();
-    const selected = state?.config.model ? `${state.config.provider}/${state.config.model}` : "follow";
-    const models = getModels().toSorted((a, b) => `${a.provider}/${a.id}`.localeCompare(`${b.provider}/${b.id}`));
-    const items = [
-      { value: "follow", label: "Follow session", description: "Use the current session model" },
-      ...models.map((model) => ({
-        value: `${model.provider}/${model.id}`,
-        label: displayText(`${model.provider}/${model.id}`),
-        description: displayText(model.name || (model.reasoning ? "Reasoning model" : "Non-reasoning model")),
-      })),
-    ];
-    const input = (search = new Input({ placeholder: "Search provider or model…" }));
-    input.focused = focused;
-    const finish = (value) => {
-      search = undefined;
-      done(value);
-    };
-    const makeList = (choices) => {
-      const component = new SelectList(choices, 8, selectTheme);
-      component.onSelect = (item) => finish(item.value);
-      component.onCancel = () => finish();
-      return component;
-    };
-    let list = makeList(items);
-    list.setSelectedIndex(
-      Math.max(
-        0,
-        items.findIndex((item) => item.value === selected),
-      ),
-    );
-    return {
-      render(width) {
-        return [
-          ...input.render(width),
-          "",
-          ...list.render(width),
-          "",
-          theme.fg("dim", "↑↓ select · Enter apply · Esc back"),
-        ];
-      },
-      invalidate() {
-        input.invalidate();
-        list.invalidate();
-      },
-      handleInput(data) {
-        if (
-          ["up", "down", "pageUp", "pageDown", "confirm", "cancel"].some((action) =>
-            keybindings.matches(data, `tui.select.${action}`),
-          )
-        ) {
-          list.handleInput(data);
-        } else {
-          const query = input.getValue();
-          input.handleInput(data);
-          if (input.getValue() !== query) {
-            list = makeList(fuzzyFilter(items, input.getValue(), (item) => `${item.label} ${item.description}`));
-          }
-        }
-      },
-      handleMouse(event) {
-        if (event.y === 0) return input.handleMouse(event);
-        if (event.y >= 2) return list.handleMouse({ ...event, y: event.y - 2 });
-      },
-    };
-  };
-  const items = [
-    ...FEATURES.map(({ field, label }) => ({ id: field, label, currentValue: "", values: ["on", "off"] })),
-    { id: "model", label: "Model", currentValue: "", submenu: modelPicker },
-    { id: "thinkingLevel", label: "Thinking", currentValue: "", values: [...THINKING_LEVELS] },
+    {
+      label: "Thinking",
+      field: "thinkingLevel",
+      value: actual(t.requested, t.effective),
+      note: `Requested ${t.requested} · effective ${t.effective} (${t.reason}).`,
+    },
   ];
-  const list = new SettingsList(
-    items,
-    items.length,
-    settingsTheme,
-    (field, value) => {
-      if (!disposed && getState()) onChange(field, value);
+}
+
+export function showSettings(ctx, options, showPanel) {
+  const { getState, getModels, onChange, thinkingLevel, signal } = options;
+  const shortcuts = Object.entries(options.keys)
+    .filter(([, key]) => key)
+    .map(([name, key]) => ({
+      key: parsed(key),
+      label: names[name],
+      rank: 6,
+      run: () => options.onShortcut(name),
+    }));
+  const paint = (text) => ctx.ui.theme.fg("accent", text);
+  return showPanel(
+    ctx.ui,
+    (panel) => {
+      options.onMount(() => panel.redraw());
+      const pick = (field, selected, choices) => {
+        const list = new List(panel, {
+          ...choices,
+          empty: "No choices available.",
+          actions: () => shortcuts,
+          choose: {
+            label: "choose",
+            run: (item) => {
+              panel.back();
+              onChange(field, choices.id(item));
+            },
+          },
+        });
+        list.select(selected);
+        panel.open(list);
+      };
+      const change = ({ field, disabled }) => {
+        const state = getState();
+        if (!state || disabled) return;
+        const { config, translator: t } = state;
+        if (field === "model") {
+          const models = [null, ...getModels().toSorted((a, b) => modelId(a).localeCompare(modelId(b)))];
+          pick(field, config.model ? t.selected : "follow", {
+            title: "Translation model",
+            items: () => models,
+            id: modelId,
+            find: true,
+            columns: [
+              { head: "Model", min: 14, lines: 3, cell: (m) => m?.id ?? "Follow session", paint },
+              { head: "Provider", min: 10, lines: 2, cell: (m) => m?.provider ?? ctx.model?.provider ?? "" },
+              {
+                head: "Thinking",
+                rank: 2,
+                cell: (m) => (m || ctx.model ? thinkingLevel(m ?? ctx.model, t.requested) : "unavailable"),
+              },
+              { head: "Name", rank: 3, min: 10, cell: (m) => (m ? (m.name ?? "") : (ctx.model?.id ?? "unavailable")) },
+            ],
+          });
+        } else if (field === "thinkingLevel") {
+          pick(field, t.requested, {
+            title: "Translation thinking",
+            items: () => THINKING_LEVELS,
+            id: (level) => level,
+            columns: [
+              { head: "Request", min: 6, cell: (level) => level, paint },
+              { head: "Effective", cell: (level) => (t.model ? thinkingLevel(t.model, level) : "unavailable") },
+            ],
+          });
+        } else onChange(field, "toggle");
+      };
+      const settings = new List(panel, {
+        title: `${TOOL} · this branch`,
+        items: () => rows(getState()),
+        id: (row) => row.field,
+        columns: [
+          { head: "", min: 11, cell: (row) => row.label },
+          { head: "", min: 12, lines: 3, cell: (row) => row.value, paint },
+        ],
+        empty: "Settings unavailable. Check the config file.",
+        note: (row) => row.note,
+        detail: (row) => ({ title: row.label, body: [row.value, "", row.note], actions: shortcuts }),
+        actions: (row) =>
+          row ? [{ key: "?", label: "about", run: () => settings.open(row.field) }, ...shortcuts] : [],
+        choose: { label: "change", run: change },
+      });
+      return settings;
     },
-    () => {
-      if (!disposed) onClose();
-    },
+    { signal },
   );
-  const sync = () => {
-    const state = getState();
-    if (!state) return;
-    const { config, locked, translator } = state;
-    for (const { field } of FEATURES) list.updateValue(field, config[field] ? "on" : "off");
-    items[0].values = locked ? [] : ["on", "off"];
-    if (locked) list.updateValue("enabled", "LOCKED");
-    const model =
-      translator.actual === "unavailable"
-        ? `${translator.selected} · unavailable`
-        : config.model
-          ? translator.selected
-          : `${translator.selected} · ${translator.actual}`;
-    list.updateValue("model", displayText(model));
-    list.updateValue("thinkingLevel", config.thinkingLevel);
-    requestedThinking = translator.requested;
-    effectiveThinking = translator.effective;
-    for (const item of items) {
-      item.description = undefined;
-      if (!help) continue;
-      if (item.id === "model") {
-        item.description = `Model: ${displayText(translator.actual)}. Translator only; main model and thinking stay unchanged.`;
-      } else if (item.id === "thinkingLevel") {
-        item.description = `Thinking: requested ${translator.requested} · effective ${translator.effective} (${translator.reason}).`;
-      } else {
-        item.description = FEATURES.find(({ field }) => field === item.id).description;
-        if (item.id === "enabled" && locked) item.description = `${LOCKED} ${item.description}`;
-        item.description += " Ctrl+Alt+C cancels pending translations.";
-      }
-    }
-    return state;
-  };
-  return {
-    get focused() {
-      return focused;
-    },
-    set focused(value) {
-      focused = value;
-      if (search) search.focused = value;
-    },
-    update() {
-      if (!disposed) tui.requestRender();
-    },
-    invalidate() {
-      settingsTheme.cursor = theme.fg("accent", "› ");
-      list.invalidate();
-    },
-    dispose() {
-      disposed = true;
-      if (search) search.focused = false;
-      search = undefined;
-    },
-    render(width) {
-      if (disposed || width < 1) return [];
-      let state;
-      try {
-        state = sync();
-      } catch {
-        /* A broken config must not break terminal rendering. */
-      }
-      if (!state) return [truncateToWidth(theme.fg("warning", `${TOOL} settings unavailable · Esc to close`), width)];
-      const panelWidth = Math.min(width, maxWidth);
-      const lines = [
-        theme.fg("accent", TOOL) + theme.fg("dim", search ? " · Model" : " · this branch"),
-        "",
-        ...list.render(Math.max(5, panelWidth)),
-      ];
-      return lines.map((line) => truncateToWidth(line, panelWidth));
-    },
-    handleInput(data) {
-      if (disposed) return;
-      try {
-        const shortcut = shortcutKeys.find((key) => matchesKey(data, key));
-        if (shortcut) onShortcut(shortcut);
-        else if (!search && (matchesKey(data, "?") || decodeKittyPrintable(data) === "?")) help = !help;
-        else if (sync()) list.handleInput(data);
-        else if (keybindings.matches(data, "tui.select.cancel")) onClose();
-      } catch {
-        if (keybindings.matches(data, "tui.select.cancel")) onClose();
-      }
-      tui.requestRender();
-    },
-    handleMouse(event) {
-      if (disposed || event.y < listTop || event.x >= maxWidth) return;
-      try {
-        if (sync()) return list.handleMouse({ ...event, y: event.y - listTop, width: Math.min(event.width, maxWidth) });
-      } catch {
-        /* A stale or broken configuration must not reject terminal input. */
-      } finally {
-        tui.requestRender();
-      }
-    },
-  };
 }

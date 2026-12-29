@@ -1,3 +1,4 @@
+import { shellQuote } from "../kit/programs.ts";
 import { runInstallCommand } from "./process.ts";
 import { inspectTerminalSetup, type TerminalSetup } from "./setup.ts";
 
@@ -90,6 +91,6 @@ export async function offerTerminalInstallation(options: TerminalInstallOptions)
 /** Display a POSIX command without interpreting paths or allowing terminal-control injection. */
 export function installationCommand(recipe: Recipe): string {
   return [recipe.command, ...recipe.args]
-    .map((value) => `'${value.replace(/[\x00-\x1f\x7f-\x9f]/gu, "?").replaceAll("'", "'\\''")}'`)
+    .map((value) => shellQuote(value.replace(/[\x00-\x1f\x7f-\x9f]/gu, "?")))
     .join(" ");
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
 import {
   decodePromptResult,
@@ -9,6 +10,7 @@ import {
 } from "../../src/acp/decode.ts";
 import { AcpAuthError, isSessionNotFoundError, translateAcpError } from "../../src/acp/errors.ts";
 import { JsonRpcResponseError, JsonRpcTimeoutError } from "../../src/acp/jsonrpc.ts";
+import { callState } from "../../src/acp/tool-calls.ts";
 import { askQuestionsOf } from "../../src/acp/tool-details.ts";
 import { parseAcpUpdate } from "../../src/acp/updates.ts";
 import { addAcpPromptUsage, endingOf, parseAcpPromptUsage } from "../../src/acp/usage.ts";
@@ -71,12 +73,21 @@ test("the output of a tool is read from its text, its result object or its error
     [{}, undefined],
   ];
   for (const [extra, expected] of outputs) assert.equal(news("completed", extra).output, expected);
+  for (const [extra, expected] of outputs) assert.equal(call({ status: "completed", ...extra }).output, expected);
+  assert.equal(call({ status: "pending", content: [{ type: "text", text: "Run make?" }] }).output, undefined);
   assert.equal(news("failed").output, "tool failed");
-  assert.equal(
-    news("failed", { rawOutput: { error: "Tool was approved but never executed" } }),
-    undefined,
-    "no failure at all",
-  );
+});
+
+test("a call AGY approved and then never made is over, and no failure", () => {
+  const { status, output } = news("failed", { rawOutput: { error: "Tool was approved but never executed" } });
+  assert.deepEqual([callState(status), output], ["not made", undefined]);
+});
+
+test("a call AGY hands on for one of its agents names the agent's conversation", () => {
+  const id = randomUUID();
+  assert.equal(call({ toolCallId: `${id}:call_12` }).agentId, id);
+  assert.equal(news("completed", { toolCallId: `${id}:call_12` }).agentId, id);
+  for (const own of ["call_12", "functions.read:0", id]) assert.equal(call({ toolCallId: own }).agentId, undefined);
 });
 
 test("every edit of a call is kept", () => {
@@ -120,7 +131,13 @@ test("plans, windows, commands and modes are read, and news of a kind nobody her
     size: 1_048_576,
   });
   const commands = [{ name: "swarm", description: "Run one", input: { hint: "<task>" } }];
-  assert.deepEqual(read("available_commands_update", { availableCommands: [...commands, {}] }).commands, commands);
+  const invalid = [{}, { name: "two words" }, { name: "change\n/goal" }, { name: "\x1b[31mred" }];
+  assert.deepEqual(
+    read("available_commands_update", { availableCommands: [...commands, ...invalid] }).commands,
+    commands,
+  );
+  assert.equal(read("available_commands_update", {}), undefined, "not a list refusing every command");
+  assert.deepEqual(read("available_commands_update", { availableCommands: [] }).commands, []);
   assert.deepEqual(read("current_mode_update", { currentModeId: "plan" }), { type: "mode_update", mode: "plan" });
   assert.equal(read("config_option_update", {}), undefined, "the connection keeps these itself");
   const preview = { sessionUpdate: "future_preview", uri: "file:///a.png" };

@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { test } from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Chrome } from "../../src/browser/chrome.ts";
+import { PageReplies } from "../../src/browser/page-replies.ts";
 import { documents } from "../support/documents.mjs";
 import { at } from "../support/pages.mjs";
 
@@ -99,6 +100,93 @@ test("a shortcut answers to what is selected, also without the bar, and says whe
   assert.equal((await f.said("aside"))[0].text, "Nobody expected that.");
 });
 
+test("a comment goes out however long it took, and once; one that cannot go out stays in its field with the reason", async (t) => {
+  const f = documents(t);
+  const page = await f.open("board.html", BOARD);
+  const write = async (words) => {
+    await f.dragText(page, "Nobody", "that");
+    await opened(f, "bar");
+    await page.replies.act("reply");
+    await opened(f, "field");
+    await f.type(page, words);
+  };
+  const now = performance.now.bind(performance);
+  await write("Who had?");
+  const later = t.mock.method(performance, "now", () => now() + 60_000);
+  assert.equal(await page.replies.act("aside"), true);
+  assert.equal((await f.said("aside"))[0].comment, "Who had?", "the shortcut is the user's wish in itself");
+  await opened(f, "");
+  later.mock.restore();
+  await write("And why?");
+  const { heard } = PageReplies.prototype;
+  const busy = t.mock.method(PageReplies.prototype, "heard", function (payload) {
+    const slow = JSON.parse(payload).type === "reply" && t.mock.method(performance, "now", () => now() + 60_000);
+    heard.call(this, payload);
+    if (slow) slow.mock.restore();
+  });
+  await f.key(page, "Enter");
+  assert.match((await f.said("notice"))[0], /nothing was sent/);
+  busy.mock.restore();
+  assert.equal((await f.replies()).open, "field");
+  assert.deepEqual(await f.said("quote", 0), []);
+  await Promise.all([f.key(page, "Enter"), f.key(page, "Enter")]);
+  await opened(f, "");
+  assert.deepEqual(
+    (await f.said()).map(({ comment }) => comment),
+    ["And why?"],
+  );
+});
+
+test("the keyboard presses the button it is on: Enter on Cancel sends nothing", async (t) => {
+  const f = documents(t);
+  const page = await f.open("board.html", BOARD);
+  for (const [tabs, sent] of [
+    [1, []],
+    [2, ["Who had?"]],
+  ]) {
+    await f.dragText(page, "Nobody", "that");
+    await opened(f, "bar");
+    await page.replies.act("reply");
+    await opened(f, "field");
+    await f.type(page, "Who had?");
+    for (let i = 0; i < tabs; i++) await f.key(page, "Tab", 9);
+    await f.key(page, "Enter");
+    // Cancel asks before it throws words away, as Escape does.
+    if (tabs === 1) await f.key(page, "Enter");
+    await opened(f, "");
+    assert.deepEqual(
+      (await f.said("quote", sent.length)).map(({ comment }) => comment),
+      sent,
+    );
+  }
+});
+
+test("a page that stops every click and keeps the keyboard in its dialog has no say in the bar and the field", async (t) => {
+  const f = documents(t);
+  const page = await f.open(
+    "strict.html",
+    `${BOARD}<script>
+      globalThis.seen = [];
+      for (const name of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "contextmenu"])
+        addEventListener(name, (event) => { seen.push(event.target.localName); event.stopImmediatePropagation(); }, true);
+      const keep = () => document.querySelector("#go").focus();
+      document.addEventListener("focusin", ({ target }) => { if (target.id !== "go") keep(); }, true);
+      document.querySelector("#go").addEventListener("blur", ({ relatedTarget }) => { if (relatedTarget) keep(); });
+      keep();
+    </script>`,
+  );
+  await f.dragText(page, "Nobody", "that");
+  await opened(f, "bar");
+  await f.pressButton(page, "Reply");
+  await opened(f, "field");
+  await f.type(page, "Who had?");
+  await f.pressButton(page, "Save");
+  assert.equal((await f.said())[0].comment, "Who had?");
+  await opened(f, "");
+  const seen = await f.evaluate("seen");
+  assert.ok(seen.includes("p") && !seen.includes("pi-replies"), String(seen));
+});
+
 test("a page can neither answer by itself, nor see a comment, nor send something on the strength of its keys", async (t) => {
   const f = documents(t);
   const page = await f.open(
@@ -141,6 +229,77 @@ test("a page can neither answer by itself, nor see a comment, nor send something
   assert.equal((await f.said())[0].comment, "Why? Really?");
 });
 
+test("a page can neither change nor read a comment, nor have the words that are typed for it", async (t) => {
+  const f = documents(t);
+  const page = await f.open(
+    "greedy.html",
+    `${BOARD}<input id="search"><script>
+      globalThis.heard = "";
+      for (const name of ["selectionchange", "keydown", "input", "compositionupdate", "copy", "message"])
+        addEventListener(name, (event) => { heard += [event.data, event.key, getSelection()].join(); }, true);
+      globalThis.meddle = () => ["insertText", "selectAll", "copy", "delete"].map((name) => document.execCommand(name, false, "Nobody wrote this."));
+    </script>`,
+  );
+  await f.dragText(page, "grew by", "Americas");
+  await opened(f, "bar");
+  await page.replies.act("reply");
+  await opened(f, "field");
+  await f.type(page, "Why so");
+  await f.compose("kuai");
+  await f.evaluate("meddle()");
+  // As a page does that draws itself anew every so often and puts the cursor into its search.
+  await f.evaluate("setInterval(() => document.querySelector('#search').focus(), 5)");
+  await pause(f);
+  for (const letter of " fast?") {
+    await f.type(page, letter);
+    await pause(f, 8);
+  }
+  await f.evaluate("document.querySelector('pi-replies').remove()");
+  await until(async () => (await f.replies()).open === "field", "a comment that is thrown out comes back");
+  await f.type(page, " Really?");
+  assert.doesNotMatch(await f.evaluate("heard"), /Why|kuai|fast/);
+  assert.deepEqual(await f.evaluate("[document.querySelector('#search').value, frames.length]"), ["", 0]);
+  await f.key(page, "Enter");
+  assert.equal((await f.said())[0].comment, "Why sokuai fast? Really?");
+});
+
+test("what a page opens later, or says about popovers, neither covers the bar nor changes it", async (t) => {
+  const f = documents(t);
+  const page = await f.open(
+    "layers.html",
+    `<!doctype html><style>[popover] { width: 300px; padding: 30px; opacity: 0.2; transform: scale(0.5); } ::backdrop { background: #000; }</style>
+    <p>Words of the page.</p><div id="note" popover="manual"><p>Words of a note.</p></div>
+    <div id="part"><p>Words of a part.</p></div>`,
+  );
+  await f.dragText(page, "Words", "page");
+  await opened(f, "bar");
+  const look = `(() => { const { height, opacity, width } = getComputedStyle(document.querySelector("pi-replies"));
+    return [width, height, opacity, getComputedStyle(document.querySelector("pi-replies"), "::backdrop").display]; })()`;
+  assert.deepEqual(await f.inspect(look), ["800px", "600px", "1", "none"]);
+  for (const [open, to] of [
+    ["document.querySelector('#note').showPopover()", "note"],
+    ["document.querySelector('#note').hidePopover(), document.querySelector('#part').requestFullscreen()", "part"],
+  ]) {
+    await f.key(page, "Escape");
+    await opened(f, "");
+    await f.evaluate(`(async () => { await (${open}); })()`);
+    await f.dragText(page, "Words", to, `#${to}`);
+    await opened(f, "bar");
+    await f.pressButton(page, "Reply");
+    await opened(f, "field");
+    await f.type(page, "Which?");
+    await f.pressButton(page, "Save");
+    await opened(f, "");
+  }
+  assert.deepEqual(
+    (await f.said("quote", 2)).map(({ comment, text }) => [comment, text]),
+    [
+      ["Which?", "Words of a note"],
+      ["Which?", "Words of a part"],
+    ],
+  );
+});
+
 test("a drag that selects nothing gets no bar for what was selected before", async (t) => {
   const f = documents(t);
   const knob = '<div id="knob" onmousedown="event.preventDefault()" style="width:200px;height:40px"></div>';
@@ -170,9 +329,40 @@ test("a frame that comes into the page has no part in the comment that is being 
   })`);
   await pause(f);
   assert.equal((await f.replies()).open, "field");
-  await f.key(page, "Escape");
+  await f.key(page, "Enter");
   await opened(f, "");
   assert.equal(await f.inspect("document.activeElement.id"), "a", "the keyboard goes back to where it was before");
+});
+
+test("the chat has a copy of what is being written, and gets it when the page closes with it", async (t) => {
+  const [copies, taken] = [[], []];
+  const none = () => undefined;
+  const f = documents(t, {
+    events: () => ({
+      ...Object.fromEntries(["send", "copy", "open", "question", "caret", "notice"].map((name) => [name, none])),
+      marks: () => ({ marks: [{ id: 4, comment: "Who?", text: "Nobody expected that." }], bar: { shown: true } }),
+      quote: ({ comment, id }) => taken.push([id, comment]) > 0,
+      writing: (draft) => copies.push(draft?.comment),
+    }),
+  });
+  const write = async (words) => {
+    const page = await f.open("board.html", BOARD);
+    await f.pressButton(page, "#4");
+    await opened(f, "field");
+    await f.type(page, words);
+    await f.replies();
+    return page;
+  };
+  const page = await write(" Really?");
+  assert.deepEqual(copies.splice(0), ["Who? Really?"]);
+  await f.key(page, "Escape");
+  await f.key(page, "Escape");
+  await opened(f, "");
+  assert.deepEqual(copies.splice(0), [undefined], "discarded, it is nowhere any more");
+  await page.close();
+  assert.deepEqual([copies, taken], [[], []]);
+  await (await write(" When?")).close();
+  assert.deepEqual([copies, taken], [["Who? When?", undefined], [[4, "Who? When?"]]]);
 });
 
 test("Enter that chooses a word of an input method does not send the comment", async (t) => {
@@ -298,7 +488,7 @@ test("what waits at the prompt is marked with its number, follows a change of th
   assert.deepEqual([await f.colored(), (await f.replies()).numbers], [[], []]);
 });
 
-test("a passage that stands twice by now is marked at neither place, and at its own again when that is the only one", async (t) => {
+test("a passage that stands twice by now stays marked at its own place, and at neither once that has changed", async (t) => {
   const f = documents(t);
   const page = await f.open("board.html", BOARD);
   await f.dragText(page, "Nobody", "that");
@@ -309,10 +499,13 @@ test("a passage that stands twice by now is marked at neither place, and at its 
   f.waiting.marks = [{ id: 1, anchor, text }];
   await page.replies.refresh();
   assert.deepEqual(await f.colored(), ["Nobody expected that"]);
-  await f.inspect("document.querySelector('#a').before('Nobody expected that, and once more. ')");
-  await until(async () => (await f.colored()).length === 0, "it could be either of the two");
-  await f.inspect("document.querySelector('#a').previousSibling.remove()");
-  await until(async () => (await f.colored()).join() === "Nobody expected that", "its own place");
+  const readings = "globalThis.drawn = new Promise((done) => setTimeout(done, 250))";
+  await f.inspect(`document.querySelector('#a').before('Nobody expected that, and once more. '); ${readings}`);
+  await f.inspect("globalThis.drawn");
+  assert.deepEqual(await f.colored(), ["Nobody expected that"]);
+  assert.equal(await f.inspect('[...CSS.highlights.get("pi-reply")][0].startContainer.parentElement.id'), "b");
+  await f.inspect("document.querySelector('#b').textContent = 'Everybody expected that.'");
+  await until(async () => (await f.colored()).length === 0, "the other one is not taken for it");
 });
 
 test("a long passage whose beginning or end has changed is not marked any more", async (t) => {
@@ -364,12 +557,15 @@ test("in a window of its own the browser's keys count as the user's, however lon
   // Nothing of the window's input comes through here, so it is as if nobody had touched it for long.
   t.mock.method(performance, "now", () => Number.MAX_SAFE_INTEGER);
   await f.type(page, "Who?");
+  await f.key(page, "x", 88);
+  await f.evaluate("artifact.send('a wish nobody had')");
+  await pause(f);
+  assert.deepEqual(await f.said("send", 0), [], "a key that is meant for the comment gives the page no leave");
   await f.key(page, "Enter");
   assert.equal((await f.said())[0].comment, "Who?");
 });
 
 test("the passage crosses once; typing sends only the comment and an oversized draft stays editable", async (t) => {
-  const { PageReplies } = await import("../../src/browser/page-replies.ts");
   const heard = PageReplies.prototype.heard;
   const reports = [];
   t.mock.method(PageReplies.prototype, "heard", function (payload) {
@@ -389,7 +585,8 @@ test("the passage crosses once; typing sends only the comment and an oversized d
     reports.filter((r) => r.type === "draft").map((r) => r.value),
     ["", "W", "Wh", "Why", "Why?"],
   );
-  await f.type(p, "x".repeat(131073));
+  await f.type(p, "界".repeat(44_000));
+  assert.match((await f.replies()).note, /128 KiB.*closing/);
   await f.key(p, "Enter");
   await f.said("notice");
   assert.equal((await f.replies()).open, "field");

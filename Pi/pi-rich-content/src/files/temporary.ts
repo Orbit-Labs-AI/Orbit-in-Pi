@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TEMP_PREFIX } from "../identity.ts";
+import { isRunning } from "../kit/programs.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The purposes are spelled out in the visual worker too, which cannot import this. */
@@ -27,12 +28,7 @@ function ownerOf(folder: string): "alive" | "dead" | "unknown" {
     return "unknown";
   }
   if (!Number.isSafeInteger(pid) || pid <= 0) return "unknown";
-  try {
-    process.kill(pid, 0);
-    return "alive";
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM" ? "alive" : "dead";
-  }
+  return isRunning(pid) ? "alive" : "dead";
 }
 
 function isAbandoned(folder: string, olderThanMs: number, now: number): boolean {

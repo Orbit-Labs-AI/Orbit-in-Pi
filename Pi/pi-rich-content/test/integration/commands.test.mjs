@@ -17,13 +17,13 @@ const groups = {
   attachments: "enabled files mentions sendImages compress preview transcript maxMB",
   artifacts: "enabled open libraries picture",
   viewer: "place",
-  keys: "viewer approve source attachments reply aside",
+  keys: "viewer place approve source attachments select reply aside",
   replies: "bar",
   update: "check",
 };
 const names = Object.entries(groups).flatMap(([group, keys]) => keys.split(" ").map((key) => group + "." + key));
 const verbs =
-  "status settings set reset on off copy reply aside attachments view source preview export setup demo repaint update uninstall help".split(
+  "status settings set reset on off copy select reply aside attachments view source preview export setup demo repaint update uninstall help".split(
     " ",
   );
 test("the real /rich command still offers all switches, actions, completions and configured shortcuts", async (t) => {
@@ -38,9 +38,10 @@ test("the real /rich command still offers all switches, actions, completions and
   assert.deepEqual(await values("set render.math "), ["set render.math auto", "set render.math text"]);
   assert.deepEqual(await values("view "), ["view demo"]);
   assert.deepEqual(await values("set enabled "), ["set enabled on", "set enabled off"]);
-  assert.deepEqual(await values("setup "), ["setup install"]);
+  assert.deepEqual(await values("setup "), ["setup install", "setup rex"]);
   assert.equal(await values("status"), undefined);
   const { schema } = createSettings(dir);
+  assert.match(schema["replies.bar"].text.description, /Reply.*Ask aside.*Select/);
   const settings = createSettings(dir).load();
   for (const key of names.filter((name) => name.startsWith("keys.")))
     assert.ok(runner.getShortcuts({}).has(settings.get(key)), key);
@@ -71,7 +72,7 @@ for (const schema of [1, 2, 3]) {
     assert.equal(createSettings(dir).load().get("general.enabled"), false);
     await rich("set input.dock on");
     assert.deepEqual(readJson(file), {
-      schema: 4,
+      schema: 5,
       general: { enabled: false },
       render: { frames: "boxed" },
       input: { dock: true },
@@ -86,6 +87,16 @@ for (const schema of [1, 2, 3]) {
     assert.deepEqual(errors, []);
   });
 }
+
+test("the former automatic placement becomes the pane default without losing the rest of the file", (t) => {
+  const dir = writeFiles(tempDir(t), {
+    [config]: { schema: 4, viewer: { place: "auto", other: true }, render: { frames: "boxed" } },
+  });
+  const settings = createSettings(dir).load();
+  assert.equal(settings.get("viewer.place"), "pane");
+  assert.deepEqual(settings.warnings, []);
+  assert.deepEqual(readJson(join(dir, config)), { schema: 5, viewer: { other: true }, render: { frames: "boxed" } });
+});
 
 test("a damaged settings file warns without disabling rendering, is never overwritten and works again after repair", async (t) => {
   const broken = '{"schema":4,';
@@ -139,7 +150,9 @@ test("demo, source and export stay out of the model's history and ignore partial
   assert.match(html, /class="katex"/);
   assert.match(html, /data-mermaid/);
   assert.match(html, /<img src="data:image\/png;base64,/);
-  const answer = "# Complete\n\n![Remote](https://example.invalid/file.png?value=not-for-the-dialog)";
+  const hosts = Array.from({ length: 10 }, (_, index) => `image${index}.example.invalid`);
+  const answer =
+    "# Complete\n\n" + hosts.map((host) => `![Remote](https://${host}/file.png?value=not-for-the-dialog)`).join("\n");
   manager.appendMessage({ role: "user", content: "User prompt", timestamp: 0 });
   manager.appendMessage({
     role: "assistant",
@@ -160,7 +173,7 @@ test("demo, source and export stay out of the model's history and ignore partial
   assert.match(page, /Complete/);
   assert.doesNotMatch(page, /<img |User prompt|Partial answer|Private thought/);
   assert.equal(questions.length, 1);
-  assert.match(questions[0][1], /example\.invalid/);
+  for (const host of hosts) assert.ok(questions[0][1].includes(host), host);
   assert.doesNotMatch(questions[0][1], /not-for-the-dialog/);
   await rich("source");
   assert.equal(editors[0].text, answer);

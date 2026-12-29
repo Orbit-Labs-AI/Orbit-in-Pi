@@ -24,7 +24,13 @@ test("a file of an earlier release is read as it is, chosen defaults included", 
   const read = settings(t, { PI_REX_BG_PANES_MODE: "rw" }, stored);
   assert.deepEqual(
     read.keys.map((key) => `${key}=${read.shown(key)}`),
-    ["rex.panes=off", "rex.attach=read-only", "commands.aliases=on", "update.check=off"],
+    [
+      "rex.panes=off",
+      "rex.attach=read-only",
+      process.platform === "darwin" ? "keys.tasks=ctrl+shift+t" : "keys.tasks=ctrl+alt+b",
+      "commands.aliases=on",
+      "update.check=off",
+    ],
   );
   assert.deepEqual(read.warnings, []);
 });

@@ -3,24 +3,21 @@ import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
 import { packedTool } from "../../../../scripts/pi/testkit/packed.mjs";
-import { plainTheme, sdkPath, tui } from "../support/host.mjs";
+import { sdkPath } from "../support/host.mjs";
 import { toolDir } from "../support/pi.mjs";
 
 const root = packedTool(toolDir);
 const { createJiti } = createRequire(sdkPath)("jiti");
 const jiti = createJiti(import.meta.url, { moduleCache: false });
 
-test("the installed plugin draws diagrams on a text terminal without Chrome", async () => {
-  const { createDiagramRenderer } = await jiti.import(join(root, "src/markdown/diagrams.ts"));
-  const renderer = createDiagramRenderer();
-  try {
-    const { lines } = renderer.render("flowchart LR\nStart --> Finish", 80, tui, plainTheme);
-    assert.match(lines.join("\n"), /Start.*Finish/);
-  } finally {
-    renderer.dispose();
-  }
+test("the packaged text renderer draws a diagram without Chrome", async () => {
+  const { render } = await import(pathToFileURL(join(root, "vendor/grok-mermaid/dist/index.mjs")));
+  const { plain, warnings } = render("flowchart LR\nStart --> Finish");
+  assert.deepEqual(warnings, []);
+  assert.match(plain.join("\n"), /Start.*Finish/);
 });
 
 test("the installed plugin uses its shipped Mermaid script for both workers and previews", async () => {

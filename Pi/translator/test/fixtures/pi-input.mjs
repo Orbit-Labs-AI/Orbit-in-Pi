@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
 import { createInputHandler } from "../../pi/input.mjs";
+import { modelCalls } from "./model-calls.mjs";
 
 export const dir = mkdtempSync(join(tmpdir(), "translator-pi-test-"));
 process.env.TRANSLATOR_CONFIG = join(dir, "config.json");
@@ -42,7 +43,7 @@ export function harness({ failure = false, mode = "tui" } = {}) {
     branch.push({ type: "custom", id: `card-${entries.length}`, customType: args[0], data: args[1] });
     timeline.push("card");
   } };
-  Object.assign(h, { ctx, pi, handler: createInputHandler(pi), entries, notifications, statuses, calls, branch, timeline });
+  Object.assign(h, { ctx, pi, handler: createInputHandler(pi, { calls: modelCalls(pi) }), entries, notifications, statuses, calls, branch, timeline });
   h.deliver = (result, { message = { role: "user", content: [{ type: "text", text: result.text }, ...(result.images || [])], timestamp: Date.now() }, flush = true } = {}) => {
     h.handler.messageStart({ message }, ctx);
     timeline.push("user"); // Pi draws the user row after the extension's start hook.

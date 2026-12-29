@@ -4,9 +4,25 @@ import { recordingContext, recordingPi } from "../../../../scripts/pi/testkit/ex
 import { readJson, setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import antigravity from "../../src/extension.ts";
 
-const offered = readJson(new URL("../support/agy-commands-1.6.1.json", import.meta.url));
+const offered = readJson(new URL("../support/agy-commands-1.6.4.json", import.meta.url));
 const sdk = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", sdk).href);
+
+const PI_HAS_ITS_OWN = ["/model", "/effort", "/resume", "/new", "/fork", "/rewind", "/copy", "/rename", "agy help"];
+const ITS_TERMINAL = [
+  "/config",
+  "/theme",
+  "/title",
+  "/keybindings",
+  "/credentials",
+  "/projects",
+  "/add-dir",
+  "/upgrade",
+  "/feedback",
+  "agy install",
+  "agy update",
+];
+const ITS_SERVER_AND_MICROPHONE = ["agy agentview", "agy server", "agy mic-serve", "/voice", "/record"];
 
 async function registered(t, native = false) {
   const home = tempDir(t);
@@ -35,20 +51,13 @@ test("AGY's commands and views have a route under /agy unless they belong to Pi 
     "agy login": "accounts login",
     "agy logout": "accounts logout",
     "/agents": "subagents",
+    "/plugin": "plugins",
+    "/skills": "commands",
+    "/agy-customizations": "run",
+    "/antigravity-guide": "run",
+    "/run-workflow": "run",
   };
-  const outside = new Set([
-    "/model",
-    "/resume", // Pi chooses the model and session.
-    "/config",
-    "agy help",
-    "agy install",
-    "agy update", // The standalone program's setup and help.
-    "agy agentview",
-    "agy server", // AGY's detached terminal sessions.
-    "agy mic-serve",
-    "/voice",
-    "/record", // AGY's microphone.
-  ]);
+  const outside = new Set([...PI_HAS_ITS_OWN, ...ITS_TERMINAL, ...ITS_SERVER_AND_MICROPHONE]);
   const names = new Set([
     ...Object.values(offered.acp)
       .flat()
@@ -73,7 +82,8 @@ test("native commands leave Pi's built-ins and sibling tools alone, and the hub 
     reserved.filter((name) => commands.has(name)),
     [],
   );
-  const aliases = [...offered.acp.orchestration.filter((name) => name !== "compact"), "btw", "diff", "artifact"];
+  const workflows = ["swarm", "boost", "teamwork", "goal", "schedule", "browser", "plan", "grill-me", "learn"];
+  const aliases = [...workflows, "usage", "btw", "diff", "artifact"];
   for (const name of aliases) assert.ok(commands.has(name), name);
   for (const [prefix, want] of [
     ["set acp.profile o", "orchestration"],

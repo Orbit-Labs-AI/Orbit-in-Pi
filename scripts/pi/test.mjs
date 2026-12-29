@@ -103,7 +103,7 @@ function nodeArguments(lane, options, report) {
 function runLane(toolDir, lane, files, options) {
   const folder = mkdtempSync(join(tmpdir(), "orbit-lane-"));
   const report = join(folder, "report.jsonl");
-  const env = { ...process.env, PI_TEST_LANE: lane };
+  const env = { ...process.env, PI_TEST_LANE: lane, NODE_DISABLE_COMPILE_CACHE: "1" };
   // A lane is a run of its own, also when a test starts it.
   for (const name of ["NODE_TEST_CONTEXT", "PI_TEST_AGENT_DIR", "PI_TEST_AGENT_SCOPE", "PI_CODING_AGENT_DIR"])
     delete env[name];

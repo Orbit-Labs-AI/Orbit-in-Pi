@@ -52,21 +52,37 @@ export const word = (body) =>
     "word/document.xml": `<w:document xmlns:w="${namespace("wordprocessingml")}"><w:body>${body}</w:body></w:document>`,
   });
 
+/** The engine that draws a workbook refuses one without these. */
+export const STYLES = `<styleSheet xmlns="${namespace("spreadsheetml")}"><fonts count="1"><font><sz val="12"/><name val="Arial"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>`;
 /** A workbook with one sheet, named Orders; `rows` is its XML. */
 export const workbook = (rows) =>
   office("xl/workbook.xml", {
-    "xl/styles.xml": `<styleSheet xmlns="${namespace("spreadsheetml")}"><fonts count="1"><font><sz val="12"/><name val="Arial"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs></styleSheet>`,
+    "xl/styles.xml": STYLES,
     "xl/workbook.xml": `<workbook xmlns="${namespace("spreadsheetml")}" xmlns:r="${rel}"><sheets><sheet name="Orders" sheetId="1" r:id="rId1"/></sheets></workbook>`,
     "xl/_rels/workbook.xml.rels": relationships("worksheets/sheet1.xml", "worksheet"),
     "xl/worksheets/sheet1.xml": `<worksheet xmlns="${namespace("spreadsheetml")}"><sheetData>${rows}</sheetData></worksheet>`,
   });
 
-/** A presentation of one slide with some lines of text. */
-export function slides(...lines) {
+/** A shape of a slide, with some lines of text or none. */
+export const shape = (...lines) => {
   const text = lines.map((line) => `<a:p><a:r><a:t>${line}</a:t></a:r></a:p>`).join("");
+  const words = text && `<p:txBody><a:bodyPr/>${text}</p:txBody>`;
+  return `<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="123000" y="200000"/><a:ext cx="5000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>${words}</p:sp>`;
+};
+/** A presentation with a slide for each of the shapes. */
+export function deck(...shapes) {
+  const numbers = shapes.map((_, i) => i + 1);
+  const ids = numbers.map((n) => `<p:sldId id="${255 + n}" r:id="rId${n}"/>`).join("");
+  const links = numbers
+    .map((n) => `<Relationship Id="rId${n}" Type="${rel}/slide" Target="slides/slide${n}.xml"/>`)
+    .join("");
+  const slide = (tree) =>
+    `<p:sld xmlns:p="${namespace("presentationml")}" xmlns:a="${namespace("drawingml")}"><p:cSld><p:spTree>${tree}</p:spTree></p:cSld></p:sld>`;
   return office("ppt/presentation.xml", {
-    "ppt/presentation.xml": `<p:presentation xmlns:p="${namespace("presentationml")}" xmlns:r="${rel}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>`,
-    "ppt/_rels/presentation.xml.rels": relationships("slides/slide1.xml", "slide"),
-    "ppt/slides/slide1.xml": `<p:sld xmlns:p="${namespace("presentationml")}" xmlns:a="${namespace("drawingml")}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="123000" y="200000"/><a:ext cx="5000000" cy="1000000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr/>${text}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
+    "ppt/presentation.xml": `<p:presentation xmlns:p="${namespace("presentationml")}" xmlns:r="${rel}"><p:sldIdLst>${ids}</p:sldIdLst><p:sldSz cx="9144000" cy="6858000"/></p:presentation>`,
+    "ppt/_rels/presentation.xml.rels": `<Relationships xmlns="${xml}/package/2006/relationships">${links}</Relationships>`,
+    ...Object.fromEntries(shapes.map((tree, i) => [`ppt/slides/slide${i + 1}.xml`, slide(tree)])),
   });
 }
+/** A presentation of one slide with some lines of text. */
+export const slides = (...lines) => deck(shape(...lines));

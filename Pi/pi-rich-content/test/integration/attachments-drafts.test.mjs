@@ -4,6 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
+import { Screen } from "../../../../scripts/pi/testkit/screen.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { sentPrompts } from "../../src/attachments/sent.ts";
 import { splitReferences } from "../../src/messages/chips.ts";
 import { attach, promptEditor } from "../support/attachments.mjs";
@@ -11,13 +13,13 @@ import { sdk, tui } from "../support/host.mjs";
 import { noisePng } from "../support/visual-fixtures.mjs";
 
 const image = noisePng(12, 8);
-function fixture(t, { context, open } = {}) {
+function fixture(t, { context, open, screen, images = null } = {}) {
   const dir = writeFiles(tempDir(t), { "a.pdf": "%PDF-A", "b.pdf": "%PDF-B", "photo.png": image });
   sdk.initTheme("dark", false);
   const editor = promptEditor();
   const before = tui.getCapabilities();
-  tui.setCapabilities({ ...before, images: null, hyperlinks: true });
-  const { ctx, attachments, scope } = attach(dir, editor, { context, open });
+  tui.setCapabilities({ ...before, images, hyperlinks: true });
+  const { ctx, attachments, scope } = attach(dir, editor, { context, open, ui: screen?.ui });
   t.after(() => {
     attachments.dispose();
     sentPrompts().clear();
@@ -121,6 +123,33 @@ test("a repeated path belongs to the clicked caption's group, not the last group
   ]);
 });
 
+test("a chip of a sent message is one link at every width, also where a line breaks between its words", (t) => {
+  const opened = [];
+  const { attachments, dir } = fixture(t, { open: (_items, start) => opened.push(start.label) });
+  const labels = ["[PDF #1]", "[PDF #2]", "[PDF #3]"];
+  const files = ["a.pdf", "b.pdf", "a.pdf"].map((name, i) => `[PDF #${i + 1}: ${join(dir, name)}]`);
+  const message = new sdk.UserMessageComponent(`Compare ${labels.join(" with ")} now.\n\n${files.join("\n")}`);
+  let parted = 0;
+  for (let width = 16; width <= 60; width++) {
+    const rows = message.render(width).map((row) => ({ row, text: tui.stripTerminalSequences(row) }));
+    const click = ({ row, text }, part) => {
+      const link = tui.getOsc8LinkAtColumn(row, text.lastIndexOf(part));
+      assert.ok(attachments.openLink(link, false), `${part} at ${width}`);
+      return opened.pop();
+    };
+    for (const [i, label] of labels.entries()) {
+      const end = `#${i + 1}]`;
+      const at = rows.findIndex(({ text }) => text.includes(end));
+      assert.equal(click(rows[at], end), label);
+      if (rows[at].text.includes(label)) continue;
+      parted++;
+      assert.match(rows[at - 1].text, /\[PDF *$/);
+      assert.equal(click(rows[at - 1], "[PDF"), label, `its first word at ${width}`);
+    }
+  }
+  assert.ok(parted > 3, "some of these widths break a line there");
+});
+
 test("a resumed chat gives duplicate old chips distinct captions and click targets without rewriting history", (t) => {
   const first = noisePng(8, 8).toString("base64");
   const second = noisePng(9, 9).toString("base64");
@@ -156,6 +185,62 @@ test("a resumed chat gives duplicate old chips distinct captions and click targe
   assert.equal(attachments.items()[0].key, "[Image #2]");
   paste("photo.png");
   assert.equal(editor.getText().trim(), "[Image #3]");
+});
+
+for (const [columns, rows] of [
+  [32, 24],
+  [40, 15],
+  [80, 24],
+  [120, 60],
+])
+  test(`twenty attachments leave the chat its room at ${columns} × ${rows}, and each of them opens`, async (t) => {
+    const opened = [];
+    const screen = new Screen(t, { columns, rows });
+    const open = (_items, start) => opened.push(start.label);
+    const { attachments, dir, paste, scope } = fixture(t, { open, screen, images: "kitty" });
+    scope.surface.screen = { terminal: { columns, rows, write() {} }, requestRender() {} };
+    const names = Array.from({ length: 20 }, (_, i) => `Quarterly figures of 2026, ${i + 1}${i % 4 ? ".pdf" : ".png"}`);
+    for (const name of names) {
+      fs.writeFileSync(join(dir, name), name.endsWith("png") ? image : "%PDF");
+      paste(name);
+    }
+    const { widget } = attachments;
+    const drawn = widget.render(columns).map(tui.stripTerminalSequences);
+    assert.ok(drawn.length <= Math.max(2, Math.min(8, rows / 4)), drawn.join("\n"));
+    assert.ok(drawn.every((row) => tui.visibleWidth(row) <= columns));
+    assert.match(drawn[0], /\[PDF #20\] Quarterly/, "the one at the cursor says what it is");
+    const click = (text) => {
+      const y = drawn.findIndex((row) => row.includes(text));
+      widget.handleMouse({ type: "click", button: "left", x: drawn[y].indexOf(text), y });
+      return opened.at(-1);
+    };
+    const labels = drawn.join("\n").match(/\[(?:PDF|Image) #\d+\]/g);
+    for (const label of labels) assert.equal(click(label), label);
+    const more = Number(/\+(\d+) more/.exec(drawn.join("\n"))?.[1] ?? 0);
+    assert.equal(labels.length + more, 20);
+    if (!more) return;
+    opened.length = 0;
+    click(`+${more} more`);
+    await until(() => /Attached/.test(screen.text), "the list of all");
+    screen.press("end");
+    assert.match(screen.text, / 20\/20 [^]*\[PDF #20\]/);
+    screen.press("up", "enter");
+    // What the list had to shorten is shown whole before it opens.
+    if (!opened.length) {
+      await until(() => /figures of 2026, 19\.pdf/.test(screen.text.replace(/\s+/g, " ")), "its name in full");
+      screen.press("enter");
+    }
+    await until(() => opened.length, "what was picked opens");
+    assert.deepEqual(opened, ["[PDF #19]"]);
+  });
+
+test("on a low screen no picture takes the place of the chat", (t) => {
+  const { attachments, paste, scope } = fixture(t, { images: "kitty" });
+  scope.surface.screen = { terminal: { columns: 60, rows: 10, write() {} }, requestRender() {} };
+  paste("photo.png");
+  assert.equal(attachments.widget.render(60).length, 1);
+  scope.surface.screen.terminal.rows = 40;
+  assert.ok(attachments.widget.render(60).length > 4);
 });
 
 test("unchanged draft rows do not stat every file again on every frame", (t) => {

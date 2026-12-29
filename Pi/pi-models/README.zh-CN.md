@@ -20,13 +20,12 @@ pi install npm:@orbit-labs-ai/pi-models
 
 ## 安装
 
-安装后在 Pi 中运行 `/reload`（或重启 Pi）。首次交互启动会在 `~/.pi/agent/pi-models/state.json` 记录当前版本。
+安装后在 Pi 中运行 `/reload`（或重启 Pi）。之后，每个已登录的服务商在 `/login` 里都会多出一个待登录的账号。
 
 - **环境要求：** Node.js 22.19+，以及你要使用的服务商订阅或 API 密钥。若要使用 `Gemini Decision 1`，需准备至少一把 [Google AI Studio](https://aistudio.google.com/) 的 Gemini API 密钥。
-- **更新：** 安装目标版本（`pi install npm:@orbit-labs-ai/pi-models@<version>`）后运行 `/reload`，已有账号和设置都会保留。把 `update.check` 设为 `true` 可每天启动检查一次更新。用整合包 Orbit in Pi 安装时，更新会更新整个整合包，卸载只停用这一个插件。
-- **从 Pi Metrics 或独立扩展迁移：** 以前保存在 `~/.pi/agent/pi-metrics/config.json` 里的账号通道，会在 Pi Models 首次启动时自动迁过来且 ID 不变。如果扩展目录里还有旧的 `model-accounts.ts` 或 `google-decisions.ts`，Pi Models 会先让位并提示，删掉它们后 `/reload` 即可接管。
+- **更新：** 在终端运行 `pi update npm:@orbit-labs-ai/pi-models`，再在每个已打开的 Pi 窗口里运行 `/reload`，账号和设置保持不变。如果 Pi Models 是随 Orbit in Pi 安装的，请更新整合包：`pi update npm:@orbit-labs-ai/orbit-in-pi`。Pi 会跳过锁定了版本的包。这时改用 `pi install npm:@orbit-labs-ai/pi-models@VERSION`，把 `VERSION` 换成新版本号（整合包用 `orbit-in-pi`，装在项目里时加上 `--local`）。
 
-## 功能与用法
+## 功能
 
 ### 同一服务商登录多个账号
 
@@ -37,7 +36,8 @@ pi install npm:@orbit-labs-ai/pi-models
   <img alt="左右两张列表：/login 把 Anthropic · account 3 作为下一个空位，登录之后，/model 里就有了 claude-opus · account 3" src="./assets/accounts.zh-CN.light.svg" width="840">
 </picture>
 
-- **在 `/model` 里按名字挑账号：** 每个新增账号的模型都会带上账号名称，并在搜索结果里依次排在前面账号之后。用 `/scoped-models` 决定哪些账号进入 `Ctrl+P` 快捷切换循环。
+- **在 `/model` 里按名字挑账号：** 每个新增账号的模型都会带上账号名称，并在搜索结果里依次排在前面账号之后。在另一个 Pi 窗口登录或退出后，重新打开 `/model` 就能看到变化。用 `/scoped-models` 决定哪些账号进入 `Ctrl+P` 快捷切换循环。
+- **模型列表：** 同一服务商的账号共用它公开的模型列表。OpenRouter 给每把密钥的模型不同，所以它的每个账号各有一份列表。
 - **改名或彻底删除账号：** 在 `~/.pi/agent/pi-models/config.json` 里修改该账号的 `account` 名称后 `/reload` 即可。要彻底删除一个账号，先执行 `/logout` 登出它，再从 `config.json` 删除对应条目并 `/reload`。
 - **覆盖主流内置服务商：** 除 Radius 外，支持所有带登录或 API 密钥的内置服务商。第二个 OpenAI ChatGPT 订阅会使用 `openai-chatgpt-sub-2`（Codex 继续使用 `openai-sub-2`）；新增 Amazon Bedrock 账号需要通过 `/login` 填入各自的 bearer token。
 
@@ -51,6 +51,7 @@ pi install npm:@orbit-labs-ai/pi-models
 </picture>
 
 - **自动收集密钥：** 自动收集 `auth.json` 中匹配 `decisions.slots`（默认 `google, google-api-*`）以及 `google-decisions` 槽位里的 API 密钥，兜底读取 `GEMINI_API_KEY`。通过 `/login` 新增密钥后立即加入轮询。如果用 `!command` 提供密钥，Pi 可能在会话启动时就执行该命令，即使还没有发出分类请求。
+- **结果可靠：** 概率或分数超出范围，或给出了你没有提供的选项时，会直接报错，不当作结果，也不换密钥重试。同时发出的多个请求只运行一次提供密钥的 `!command`。
 - **出错后换用其他密钥：** 遇到可重试的错误，轮询池会尝试下一把密钥。冷却期间优先使用其他密钥，但仍可能尝试这把密钥。`429` 的冷却时间为 60 秒（若 `Retry-After` 要求更久，最长为 10 分钟），`401`、`403` 或密钥被拒时为 5 分钟，`5xx` 或超时为 15 秒。遇到 `400` 安全拦截时，请求立即停止。
 - **在 codemode 中调用：**
 
@@ -77,7 +78,7 @@ return result.answers;
 
 - **默认全程开启：** 覆盖 Pi 内置工具（`read`、`bash` 等）、扩展工具、MCP 工具以及 codemode 脚本内的每次嵌套调用。它没有开关，不需要设置。
 - **只遮真正的密钥：** 16 字符及以上的密钥在任何位置都会被遮蔽；8–15 字符且同时含字母和数字的仅在独立出现时遮蔽；像 `ollama`、`none` 这类短占位符会保持可读。
-- **实时跟踪刷新与轮换：** 监听 `auth.json` 变动，并在 `/reload` 后继续记住本次 Pi 进程里见过的旧密钥直到退出。
+- **实时跟踪刷新与轮换：** 每次读取 `auth.json`（包括在两次工具调用之间）时，Pi Models 都会记住见过的凭据，直到 Pi 退出。退出账号或执行 `/reload` 后仍会遮蔽这些凭据。`TOKEN_ENDPOINT` 等公开的令牌服务地址仍可读。
 
 ## 命令与设置
 
@@ -115,21 +116,22 @@ Pi Models 不新增任何斜杠命令，全部操作都直接用 Pi 自带命令
 | `~/.pi/agent/pi-models/config.json` | 设置项、新增账号与 `/login` 显示名称 | 直到卸载 |
 | `~/.pi/agent/pi-models/state.json` | 版本记录与更新检查时间 | 直到卸载 |
 | `~/.pi/agent/auth.json` | Pi 登录凭据（Pi Models 只读，用于识别账号、取 Gemini 密钥与脱敏，从不写入） | 由 Pi 管理 |
-| `~/.pi/agent/pi-metrics/config.json` | 首次启动时迁入其中遗留的账号通道，其余不动 | 由 Pi Metrics 管理 |
+| `~/.pi/agent/pi-metrics/config.json` | 早期 Pi Metrics 存在这里的账号，会在首次启动时移到 Pi Models，其余内容不动 | 由 Pi Metrics 管理 |
 
 - **网络访问：** Pi Models 会访问你实际使用的模型服务商、`pi.dev` 公开模型目录缓存（不携带凭据；OpenRouter 账号还会用各自密钥请求 `/models/user` 获取可用模型与限额）、`generativelanguage.googleapis.com`（或你在 `models.json` 指定的最终 `baseUrl`，拒绝重定向），以及开启 `update.check` 时访问 npm。你配置的 Gemini 密钥获取命令也可能访问网络。
 
 ## 限制
 
 - **订阅登录不能跨机复制：** 把 OAuth 刷新令牌拷到另一台机器会导致其中一台被踢下线，请在各机器分别 `/login`（API 密钥可以复制）。
-- **工具流式实时输出：** 凭据守卫拦截已完成的工具结果；像 `bash` 运行中实时刷到终端或 RPC 客户端的流式过程会先于守卫显示（但 Pi 既不会存盘也不会把这段实时流发给模型）。经 base64 等编码变形的密钥或存在 `auth.json` 之外的秘密不会被识别。
-- **凭据文件无法读取：** 首次读取 `auth.json` 失败或文件超过 16 MiB 时，Pi 会用错误提示替代每条受影响的工具结果，不会将结果排队等待。之后若读到只写了一部分的文件，凭据守卫仍可用上一次成功读取的内容检查结果。直接含有已保存凭据原文的图片也不会发出去。
+- **工具流式实时输出：** 凭据守卫拦截已完成的工具结果；像 `bash` 运行中实时刷到终端或 RPC 客户端的流式过程会先于守卫显示（但 Pi 既不会存盘也不会把这段实时流发给模型）。经 base64 等编码变形的密钥、只出现一部分的密钥，以及存在 `auth.json` 之外的秘密不会被识别；按 URL 或 JSON 写法转义的可以识别。
+- **你自己输入的内容：** 凭据守卫只检查工具返回的结果。用 `!` 运行的命令输出、用 `pi @文件` 传入的文件和粘贴的文字会原样发给模型并写入会话文件。用 `!!` 时，输出不会进入模型的上下文，但仍会写入会话文件。
+- **凭据文件无法读取：** 首次读取 `auth.json` 失败或文件超过 16 MiB 时，Pi 会用错误提示替代每条受影响的工具结果，并写明是哪个文件，不会将结果排队等待。之后若读到只写了一部分的文件，凭据守卫仍可用上一次成功读取的内容检查结果。直接含有已保存凭据原文的图片也不会发出去。
 - **进程内冷却与测试版接口：** 每个 Pi 进程分别记录 Gemini Decision 1 的密钥冷却时间。Google Decisions 接口目前为 `v1beta`。
 - **未筛选的 `/model` 顺序：** Pi 的全量 `all` 视图按 provider ID 字母排序；请用搜索或 `/scoped-models` 排列常用账号顺序。
 
 ## 卸载
 
-用 `pi --pi-models-uninstall` 启动 Pi（因为 Pi Models 没有斜杠命令）。确认后它会自动取消包注册、清理 `settings.json` 与 `models.json` 中的账号引用、登出新增账号并删除 `~/.pi/agent/pi-models/`，完成后重启 Pi 即可。
+Pi Models 没有斜杠命令，请用 `pi --pi-models-uninstall` 启动 Pi。它会先列出要删除的内容，请你确认，然后移除插件、`settings.json` 与 `models.json` 里新增账号的模型、这些账号的登录，以及 `~/.pi/agent/pi-models/`，完成后重启 Pi。如果用的是 Orbit in Pi 整合包，只停用 Pi Models。如果还单独装了一份 Pi Models，只移除正在使用的那份，账号留给另一份。
 
 也可以在 Pi 关闭时手动移除：先执行 `pi remove npm:@orbit-labs-ai/pi-models`，从 `~/.pi/agent/models.json` 删掉新增账号对应的 provider，用 `pi auth logout <id>` 登出这些账号，清理 `~/.pi/agent/settings.json` 里的模型引用，最后删除 `~/.pi/agent/pi-models/`。
 

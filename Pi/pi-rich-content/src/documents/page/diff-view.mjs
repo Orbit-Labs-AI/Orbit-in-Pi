@@ -1,3 +1,4 @@
+import { linesFor } from "./row-lines.mjs";
 import { linesName, Rows } from "./rows.mjs";
 import { node, sourceText } from "./view.mjs";
 
@@ -47,11 +48,55 @@ function compare(source) {
     }
   }
   flush();
+  span(rows);
   if (!rows.some((row) => row.changed)) throw new Error("No changed lines in unified diff format.");
   return rows;
 }
 
+/** What belongs to a head: to that of a file all up to the next one, to an @@ its lines. */
+function span(rows) {
+  let file, hunk;
+  const close = (head, end) => {
+    if (head !== undefined && end > head) rows[head].end = end;
+  };
+  for (const [i, { hunk: head, text }] of rows.entries()) {
+    if (!head) continue;
+    const lines = text.startsWith("@@");
+    close(hunk, i - 1);
+    hunk = lines ? i : undefined;
+    if (lines) continue;
+    // The head of a file has several lines, of which a patch without Git has only the last two.
+    const follows = i > 0 && file !== undefined && rows[i - 1].hunk && !rows[i - 1].text.startsWith("@@");
+    if (follows && !text.startsWith("diff ")) rows[i].start = file;
+    else {
+      close(file, i - 1);
+      file = i;
+    }
+  }
+  close(hunk, rows.length - 1);
+  close(file, rows.length - 1);
+}
+
+/** The number before each side of a change, in digits, and what both sides need to stand beside each other. */
+const NUMBER = 7;
+const BESIDE = 96;
+
 class Diff extends Rows {
+  isNumbered = false;
+
+  lineCounter(room) {
+    const isBeside = room >= BESIDE;
+    const own = (isBeside ? (room >> 1) - 1 : room) - NUMBER;
+    this.root.classList.toggle("stacked", !isBeside);
+    this.root.style.setProperty("--side", own);
+    return ({ changed, hunk, left, right, text }) => {
+      if (hunk) return linesFor(text, room);
+      const before = left ? linesFor(left.text, own) : 0;
+      const after = right ? linesFor(right.text, own) : 0;
+      return isBeside ? Math.max(1, before, after) : changed ? before + after : after;
+    };
+  }
+
   render(row, item) {
     if (item.hunk) {
       row.classList.add("hunk");
@@ -92,10 +137,26 @@ class Diff extends Rows {
     return lines.join("\n");
   }
 
+  /** Whole rows as the patch has them: of each change first what goes, then what comes. */
+  textOf(first, last) {
+    const lines = [];
+    let added = [];
+    for (const { changed, hunk, left, right, text } of this.rows.slice(first, last + 1)) {
+      if (!changed) lines.push(...added.splice(0), hunk ? text : ` ${left.text}`);
+      else {
+        if (left) lines.push(`-${left.text}`);
+        if (right) added.push(`+${right.text}`);
+      }
+    }
+    return [...lines, ...added].join("\n");
+  }
+
   /** The file and its lines, as a review names them, not those of the patch. */
   nameOf(a, b) {
     const old = this.sideOf(a, b) === "left";
-    const headers = this.rows.slice(0, a.index + 1).filter(({ hunk }) => hunk);
+    // The head of a file has several lines, and its name may stand below this one.
+    const lines = this.rows.findIndex(({ hunk }, i) => i >= a.index && !hunk);
+    const headers = this.rows.slice(0, Math.max(a.index + 1, lines)).filter(({ hunk }) => hunk);
     const named = (mark) =>
       headers
         .findLast(({ text }) => text.startsWith(mark))
@@ -105,8 +166,8 @@ class Diff extends Rows {
     const file = names.find((name) => name && name !== "/dev/null")?.replace(/^[ab]\//, "");
     const lineOf = ({ left, right }) => (old ? left : (right ?? left))?.number ?? [];
     const numbers = this.rows.slice(a.index, b.index + 1).flatMap(lineOf);
-    const lines = numbers.length ? linesName(numbers[0], numbers.at(-1)) + (old ? " before the change" : "") : "";
-    return [file, lines].filter(Boolean).join(", ") || undefined;
+    const place = numbers.length ? linesName(numbers[0], numbers.at(-1)) + (old ? " before the change" : "") : "";
+    return [file, place].filter(Boolean).join(", ") || undefined;
   }
 }
 

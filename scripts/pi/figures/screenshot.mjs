@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,12 +11,21 @@ import { PiSandbox } from "../testkit/sandbox.mjs";
 import { Terminal } from "../testkit/terminal.mjs";
 import { DENSITY, photograph } from "./chrome.mjs";
 import { readGraphics } from "./graphics.mjs";
-import { CELL, screenPage, windowSize } from "./screen-page.mjs";
+import { CELL, screenPage } from "./screen-page.mjs";
 
 /** Pi draws in steps; a screen that did not change for this long is finished. */
 const STILL_MS = 1500;
-/** Pi's footer names the model. */
-LoopbackModel.ID = "opus";
+/** Pi's footer names the model; the one on this machine answers for it. */
+LoopbackModel.PROVIDER = "anthropic";
+LoopbackModel.ID = "claude-opus-5-6";
+const MORNING = 10;
+
+/** A time zone in which it is morning now, so that no picture tells when and where it was taken. */
+function morning() {
+  const ahead = ((MORNING - new Date().getUTCHours() + 36) % 24) - 12;
+  // These names count the hours from there to Greenwich.
+  return `Etc/GMT${ahead > 0 ? "" : "+"}${-ahead}`;
+}
 
 /** What `PiSandbox` expects of a test: something that cleans up at the end. */
 class Cleanup {
@@ -44,29 +53,13 @@ async function settled(file, { stillMs = STILL_MS, maxMs = 6000 } = {}) {
   return readFileSync(file, "utf8");
 }
 
-/**
- * Runs the real Pi with a tool and takes a picture of its terminal. A scene has `columns`, `rows`, `title`, what the
- * local model says (`respond`, see LoopbackModel), `prepare(pi)` for files, and `act(ui, pi)` for what the user does.
- */
-async function shoot(
+/** Runs the real Pi with a tool, as a scene says, and gives what its terminal shows then. */
+async function record(
   toolDir,
-  { act, columns, folder, prepare, respond, rows, settings, title, ...scene },
-  theme,
-  target,
-  { dump = false } = {},
+  { act, columns, folder, notice, prepare, respond, rows, settings, title, ...scene },
+  { dump, theme },
 ) {
   const cleanup = new Cleanup();
-  const shortBase = process.env.ORBIT_SCREEN_TMP ?? "/tmp/h";
-  mkdirSync(shortBase, { recursive: true, mode: 0o700 });
-  const prevTmp = process.env.TMPDIR;
-  process.env.TMPDIR = shortBase;
-  cleanup.after(() => {
-    if (prevTmp === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = prevTmp;
-    try {
-      rmdirSync(shortBase);
-    } catch {}
-  });
   const files = mkdtempSync(join(tmpdir(), "s-"));
   cleanup.after(() => rmSync(files, { recursive: true, force: true }));
   const { settings: sandboxSettings, env: sandboxEnv, model: sandboxModel, ...sandboxRest } = scene.sandbox ?? {};
@@ -76,8 +69,8 @@ async function shoot(
       respond,
       ...sandboxRest,
       settings: { theme, ...settings, ...sandboxSettings },
-      env: { TERM: "xterm-ghostty", TERM_PROGRAM: "ghostty", ...scene.env, ...sandboxEnv },
-      model: { input: ["text", "image"], ...scene.model, ...sandboxModel },
+      env: { TERM: "xterm-ghostty", TERM_PROGRAM: "ghostty", TZ: process.env.TZ, ...scene.env, ...sandboxEnv },
+      model: { input: ["text", "image"], contextWindow: 1_000_000, ...scene.model, ...sandboxModel },
     });
     const cwd = join(pi.home, folder ?? "project");
     mkdirSync(cwd, { recursive: true });
@@ -113,21 +106,33 @@ async function shoot(
     });
     if (dump) {
       const buf = terminal.buffer.active;
-      print(`--- ${target} (${columns}x${rows}) ---`);
+      print(`--- ${title} (${columns}x${rows}, ${theme}) ---`);
       for (let i = 0; i < rows; i += 1) {
-        const line = buf.getLine(i)?.translateToString(true) ?? "";
+        const line = (buf.getLine(i)?.translateToString(true) ?? "").replace(/\p{Co}/gu, "░");
         print(`${String(i).padStart(2, "0")}| ${line}`);
       }
     }
-    photograph(screenPage({ terminal, graphics, theme, title }), target, windowSize(columns, rows));
+    return { graphics, notice: notice?.(pi), terminal, title };
   } finally {
     await cleanup.run();
   }
 }
 
+/**
+ * Takes the picture of a scene. A scene has `columns`, `rows`, `title`, what the local model says (`respond`, see
+ * LoopbackModel), `prepare(cwd, pi)` for files, and `act(ui, cwd, pi)` for what the user does. `screens` lists what differs
+ * where one picture shows several terminals side by side. `notice(pi)` gives the title and body of a notification of macOS.
+ */
+async function shoot(toolDir, { screens: shown = [{}], ...scene }, target, options) {
+  const screens = await Promise.all(shown.map((screen) => record(toolDir, { ...scene, ...screen }, options)));
+  const { html, size } = screenPage({ screens, theme: options.theme, notice: screens.at(-1).notice });
+  photograph(html, target, size);
+}
+
 if (isMain(import.meta.url)) {
   await runMain(async (argv) => {
     const pluginFlag = argv.find((arg) => arg.startsWith("--plugin="));
+    const themes = argv.filter((arg) => arg.startsWith("--theme=")).map((arg) => arg.slice("--theme=".length));
     const dump = argv.includes("--dump");
     const positional = argv.filter((arg) => !arg.startsWith("--"));
     const toolDir = toolArgument(positional);
@@ -135,14 +140,22 @@ if (isMain(import.meta.url)) {
     const wanted = positional.slice(1);
     const { default: scenes } = await import(pathToFileURL(join(toolDir, "docs", "screens.mjs")).href);
     mkdirSync(join(toolDir, "assets"), { recursive: true });
+    // The path of a socket below it has to stay short.
+    const short = process.env.ORBIT_SCREEN_TMP ?? "/tmp/h";
+    mkdirSync(short, { recursive: true, mode: 0o700 });
+    Object.assign(process.env, { TMPDIR: short, TZ: morning() });
     for (const { name, ...scene } of scenes) {
       if (wanted.length && !wanted.includes(name)) continue;
-      for (const theme of ["light", "dark"]) {
+      for (const theme of themes.length ? themes : ["light", "dark"]) {
         const target = join(toolDir, "assets", `${name}.${theme}.png`);
-        await shoot(pluginDir, scene, theme, target, { dump });
+        await shoot(pluginDir, scene, target, { dump, theme });
         print(target);
       }
     }
+    // The packed tools go at the exit as well, and before it.
+    process.once("exit", () => {
+      if (!readdirSync(short).length) rmdirSync(short);
+    });
     return 0;
   });
 }

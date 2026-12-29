@@ -8,6 +8,8 @@ import { currentConversation, type SessionBinding } from "../sessions/binding.ts
 import type { TelemetryReader } from "../telemetry/reader.ts";
 
 export const NO_CONVERSATION = "There is no AGY conversation in this Pi session yet; send a message first.";
+/** The status in Pi's footer while a command waits for AGY. */
+export const WAITING = "antigravity-waiting";
 const NO_ACCOUNT =
   "No Antigravity account is configured. Run /login → Sign in with an account → Antigravity (AGY) · add account.";
 
@@ -59,6 +61,17 @@ export class CommandCall {
 
   say(message: string | undefined, level?: Level): void {
     if (message) notify(this.ctx, message, level);
+  }
+
+  /** Says in the footer what the user waits for. */
+  async waitFor<T>(what: string, work: Promise<T>): Promise<T> {
+    const { session } = this.runtime.host;
+    session.status(WAITING, what);
+    try {
+      return await work;
+    } finally {
+      session.status(WAITING, undefined);
+    }
   }
 }
 

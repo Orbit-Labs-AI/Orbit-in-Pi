@@ -26,6 +26,7 @@ export function fixture(t, options = {}, Browser = PageBrowser) {
       log.push(["saved", path]);
     },
     events: () => ({
+      moved: options.moved,
       send: record("send"),
       copy: record("copy"),
       open: record("open"),

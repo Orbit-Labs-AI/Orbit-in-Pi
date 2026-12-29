@@ -215,6 +215,7 @@ test("install the release in empty Pi homes", async (t) => {
   const single = plugins.map((plugin) => pack(join(ROOT, plugin)));
   const release = pack(ROOT);
   for (const entry of single) {
+    assert.equal(entry.version, release.version, entry.name);
     const prefix = "Pi/" + basename(entry.name) + "/";
     assert.deepEqual(
       release.files
@@ -243,7 +244,8 @@ test("install the release in empty Pi homes", async (t) => {
     await first.ui.see("Update Orbit in Pi " + release.version + " → " + next.version);
     first.ui.key("Enter");
     await first.ui.see(/Reloaded/i);
-    assert.equal(readJson(join(root, "package.json")).version, next.version);
+    for (const dir of ["", ...plugins])
+      assert.equal(readJson(join(root, dir, "package.json")).version, next.version, dir);
     await removeOne(pi, first.ui, SOURCE);
     const again = await start(
       t,

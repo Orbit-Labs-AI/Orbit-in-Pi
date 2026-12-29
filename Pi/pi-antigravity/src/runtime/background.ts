@@ -1,3 +1,4 @@
+import { callState } from "../acp/tool-calls.ts";
 import type { AcpToolCall, AcpToolCallUpdate, AcpUpdateEvent, ConversationRef } from "../acp/types.ts";
 import { AGY_BACKGROUND_MESSAGE_TYPE, BACKGROUND_TRANSCRIPT_PREFIX, type BackgroundDetails } from "../entries.ts";
 import type { PiHost } from "../host.ts";
@@ -12,10 +13,13 @@ import type { AntigravityProvider } from "../turns/provider.ts";
 import { usageOf } from "../turns/usage-summary.ts";
 import { entryFor, field } from "../values.ts";
 import type { Conversations } from "./conversations.ts";
+import type { Swarms } from "./swarms.ts";
 
 /** AGY has said everything when nothing came for this long. */
 const QUIET_MS = 1_500;
 const MAX_TEXT = 64 * 1024;
+
+const SIGNS = { running: "…", done: "✓", failed: "✗", "not made": "·" };
 
 type Tool = BackgroundDetails["tools"][number];
 
@@ -32,6 +36,7 @@ interface BackgroundOptions {
   readonly conversations: Pick<Conversations, "holding">;
   readonly turns: Pick<AntigravityProvider, "claimSteps">;
   readonly usage: Pick<UsageReports, "outOfTurn" | "turnSettled">;
+  readonly swarms: Pick<Swarms, "speaker">;
   readonly quietMs?: number;
 }
 
@@ -73,7 +78,10 @@ export class BackgroundReplies {
     return this.#options.conversations.holding(conversationId)[0]?.piSessionId;
   }
 
-  #noteTool({ tools }: Burst, { toolCallId, name, status, title }: AcpToolCall | AcpToolCallUpdate): void {
+  /** A call of an agent is told from the agent's own records, and of one that was never made nothing is. */
+  #noteTool({ tools }: Burst, { toolCallId, name, status, title, agentId }: AcpToolCall | AcpToolCallUpdate): void {
+    if (agentId) return;
+    if (callState(status) === "not made") return void tools.delete(toolCallId);
     const known = tools.get(toolCallId);
     tools.set(toolCallId, {
       name: name ?? known?.name ?? "tool",
@@ -105,13 +113,12 @@ export class BackgroundReplies {
   /** A message AGY has already, so that it is never sent back to it. */
   #send({ conversation, text, tools }: Burst, steps: readonly StepTelemetry[]): void {
     const shown = displaySafe([...tools.values()]);
-    const lines = shown.map(
-      ({ status, title, name }) => `${status === "failed" ? "✗" : "✓"} ${plainAgyLine(title ?? name)}`,
-    );
+    const lines = shown.map(({ status, title, name }) => `${SIGNS[callState(status)]} ${plainAgyLine(title ?? name)}`);
     const body = [redactSecrets(plainText(text.trim())), ...lines].filter(Boolean).join("\n") || "(no visible output)";
     const { input, output, cacheRead, cost } = usageOf(steps);
     const details: BackgroundDetails = {
       agySessionId: conversation.id,
+      from: this.#options.swarms.speaker(conversation),
       tools: shown,
       steps: steps.length,
       usage: { input, output, cacheRead, costUsd: cost.total },

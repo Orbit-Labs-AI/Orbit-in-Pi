@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
@@ -6,10 +7,10 @@ import { IDENTITY } from "../identity.ts";
 import { editJsonFile, HOST_JSON_BYTES, readJsonFile } from "../kit/json.ts";
 import { dataDirectory } from "../kit/package.ts";
 import { errorMessage } from "../kit/text.ts";
-import { describeQuote, quoteFrom, type Quote } from "./quote.ts";
+import { describePassage, replyFrom, type Reply } from "./reply.ts";
 
 interface MailboxHost {
-  reply(quote: Quote): boolean;
+  reply(quote: Reply): boolean;
   arrived(): void | Promise<void>;
 }
 
@@ -52,9 +53,14 @@ export class Mailbox {
     this.collect();
   }
 
-  send(session: string, quote: Quote): Letter {
+  send(session: string, quote: Reply): Letter {
     const file = join(this.#folder, this.#filename(session));
-    const id = crypto.randomUUID();
+    // Sending back the same answer again while the other chat is closed leaves only one letter.
+    const id = createHash("sha256")
+      .update(this.#scope.ctx.sessionManager.getSessionId())
+      .update("\0")
+      .update(JSON.stringify(quote))
+      .digest("hex");
     // The kit claims this session's queue exclusively, recovers a dead owner's claim and replaces the file atomically.
     editJsonFile(file, (queue) => ({ ...queue, [id]: quote }), HOST_JSON_BYTES);
     return { file, id };
@@ -85,7 +91,7 @@ export class Mailbox {
           (queue) => {
             if (!queue) return;
             for (const [id, data] of Object.entries(queue)) {
-              const quote = quoteFrom(data);
+              const quote = replyFrom(data);
               if (!quote)
                 this.#scope.notify(
                   "A waiting reply could not be read and was discarded. Send it again from the side conversation or viewer.",
@@ -105,7 +111,7 @@ export class Mailbox {
               if (!quote) continue;
               arrived = true;
               this.#busy = false;
-              this.#scope.notify("At your prompt: " + describeQuote(quote));
+              this.#scope.notify("At your prompt: " + describePassage(quote.passages[0]));
             }
             if (!taken) return;
             if (Object.keys(queue).length) return queue;

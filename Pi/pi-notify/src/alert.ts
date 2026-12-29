@@ -1,6 +1,7 @@
 import { basename, join } from "node:path";
 import type { ExecResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { IDENTITY } from "./identity.ts";
+import { isChildAgent } from "./kit/child-agent.ts";
 import { errorMessage, plainLine } from "./kit/text.ts";
 import type { Settings } from "./settings.ts";
 
@@ -20,9 +21,7 @@ type Place = Pick<ExtensionContext, "cwd" | "mode" | "signal">;
 
 /** Pi waits for the user: not after they stopped a run, not in a subagent, and only where someone sits before Pi. */
 export function waitsForUser(aborted: boolean, ctx: ExtensionContext, env: NodeJS.ProcessEnv = process.env): boolean {
-  // Whoever starts a subagent in a process of its own marks it with this.
-  const { PI_SUBAGENT_CHILD: child } = env;
-  return ctx.hasUI && ["tui", "rpc"].includes(ctx.mode) && !aborted && !ctx.signal?.aborted && child !== "1";
+  return ctx.hasUI && ["tui", "rpc"].includes(ctx.mode) && !aborted && !ctx.signal?.aborted && !isChildAgent(env);
 }
 
 export class Alert {
@@ -30,20 +29,44 @@ export class Alert {
   readonly #settings: Settings;
   readonly #ring: () => void;
   #session = new AbortController();
+  #automatic: AbortController | undefined;
 
   constructor(exec: ExtensionAPI["exec"], settings: Settings, ring = (): void => void process.stdout.write("\u0007")) {
     this.#exec = exec;
     this.#settings = settings;
     this.#ring = ring;
+    settings.subscribe(() => {
+      if (!settings.get("alert.enabled")) this.cancelAutomatic();
+    });
+  }
+
+  cancelAutomatic(): void {
+    this.#automatic?.abort();
+    this.#automatic = undefined;
   }
 
   stop(): void {
+    this.cancelAutomatic();
     this.#session.abort();
     this.#session = new AbortController();
   }
 
-  async send(message: string, { cwd, mode, signal: turn }: Place): Promise<Result> {
-    const signal = turn ? AbortSignal.any([turn, this.#session.signal]) : this.#session.signal;
+  async ready(ctx: Place): Promise<Result> {
+    this.cancelAutomatic();
+    // Other Pi windows can turn alerts on or off between runs.
+    this.#settings.load();
+    if (this.#settings.problem || !this.#settings.get("alert.enabled")) return { action: "none" };
+    const current = new AbortController();
+    this.#automatic = current;
+    try {
+      return await this.send("Ready for input", ctx, current.signal);
+    } finally {
+      if (this.#automatic === current) this.#automatic = undefined;
+    }
+  }
+
+  async send(message: string, { cwd, mode, signal: turn }: Place, lifetime = this.#session.signal): Promise<Result> {
+    const signal = turn ? AbortSignal.any([turn, lifetime]) : lifetime;
     if (signal.aborted) return { action: "cancelled" };
     const bell = mode === "tui" && this.#settings.get("alert.bell");
     let problem: string | undefined;
@@ -68,10 +91,11 @@ export class Alert {
     return signal.aborted ? { action: "cancelled" } : { action, problem };
   }
 
+  /** None where nothing can be shown or played: Orbit in Pi brings this plugin to other systems than macOS, too. */
   #options(): string[] {
     const mode = this.#settings.get("alert.mode");
     const sound = this.#settings.get("alert.sound");
-    if (mode === "silent" && sound === "none") return [];
+    if (process.platform !== "darwin" || (mode === "silent" && sound === "none")) return [];
     const dialog = mode === "dialog" || mode === "both";
     const seconds = dialog ? ["--timeout", String(this.#settings.get("dialog.seconds"))] : [];
     return ["--mode", mode, ...seconds, ...(sound === "none" ? [] : ["--sound", sound])];

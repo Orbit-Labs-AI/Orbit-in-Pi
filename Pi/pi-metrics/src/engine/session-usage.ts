@@ -1,13 +1,13 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { UsagePart } from "../contract/usage-marker.ts";
+import type { UsagePart } from "../kit/metrics/contract.ts";
 import type { ModelBreakdownRow } from "../protocol/snapshot.ts";
-import { BillingTrail, isPlaceholder, replyBilling, type Billing } from "../usage/billing.ts";
+import { BillingTrail, type Billing } from "../usage/billing.ts";
 import type { PriceCatalog } from "../usage/catalog.ts";
 import { chargeFor, partCost, type Charge, type CostSource } from "../usage/cost.ts";
-import { addTotals, emptyTotals, promptTokens, sumTotals, type Totals } from "../usage/totals.ts";
+import { addTotals, emptyTotals, promptTokens, type Totals } from "../usage/totals.ts";
 
-type RowUsage = Pick<Totals, "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite">;
+type RowUsage = Pick<Totals, "input" | "output" | "cacheRead" | "cacheWrite">;
 
 /** What Pi itself asked for: replies, summaries, and the requests that keep the cache warm. */
 function isOwnRequest(entry: SessionEntry): boolean {
@@ -67,16 +67,6 @@ export class SessionUsage {
     this.providerThinkingLevel = null;
   }
 
-  with(message: AssistantMessage): Totals {
-    if (isPlaceholder(message) || !message.usage) return this.native;
-    return sumTotals(this.native, chargeFor(message.usage, replyBilling(message), this.#catalog).totals);
-  }
-
-  addCacheMiss(provider: string, model: string, cost: number): void {
-    const row = this.#rows.get(`${provider}\0${model}`);
-    if (row) row.cacheMissExtraUsd += cost;
-  }
-
   /** A row for each model that made a part of a reply; its cost is divided as their prices are, or else their tokens. */
   #addParts(parts: readonly UsagePart[], { cost, equivalentCost = 0 }: Totals): void {
     const prices = parts.map((part) => partCost(part, this.#catalog).total);
@@ -91,35 +81,15 @@ export class SessionUsage {
 
   /** Usage that names no model has a row too, so that the rows add up to the totals. */
   #addRow(billing: Billing | undefined, usage: RowUsage, cost: number, equivalentCost = 0): void {
-    const { provider = "other", api } = billing ?? {};
+    const { provider = "other" } = billing ?? {};
     const model = billing?.responseModel ?? billing?.model ?? "tool and summary usage";
     const key = `${provider}\0${model}`;
-    const row = this.#rows.get(key) ?? this.#newRow({ provider, model, ...(api ? { api } : {}) });
+    const none = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+    const row = this.#rows.get(key) ?? { provider, model, ...none };
     this.#rows.set(key, row);
     row.requests++;
-    for (const field of ["input", "output", "reasoning", "cacheRead", "cacheWrite"] as const)
-      row[field] += usage[field];
+    for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) row[field] += usage[field];
     row.costUsd += cost;
     if (equivalentCost) row.equivalentCost = (row.equivalentCost ?? 0) + equivalentCost;
-  }
-
-  #newRow(billing: Billing & { provider: string; model: string }): ModelBreakdownRow {
-    const { provider, model } = billing;
-    const rates = this.#catalog.rates(billing);
-    return {
-      provider,
-      model,
-      requests: 0,
-      input: 0,
-      output: 0,
-      reasoning: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      costUsd: 0,
-      cacheMissExtraUsd: 0,
-      rates: rates
-        ? { input: rates.input, output: rates.output, cacheRead: rates.cacheRead, cacheWrite: rates.cacheWrite }
-        : null,
-    };
   }
 }

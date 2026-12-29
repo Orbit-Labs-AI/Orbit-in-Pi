@@ -1,15 +1,13 @@
 import type { CustomEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { decodedStream, modeOf, sameObservation } from "../contract/observation.ts";
 import {
   AGENT_EVENT,
   AGENT_EVENT_V2,
-  decodedStream,
-  modeOf,
-  readObservation,
-  sameObservation,
   type AgentMode,
   type AgentObservationV2,
   type AnyObservation,
-} from "../contract/observation.ts";
+} from "../kit/metrics/contract.ts";
+import { readObservation } from "../kit/metrics/observation.ts";
 import { perSecond } from "../numbers.ts";
 import type { AgentRequestView } from "../protocol/inspection.ts";
 import type { AgentStatus } from "../protocol/snapshot.ts";
@@ -55,22 +53,18 @@ function requestView(
   { cost, equivalentCost }: Totals,
   stream: Share["stream"],
 ): AgentRequestView {
-  const { requestId, provider, model, state, stopReason, ttftMs, responseMs, outputTokens, reasoningTokens } = report;
+  const { provider, model, state, stopReason, ttftMs, outputTokens } = report;
   const usage = report.version === 2 ? report : undefined;
   return {
-    requestId,
     provider,
     model,
     state,
     stopReason,
     ttftMs,
-    responseMs,
     effTps: stream ? perSecond(stream.tokens, stream.ms) : null,
     input: usage?.inputTokens ?? null,
     output: outputTokens,
-    reasoning: reasoningTokens,
     cacheRead: usage?.cacheReadTokens ?? null,
-    cacheWrite: usage?.cacheWriteTokens ?? null,
     costUsd: cost > 0 ? cost : (usage?.costUsd ?? null),
     ...(equivalentCost ? { equivalentCost } : {}),
   };
@@ -275,7 +269,7 @@ export class ObservationLedger {
     const known = this.#latest.get(key);
     // Two transports can deliver the same report, and a slow one an old one.
     if (known && (report.sequence < known.sequence || sameObservation(known, report))) return false;
-    if (known ? !this.#revises(key, known, report) : this.#isStranger(owner)) return this.reject();
+    if (known ? !this.#revises(key, known, report) : this.#isStranger(owner, report)) return this.reject();
     if (this.#retired.has(owner)) return this.reject();
     const entryType = report.version === 2 ? AGENT_EVENT_V2 : AGENT_EVENT;
     if (report.state !== "running" && !save(entryType, report)) return false;
@@ -294,8 +288,9 @@ export class ObservationLedger {
     return true;
   }
 
-  /** An agent known from the session's file ran before this Pi did: a new request of it belongs to another branch. */
-  #isStranger(owner: string): boolean {
+  /** Background and swarm workers can outlive Pi and send new requests under the same name. */
+  #isStranger(owner: string, report: AnyObservation): boolean {
+    if (report.version === 2 && (report.mode === "background" || report.mode === "swarm")) return false;
     return this.#knownOwners.has(owner) && !this.#liveOwners.has(owner);
   }
 

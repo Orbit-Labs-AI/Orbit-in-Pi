@@ -84,6 +84,10 @@ test("sent captions follow the image even when a later handler rewrites the prom
   });
   const component = new sdk.UserMessageComponent(rewritten, sdk.getMarkdownTheme(), 1, []);
   assert.match(component.render(230).map(strip).join("\n"), /diagram\.png/);
+  const narrow = component.render(24).map(strip);
+  const footer = narrow.slice(narrow.findIndex((row) => row.includes("1 attachment"))).filter((row) => row.trim());
+  assert.ok(footer.length > 1, "in a narrow chat the last line needs several rows");
+  for (const row of footer) assert.match(row, /^ \S/, "all of them begin where the message does");
 });
 
 test("a submission another extension blocks keeps the draft attachments for the next send", async (t) => {

@@ -64,7 +64,7 @@ test(
     drag(ui, "Over the", "policy");
     await ui.see("Reply ⌃⇧R │ Send back ⌃⇧Q");
     press(ui, "aside");
-    await ui.see(/^My draft\n\[Reply #1\]$/m, "the answer waits below the draft");
+    await ui.see(/^My draft \[Reply #1\]$/m, "the answer waits at the draft");
     assert.doesNotMatch(ui.screen, /Over what\?/);
     ui.send("Say it like this.");
     await ui.see("Understood.");
@@ -77,11 +77,11 @@ test(
     assert.deepEqual(aside.tools, first.tools);
     assert.match(
       said(aside),
-      /^\[Reply #1\] to your answer:\n\n> better an action is than the average one\n\nOver what\?\n\n\[This is a side conversation\./,
+      /^\[Reply #1\] Over what\?\n\n\[Reply #1\] to your answer:\n\n> better an action is than the average one\n\n\[This is a side conversation\./,
     );
     assert.equal(
       said(back),
-      "My draft\n\n[Reply #1] to what you answered in a side conversation:\n\n> Over the policy\n\nSay it like this.",
+      "My draft [Reply #1] Say it like this.\n\n[Reply #1] to what you answered in a side conversation:\n\n> Over the policy",
     );
     assert.equal(back.messages.length, first.messages.length + 2, "the chat has no trace of the side conversation");
     const saved = readdirSync(join(pi.root, "sessions")).map((name) => readLines(join(pi.root, "sessions", name)));
@@ -119,7 +119,7 @@ test(
     const prompts = pi.model.requests.at(-1).messages.filter(({ role }) => role === "user");
     assert.deepEqual(
       prompts.map((message) => textOf(message).split("\n")[0]),
-      ["Explain", "[Reply #1] to your answer:"],
+      ["Explain", "[Reply #1] Over what?"],
     );
     ui.type("!pwd");
     await ui.see("!pwd");
@@ -135,7 +135,7 @@ test(
     await ui.see((view) => view.split("Understood.").length === 3, "the model has the answer");
     assert.match(
       said(pi.model.requests.at(-1)),
-      /> Over the \*\*policy\*\*\.\n>\n> Nothing else\.\n\nGo on with that\.$/,
+      /^\[Reply #1\] Go on with that\.\n\n[^]*> Over the \*\*policy\*\*\.\n>\n> Nothing else\.$/,
     );
     await ui.exit();
   },

@@ -8,10 +8,10 @@ import type {
   TurnSummary,
   TurnTokens,
 } from "../protocol/snapshot.ts";
-import type { StoredRequest } from "../requests/record.ts";
+import type { RequestRecord } from "../requests/record.ts";
 import { effectiveRate } from "../requests/throughput.ts";
 import type { CacheStatus, CacheStep } from "../usage/cache-health.ts";
-import { promptTokens, type Totals } from "../usage/totals.ts";
+import type { Totals } from "../usage/totals.ts";
 
 const NO_TOKENS: TurnTokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 };
 const UNTIMED = { ttftMs: null, streamMs: null, effTps: null };
@@ -23,7 +23,7 @@ const MISS_EVENTS: Readonly<Partial<Record<CacheStatus, { kind: TrajectoryEventK
 };
 
 type NewTurn = Pick<TurnSummary, "entryId" | "role" | "timestampMs" | "preview"> & Partial<TurnSummary>;
-type NewEvent = Pick<TrajectoryEvent, "kind" | "label" | "detail"> & Partial<Pick<TrajectoryEvent, "severity">>;
+type NewEvent = Pick<TrajectoryEvent, "kind" | "label" | "detail">;
 
 interface Reply {
   readonly entryId: string;
@@ -101,7 +101,6 @@ export class Timeline {
       cacheWrite,
       output,
       reasoning,
-      contextUsed: promptTokens({ input, cacheRead, cacheWrite }) + output,
     };
     this.points.push(point);
     this.#pointOf.set(entryId, point);
@@ -109,12 +108,8 @@ export class Timeline {
   }
 
   /** Something that happened before the next reply, or at the step that is given. */
-  addEvent(
-    { severity = "info", ...event }: NewEvent,
-    at: number,
-    stepIndex: number | null = this.points.length,
-  ): TrajectoryEvent {
-    const added = { id: `evt-${this.events.length + 1}`, timestampMs: at, stepIndex, ...event, severity };
+  addEvent(event: NewEvent, at: number, stepIndex: number | null = this.points.length): TrajectoryEvent {
+    const added = { id: `evt-${this.events.length + 1}`, timestampMs: at, stepIndex, ...event };
     this.events.push(added);
     return added;
   }
@@ -131,8 +126,8 @@ export class Timeline {
   }
 
   /** Adds the times of a reply, which are known only once it is stored. */
-  time(record: StoredRequest): TimingCorrection | undefined {
-    const { messageEntryId: entryId, ttftMs, streamMs } = record;
+  time(record: RequestRecord): TimingCorrection | undefined {
+    const { reply: entryId, ttftMs, streamMs } = record;
     const turn = this.#turnOf.get(entryId);
     const point = this.#pointOf.get(entryId);
     if (!turn || !point) return undefined;
@@ -145,14 +140,13 @@ export class Timeline {
   #missEvent({ status, missedTokens, missedCost }: CacheStep, at: number): TrajectoryEvent | undefined {
     const miss = MISS_EVENTS[status];
     const detail = `Missed ${missedTokens} tok (+$${missedCost.toFixed(4)})`;
-    return miss && this.addEvent({ ...miss, detail, severity: "warn" }, at);
+    return miss && this.addEvent({ ...miss, detail }, at);
   }
 
   #stopEvent(message: AssistantMessage, at: number): TrajectoryEvent | undefined {
     const detail = modelKey(message);
-    if (message.stopReason === "aborted")
-      return this.addEvent({ kind: "abort", label: "Turn aborted", detail, severity: "warn" }, at);
+    if (message.stopReason === "aborted") return this.addEvent({ kind: "abort", label: "Turn aborted", detail }, at);
     if (message.stopReason !== "error") return undefined;
-    return this.addEvent({ kind: "error", label: "Provider error", detail, severity: "error" }, at);
+    return this.addEvent({ kind: "error", label: "Provider error", detail }, at);
   }
 }

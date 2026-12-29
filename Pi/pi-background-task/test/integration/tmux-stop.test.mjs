@@ -33,6 +33,17 @@ test("a stop right after the start is a stop like any other, and does not wait f
   }
 });
 
+test("forcing several tasks to stop together returns an outcome for every task", async (t) => {
+  const { start, registry } = await tmuxTasks(t);
+  const tasks = await Promise.all(Array.from({ length: 6 }, () => start("sleep 30")));
+  const ended = await Promise.all(tasks.map(({ taskId }) => registry.stop(taskId, { force: true })));
+  assert.deepEqual(
+    ended.map(({ status }) => status),
+    tasks.map(() => "cancelled"),
+  );
+  assert.equal(registry.active, false);
+});
+
 test("Ctrl+C ends a command and takes its background jobs along", async (t) => {
   const { start, registry, project } = await tmuxTasks(t);
   // Shell built-ins such as wait can translate Ctrl+C to an exit code. Exercise the signal itself.

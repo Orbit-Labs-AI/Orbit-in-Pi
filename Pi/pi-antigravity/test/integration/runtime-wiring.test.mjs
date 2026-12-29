@@ -92,30 +92,30 @@ test("only a busy AGY receives a steer, and a failed delivery stays with Pi", as
   assert.deepEqual(messages, []);
 });
 
-test("AGY follow-ups and Swarm tasks beginning with a view name do not change views", async (t) => {
-  const { command, ctx, userMessages } = await installed(t);
-  const busy = { ...ctx, isIdle: () => false };
-  await command("boost check the build", busy);
-  assert.deepEqual(userMessages.shift(), {
-    content: "/boost check the build",
-    options: { deliverAs: "followUp", expandPromptTemplates: false },
-  });
-  for (const task of ["board game engine", "web scraper", "status of build pipeline", "close all stale issues"]) {
-    await command(`swarm ${task}`);
-    assert.deepEqual(userMessages.shift(), { content: `/swarm ${task}`, options: { expandPromptTemplates: false } });
-  }
-  await command("grill-me");
-  assert.equal(userMessages.shift().content, "/grill-me");
+/** How the plugin hands a command to Pi: should a run have begun just then, it comes back as input instead of failing. */
+const handed = (text) => ({
+  content: [{ type: "text", text }],
+  options: { expandPromptTemplates: false, deliverAs: "followUp" },
 });
 
-test("a deferred command waits until Pi settles and selects an available account, not a signed-out one", async (t) => {
+test("Swarm tasks that begin with the name of a view are tasks, and a command needs no topic", async (t) => {
+  const { command, userMessages } = await installed(t);
+  for (const task of ["board game engine", "web scraper", "status of build pipeline", "close all stale issues"]) {
+    await command(`swarm ${task}`);
+    assert.deepEqual(userMessages.shift(), handed(`/swarm ${task}`));
+  }
+  await command("grill-me");
+  assert.deepEqual(userMessages, [handed("/grill-me")]);
+});
+
+test("a command given on another model waits until Pi settles and selects an available account, not a signed-out one", async (t) => {
   const { ctx, command, emit, selected, userMessages } = await installed(t);
-  await command("swarm refactor", { ...ctx, model: other, isIdle: () => false });
-  await emit("agent_end", { messages: [] });
+  const elsewhere = { ...ctx, model: other };
+  await command("swarm refactor", { ...elsewhere, isIdle: () => false });
+  await emit("agent_end", { messages: [] }, elsewhere);
   assert.deepEqual([selected, userMessages], [[], []]);
-  await emit("agent_settled", { aborted: false });
-  assert.deepEqual(selected, [second]);
-  assert.deepEqual(userMessages, [{ content: "/swarm refactor", options: { expandPromptTemplates: false } }]);
+  await emit("agent_settled", { aborted: false }, elsewhere);
+  assert.deepEqual([selected, userMessages], [[second], [handed("/swarm refactor")]]);
 });
 
 for (const reason of ["abort", "tree"])
@@ -123,8 +123,8 @@ for (const reason of ["abort", "tree"])
     const { ctx, command, runtime, emit, id, key, selected, userMessages } = await installed(t);
     const busy = { ...ctx, model: other, isIdle: () => false };
     await command("boost later", busy);
-    runtime.questions.add(id, [{ question: "What now?", options: ["go"] }]);
-    const ask = t.mock.method(ctx.ui, "select", async () => "go");
+    runtime.questions.add(id, [{ question: "What now?", options: ["go"] }], second);
+    const ask = t.mock.method(ctx.ui, "custom", async () => undefined);
     if (reason === "tree") {
       runtime.store.patch(key, {
         activeProfile: "orchestration",
@@ -206,7 +206,8 @@ test("compaction keeps a coordinator still writing its report, but not an idle o
   assert.deepEqual(kept.syncedByProfile, { strict: { count: 0 }, orchestration: { count: 0 } });
   busy = false;
   await emit("session_compact");
-  assert.equal(runtime.store.get(key), undefined);
+  const { orchSessionId, lastSwarmConvId } = runtime.store.get(key);
+  assert.deepEqual([orchSessionId, lastSwarmConvId], [undefined, "coordinator"], "its board can still be opened");
 });
 
 test("agent end cancels the active turn and fails pending calls; a stale pane cannot block shutdown", async (t) => {

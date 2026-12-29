@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   addUsage,
   failureDetail,
@@ -9,16 +9,19 @@ import {
   translatePrompt,
 } from "../shared/core.mjs";
 import { compactStatus, TOOL } from "../shared/features.mjs";
-import { CONTRACT } from "../shared/history.mjs";
 import { needsTranslation } from "../shared/literals.mjs";
-import { showPreview } from "./card.mjs";
+import { sentence, showPreview } from "./card.mjs";
 import { createParentHandoff, hasHandoffAnchor } from "./handoff.mjs";
 import { sessionHistory } from "./history.mjs";
-import { translationModel, translationOptions } from "./model.mjs";
+import { createJob } from "./job.mjs";
 import { waitForOutputDisplay } from "./output.mjs";
-import { createTraceWriter } from "./trace.mjs";
+import { createScope } from "./scope.mjs";
 
 export const SUBAGENT_INPUT_ENTRY_TYPE = "subagent-input-translation";
+const TOOL_NAME = "subagent";
+const TASK_FIELDS = ["agent", "task", "cwd"];
+const LISTS = ["tasks", "chain"];
+const PARAMETERS = [...TASK_FIELDS, ...LISTS, "agentScope", "confirmProjectAgents"];
 const MAX_PARALLEL_TASKS = 8;
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const keys = (value, allowed) => Object.keys(value).every((key) => allowed.includes(key));
@@ -30,10 +33,29 @@ const item = (value) =>
   value.task.trim() &&
   (value.cwd === undefined || typeof value.cwd === "string");
 
-// Reject unknown task shapes rather than guessing which fields carry prompts.
+/** Many extensions name a tool like this. Only the one of Pi's example is known to carry prompts and reports where we look. */
+function isPiExample(pi) {
+  const schema = pi.getAllTools().find(({ name }) => name === TOOL_NAME)?.parameters;
+  const fields = schema?.properties;
+  const strings = (props) => TASK_FIELDS.every((key) => props[key]?.type === "string");
+  if (schema?.type !== "object" || !object(fields) || !keys(fields, PARAMETERS) || !strings(fields)) return false;
+  if (fields.agentScope?.type !== "string" || fields.confirmProjectAgents?.type !== "boolean") return false;
+  return LISTS.every((name) => {
+    const list = fields[name],
+      props = list?.items?.properties;
+    return (
+      list?.type === "array" &&
+      list.items?.type === "object" &&
+      object(props) &&
+      keys(props, TASK_FIELDS) &&
+      strings(props)
+    );
+  });
+}
+
+// Leave unknown task shapes to the tool rather than guess which fields carry prompts.
 export function subagentTasks(input) {
-  if (!object(input) || !keys(input, ["agent", "task", "tasks", "chain", "cwd", "agentScope", "confirmProjectAgents"]))
-    return;
+  if (!object(input) || !keys(input, PARAMETERS)) return;
   const modes = [
     input.agent !== undefined || input.task !== undefined,
     input.tasks !== undefined,
@@ -50,7 +72,7 @@ export function subagentTasks(input) {
     !Array.isArray(tasks) ||
     !tasks.length ||
     (mode === "parallel" && tasks.length > MAX_PARALLEL_TASKS) ||
-    !Array.from(tasks).every((task) => item(task) && keys(task, ["agent", "task", "cwd"]))
+    !Array.from(tasks).every((task) => item(task) && keys(task, TASK_FIELDS))
   )
     return;
   return { mode, tasks };
@@ -121,29 +143,15 @@ export function subagentAnswers(details) {
   });
 }
 
-export function createSubagentHandler(pi, output, { getConfig = () => loadConfig(undefined, "pi"), usage } = {}) {
-  let generation = 0,
-    disposed = false;
+export function createSubagentHandler(
+  pi,
+  output,
+  { getConfig = () => loadConfig(undefined, "pi"), calls, scope = createScope() } = {},
+) {
   const inputs = new Set(),
     outputs = new Set(),
     stores = new Map();
   const handoff = createParentHandoff();
-  const capture = (ctx) => ({
-    owner: generation,
-    manager: ctx.sessionManager,
-    sessionId: ctx.sessionManager.getSessionId(),
-    controller: new AbortController(),
-  });
-  const assertCurrent = (job, ctx) => {
-    if (
-      disposed ||
-      job.owner !== generation ||
-      ctx.sessionManager !== job.manager ||
-      job.manager.getSessionId() !== job.sessionId
-    ) {
-      throw new Error("Session changed while translating subagents");
-    }
-  };
   const warn = (ctx, text) => {
     try {
       if (ctx.hasUI) ctx.ui.notify(text, "warning");
@@ -154,52 +162,35 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
   };
   const handler = {
     async toolCall(event, ctx) {
-      if (event.toolName !== "subagent") return;
-      let job, signal, writer, trace, modelName, fallbackFrom, thinkingLevel;
+      if (event.toolName !== TOOL_NAME || !isPiExample(pi)) return;
+      const plan = subagentTasks(event.input);
+      if (!plan) return;
+      let job, record;
       const staged = [];
-      const save = (outcome) => {
-        assertCurrent(job, ctx);
-        const data = {
-          ...trace,
-          ...outcome,
-          model: modelName,
-          ...(fallbackFrom && { fallbackFrom }),
-          thinkingLevel,
-          completedAt: new Date().toISOString(),
-        };
-        writer.append(data);
-        return data;
-      };
       try {
-        const plan = subagentTasks(event.input);
-        if (plan?.mode === "chain" && plan.tasks.some(({ task }) => !hasHandoffAnchor(task, true))) {
-          job = capture(ctx);
-          assertCurrent(job, ctx);
+        if (plan.mode === "chain" && plan.tasks.some(({ task }) => !hasHandoffAnchor(task, true))) {
+          job = createJob(scope.capture(ctx), ctx.signal);
+          job.owner.assertCurrent();
           if (getConfig(ctx).enabled)
             throw new Error(
               "Chain tasks containing {previous} need fixed non-whitespace task text outside the placeholder",
             );
         }
         if (
-          plan &&
           !plan.tasks.some(({ task }) => needsTranslation(task) || needsTranslation(task, { output: true, task: true }))
         ) {
           handoff.prepare(event.toolCallId, plan);
           return;
         }
-        job = capture(ctx);
-        assertCurrent(job, ctx);
+        job ??= createJob(scope.capture(ctx), ctx.signal);
+        job.owner.assertCurrent();
         const config = getConfig(ctx);
         if (!config.enabled) {
-          if (plan) handoff.prepare(event.toolCallId, plan);
+          handoff.prepare(event.toolCallId, plan);
           return;
         }
-        if (!plan)
-          throw new Error(
-            `Unsupported subagent parameters; expected single task, tasks[] (1–${MAX_PARALLEL_TASKS} tasks) or chain[] from the Pi subagent example`,
-          );
         inputs.add(job);
-        signal = AbortSignal.any([job.controller.signal, ctx.signal].filter(Boolean));
+        const { signal } = job;
         const history = config.cacheEnabled
           ? sessionHistory(ctx, stores, () =>
               warn(ctx, `${TOOL}: subagent input cache unavailable; tasks still translate.`),
@@ -215,12 +206,11 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
         };
         const translated = [];
         for (const [index, task] of plan.tasks.entries()) {
-          assertCurrent(job, ctx);
+          job.owner.assertCurrent();
           signal.throwIfAborted();
-          trace = undefined;
-          modelName = fallbackFrom = thinkingLevel = undefined;
+          record = undefined;
           // Replaying the same invocation must not translate its English a second time.
-          const prior = job.manager
+          const prior = job.owner.manager
             .getBranch?.()
             .findLast(
               (entry) =>
@@ -239,18 +229,13 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
             translated.push(prior.submitted);
             continue;
           }
-          const start = () => {
-            assertCurrent(job, ctx);
-            writer = createTraceWriter(job.manager);
-            trace = {
-              schemaVersion: 2,
-              contract: CONTRACT,
-              requestId: randomUUID(),
+          record = job.translation(
+            calls,
+            "subagent",
+            {
               source: "subagent",
               direction: "input",
               original: task.task,
-              receivedAt: new Date().toISOString(),
-              traceFile: writer.path,
               subagent: {
                 toolCallId: event.toolCallId,
                 ...(event.parentToolCallId && { parentToolCallId: event.parentToolCallId }),
@@ -258,37 +243,27 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
                 index,
                 agent: task.agent,
               },
-            };
-            writer.append({ ...trace, status: "started" });
-          };
-          const ask = (fallback) =>
-            preservePrevious(async (context, { config, signal }) => {
-              assertCurrent(job, ctx);
-              signal.throwIfAborted();
-              const model = translationModel(ctx, config, fallback),
-                options = translationOptions(model, config, signal);
-              if (fallback) fallbackFrom ??= modelName;
-              if (fallback || !fallbackFrom)
-                [modelName, thinkingLevel] = [`${model.provider}/${model.id}`, options.reasoning ?? "off"];
+            },
+            (retry) => {
               if (ctx.hasUI)
                 ctx.ui.setStatus(
                   SUBAGENT_INPUT_ENTRY_TYPE,
-                  `${compactStatus(config, { translating: "input" })} (subagent tasks)`,
+                  `${retry ?? compactStatus(config, { translating: "input" })} (subagent tasks)`,
                 );
-              return usage
-                ? usage.complete(ctx, model, context, options, "subagent")
-                : ctx.modelRegistry.streamSimple(model, context, options).result();
-            });
+            },
+          );
+          const { completion, names, save } = record;
+          completion.complete = preservePrevious(completion.complete);
+          completion.fallback = preservePrevious(completion.fallback);
           const result = await translatePrompt(task.task, {
             config,
             history: safeHistory,
             source: "subagent",
             signal,
-            onStart: start,
-            complete: ask(false),
-            fallback: ask(true),
+            onStart: record.start,
+            ...completion,
           });
-          assertCurrent(job, ctx);
+          job.owner.assertCurrent();
           signal.throwIfAborted();
           if (!["skipped", "translated"].includes(result.status))
             throw new Error(result.error || "Subagent task translation failed");
@@ -299,10 +274,9 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
           }
           if (previousCount(task.task) !== previousCount(result.text))
             throw new Error(`${TOOL} changed a subagent {previous} placeholder`);
-          modelName ??= result.model;
-          thinkingLevel ??= result.thinkingLevel;
+          names.model ??= result.model;
+          names.thinkingLevel ??= result.thinkingLevel;
           const submitted = result.status === "translated" ? submittedPrompt(result.text, config) : task.task;
-          if (!trace) start();
           const outcome = {
             status: "translated",
             translated: result.text,
@@ -321,25 +295,24 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
               config: { ...config, outputEnabled: true },
               task: true,
               signal,
-              complete: ask(false),
-              fallback: ask(true),
+              ...completion,
             });
-            assertCurrent(job, ctx);
+            job.owner.assertCurrent();
             signal.throwIfAborted();
             if (preview.status === "translated" && previousCount(task.task) === previousCount(preview.text)) {
               displayText = preview.text;
               outcome.usage = addUsage(outcome.usage, preview.usage);
             } else {
               displayText = undefined;
-              displayError = `Chinese task preview unavailable: ${preview.error || "invalid chain operator"}. English task retained.`;
+              displayError = `Chinese task preview unavailable: ${sentence(preview.error || "invalid chain operator")} English task retained.`;
             }
           }
           const data = save({ ...outcome, displayText, ...(displayError && { displayError }) });
           staged.push(data);
           translated.push(submitted);
-          trace = undefined;
+          record = undefined;
         }
-        assertCurrent(job, ctx);
+        job.owner.assertCurrent();
         signal.throwIfAborted();
         // Record every original before committing the batch; no partial dispatch on failure.
         for (const data of staged) {
@@ -355,11 +328,11 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
         handoff.prepare(event.toolCallId, subagentTasks(event.input));
       } catch (error) {
         handoff.finish(event.toolCallId);
-        const reason = `Subagent NOT dispatched: ${failureDetail(error?.message) || "translation failed"}.`;
+        const reason = "Subagent NOT dispatched: " + sentence(failureDetail(error?.message) || "translation failed");
         try {
-          assertCurrent(job, ctx);
-          if (trace) {
-            const data = save({ status: signal?.aborted ? "cancelled" : "failed", error: reason });
+          job.owner.assertCurrent();
+          if (record?.recorded) {
+            const data = record.save({ status: job.signal.aborted ? "cancelled" : "failed", error: reason });
             pi.appendEntry(SUBAGENT_INPUT_ENTRY_TYPE, data);
             showPreview(data, ctx);
           } else warn(ctx, reason);
@@ -371,7 +344,7 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
         inputs.delete(job);
         try {
           if (job) {
-            assertCurrent(job, ctx);
+            job.owner.assertCurrent();
             if (!inputs.size && ctx.hasUI) ctx.ui.setStatus(SUBAGENT_INPUT_ENTRY_TYPE, undefined);
           }
         } catch {
@@ -380,32 +353,23 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
       }
     },
     async toolEnd(event, ctx) {
-      if (event.toolName !== "subagent") return;
+      if (event.toolName !== TOOL_NAME || !isPiExample(pi)) return;
       handoff.finish(event.toolCallId);
       let job;
       try {
         const answers = subagentAnswers(event.result?.details);
         if (!answers.length) return;
-        job = capture(ctx);
-        assertCurrent(job, ctx);
-        if (
-          [...outputs].some(
-            (other) =>
-              other.manager === job.manager &&
-              other.sessionId === job.sessionId &&
-              other.owner === job.owner &&
-              other.toolCallId === event.toolCallId,
-          )
-        )
-          return;
+        job = createJob(scope.capture(ctx));
+        job.owner.assertCurrent();
+        if ([...outputs].some((other) => other.owner.current(ctx) && other.toolCallId === event.toolCallId)) return;
         job.toolCallId = event.toolCallId;
         outputs.add(job);
         // A parent abort must not discard already completed reports.
-        const signal = job.controller.signal;
+        const signal = job.signal;
         const done = (async () => {
           try {
             for (const { message, subject } of answers) {
-              assertCurrent(job, ctx);
+              job.owner.assertCurrent();
               signal.throwIfAborted();
               await output.subagent(
                 message,
@@ -435,16 +399,14 @@ export function createSubagentHandler(pi, output, { getConfig = () => loadConfig
       for (const job of [...inputs, ...outputs]) job.controller.abort(new Error("Subagent translation cancelled"));
       return counts;
     },
-    invalidate() {
-      generation++;
-      handoff.clear();
-      handler.cancel();
-    },
-    dispose() {
-      handler.invalidate();
-      disposed = true;
-      stores.clear();
-    },
+    invalidate: scope.move,
+    dispose: scope.dispose,
   };
+  scope.onLeave((_ctx, ending) => {
+    handoff.clear();
+    inputs.clear();
+    outputs.clear();
+    if (ending) stores.clear();
+  });
   return handler;
 }

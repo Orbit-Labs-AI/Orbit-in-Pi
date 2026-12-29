@@ -53,11 +53,16 @@ export class Browsers {
     return generated ? this.#online : this.#local;
   }
 
-  /** Goes to a passage of a page, which may still have to open. */
-  reveal({ generated, path }: { readonly path: string; readonly generated?: boolean }, passage: PassagePlace): void {
+  /** The page may still have to open before it can go to a quotation or to where the reader left off. */
+  goTo(
+    { generated, path }: { readonly path: string; readonly generated?: boolean },
+    passage?: PassagePlace,
+    spot?: unknown,
+  ): void {
+    if (!passage && spot === undefined) return;
     void this.for(generated)
       .page(path)
-      .then((page) => page.activity.hold(() => page.replies.reveal(passage)))
+      .then((page) => (passage ? page.activity.hold(() => page.replies.reveal(passage)) : page.spot.goBack(spot)))
       .catch(() => undefined);
   }
 

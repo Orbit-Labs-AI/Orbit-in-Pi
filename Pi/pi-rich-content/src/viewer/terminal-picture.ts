@@ -3,8 +3,9 @@ import type { KittyFeedback } from "../terminal/kitty-file.ts";
 import type { TerminalWriter } from "../terminal/kitty-frames.ts";
 import { KittySlot } from "../terminal/kitty-slot.ts";
 import { MAX_PLACEHOLDER_DIMENSION } from "../terminal/kitty-wire.ts";
-import type { Area, Camera } from "./camera.ts";
+import { framing, type Area, type Camera } from "./camera.ts";
 import { cellPixels } from "./cells.ts";
+import type { DrawingScreen } from "./display.ts";
 import type { StageHost } from "./stage.ts";
 import type { StillSource } from "./still-source.ts";
 
@@ -20,7 +21,7 @@ interface Detail {
 /** Gestures run on the fitted picture. Once they stop, ask for exactly the missing pixels in the current view. */
 export class TerminalPicture implements StillSource {
   readonly #host: StageHost;
-  readonly #screen: { terminal: TerminalWriter } & Partial<KittyFeedback>;
+  #screen: { terminal: TerminalWriter } & Partial<KittyFeedback>;
   readonly #source: PhotoSource;
   readonly #describe: (size: string) => string;
   #slot: KittySlot | undefined;
@@ -31,6 +32,8 @@ export class TerminalPicture implements StillSource {
   #detail: PhotoFrame | undefined;
   #zoom: KittySlot | undefined;
   readonly #virtual: boolean;
+  readonly aligned = true;
+  #marking = false;
   #drawing = false;
   #timer: NodeJS.Timeout | undefined;
 
@@ -48,8 +51,8 @@ export class TerminalPicture implements StillSource {
     this.#describe = describe;
   }
 
-  grid(area: Area): Area & { cellWidth: number; cellHeight: number } {
-    if (!this.#virtual) return { ...area, ...cellPixels() };
+  grid(area: Area, marking = false): Area & { cellWidth: number; cellHeight: number } {
+    if (!this.#virtual && !marking) return { ...area, ...cellPixels() };
     return {
       columns: Math.min(area.columns, MAX_PLACEHOLDER_DIMENSION),
       rows: Math.min(area.rows, MAX_PLACEHOLDER_DIMENSION),
@@ -87,7 +90,7 @@ export class TerminalPicture implements StillSource {
     );
   }
 
-  draw(camera: Camera, grid: Area): readonly string[] | string {
+  draw(camera: Camera, grid: Area, marking = false): readonly string[] | string {
     if (this.#failed) return "This picture cannot be decoded.\nClick Open above to view it outside Pi.";
     const viewport = camera.viewport;
     if (!viewport) return "";
@@ -98,8 +101,7 @@ export class TerminalPicture implements StillSource {
     camera.adopt(preview);
     const view = camera.view();
     if (!view) return "";
-    const horizontal = this.#axis(view.x, view.naturalWidth, view.scale, view.widthPx, grid.columns);
-    const vertical = this.#axis(view.y, view.naturalHeight, view.scale, view.heightPx, grid.rows);
+    const { horizontal, vertical } = framing(view, grid, true);
     const box = { x: horizontal.from, y: vertical.from, width: horizontal.length, height: vertical.length };
     const scale = Math.min(1, view.scale);
     const width = clamp(Math.round(box.width * scale), 1, view.widthPx),
@@ -111,6 +113,12 @@ export class TerminalPicture implements StillSource {
     this.#target(need ? { key, box, width, height } : undefined);
     const crop = this.#zoom?.writing ? undefined : this.#detail;
     const active = crop && this.#zoom ? this.#zoom : slot;
+    const virtual = this.#virtual || marking;
+    if (!this.#virtual && marking !== this.#marking) {
+      this.#marking = marking;
+      active.hide();
+      active.reveal();
+    }
     if (active !== slot) slot.hide();
     else slot.reveal();
     if (active.writing) return "Opening the picture…";
@@ -126,9 +134,9 @@ export class TerminalPicture implements StillSource {
         height:
           crop?.height ?? clamp(Math.round((box.height * preview.height) / view.naturalHeight), 1, preview.height - y),
       },
-      this.#virtual,
+      virtual,
     );
-    const lines = this.#virtual ? active.cells(horizontal.cells, vertical.cells) : [place];
+    const lines = virtual ? active.cells(horizontal.cells, vertical.cells) : [place];
     return [
       ...Array.from({ length: vertical.first }, () => ""),
       ...lines.map((line) => " ".repeat(horizontal.first) + line),
@@ -176,31 +184,17 @@ export class TerminalPicture implements StillSource {
       });
   }
 
-  #axis(
-    offset: number,
-    natural: number,
-    scale: number,
-    viewport: number,
-    cells: number,
-  ): { first: number; cells: number; from: number; length: number } {
-    const cell = viewport / cells;
-    const shown = Math.min(natural * scale, viewport);
-    const first = clamp(Math.round(offset / cell), 0, cells - 1);
-    const from = clamp(Math.round(-offset / scale), 0, natural - 1);
-    return {
-      first,
-      cells: clamp(Math.round(shown / cell), 1, cells - first),
-      from,
-      length: clamp(Math.round(shown / scale), 1, natural - from),
-    };
-  }
-
   describe(): string {
     const frame = this.#preview;
     return this.#describe(frame ? `${frame.naturalWidth}×${frame.naturalHeight}` : "");
   }
 
-  suspend(): void {
+  attach(screen: DrawingScreen | undefined): void {
+    this.dispose();
+    if (screen) this.#screen = screen;
+  }
+
+  dispose(): void {
     clearTimeout(this.#timer);
     this.#wanted = this.#detail = this.#preview = undefined;
     this.#photo?.dispose();
@@ -210,9 +204,5 @@ export class TerminalPicture implements StillSource {
     this.#slot?.dispose();
     this.#slot = undefined;
     this.#drawing = this.#failed = false;
-  }
-
-  dispose(): void {
-    this.suspend();
   }
 }

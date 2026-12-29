@@ -11,6 +11,7 @@ import type { RichSession } from "./app/session.ts";
 import { IDENTITY } from "./identity.ts";
 import { CommandHub } from "./kit/command/hub.ts";
 import { maintenanceCommands, PackageLifecycle } from "./kit/lifecycle/lifecycle.ts";
+import { onPromptExpand } from "./kit/prompt.ts";
 import { createSettings, type Settings } from "./settings.ts";
 
 const MATH_GUIDELINE =
@@ -35,16 +36,18 @@ class RichContent {
 
   install(): void {
     const pi = this.#pi;
-    this.#lifecycle.register(pi);
     registerDemoRenderers(pi);
     pi.registerMarkdownTransformer((markdown, context) => this.#session?.transform(markdown, context) ?? markdown);
     pi.on("before_agent_start", ({ systemPromptOptions: { promptGuidelines } }) => {
       if (!this.#session?.scope.enabled || !this.#settings.get("prompt.latex")) return;
       if (!promptGuidelines.includes(MATH_GUIDELINE)) promptGuidelines.push(MATH_GUIDELINE);
     });
-    pi.on("session_start", ({ reason }, ctx) => this.#start(ctx, reason === "reload"));
+    pi.on("session_start", ({ reason, previousSessionFile }, ctx) =>
+      this.#start(ctx, reason === "reload", reason === "fork" ? previousSessionFile : undefined),
+    );
+    pi.on("session_tree", () => this.#session?.branchChanged());
     pi.on("session_shutdown", ({ reason }) => this.#stop(reason));
-    // Pi's own settings can change in its dialogs; they are read again then instead of polled.
+    // Pi says nothing when its settings change: they are read again at these events and when the input field returns.
     pi.on("ui_prompt_start", () => this.#session?.refreshSettings());
     pi.on("agent_start", () => this.#session?.refreshSettings());
     pi.on("message_update", ({ assistantMessageEvent, message }) => {
@@ -52,29 +55,31 @@ class RichContent {
       this.#session?.replies.hear(message);
     });
     pi.on("agent_end", () => this.#session?.cancelWarm());
-    pi.on(
-      "input",
-      async (event, ctx) => (await this.#session?.attachments.input(event, ctx)) ?? { action: "continue" },
-    );
+    onPromptExpand(pi, (event, ctx, run) => this.#session?.attachments.input(event, ctx, run));
     pi.on("message_start", ({ message }) => this.#session?.messageStart(message));
     pi.on("message_end", ({ message }) => this.#session?.replies.hear(message, true));
     pi.on("tool_call", (event) => this.#session?.workingCopies.guard(event));
     // Pi puts the text of a message back into the editor, but not its attachments.
     pi.on("session_before_tree", ({ preparation }) => this.#session?.attachments.goingBack(preparation.targetId));
-    pi.on("session_before_fork", ({ entryId }) => this.#session?.attachments.goingBack(entryId));
+    pi.on("session_before_fork", ({ entryId }) => {
+      const session = this.#session;
+      if (!session) return;
+      if (!session.replies.canFork(entryId)) return { cancel: true };
+      session.attachments.goingBack(entryId);
+    });
     this.#settings.subscribe((keys) => this.#session?.settingsChanged(keys));
     this.#registerShortcuts();
     this.#registerCommands();
   }
 
-  async #start(ctx: ExtensionContext, reloaded: boolean): Promise<void> {
+  async #start(ctx: ExtensionContext, reloaded: boolean, forkedFrom?: string): Promise<void> {
     if (ctx.mode !== "tui") return;
     const turn = ++this.#turn;
     const { artifactToolFor, RichSession } = await import("./app/session.ts");
     if (turn !== this.#turn) return;
     this.#lifecycle.log.start();
-    this.#settings.load();
-    const session = await RichSession.start(this.#pi, ctx, this.#settings, this.#agentDir, reloaded);
+    if (turn > 1) this.#settings.load();
+    const session = await RichSession.start(this.#pi, ctx, this.#settings, this.#agentDir, reloaded, forkedFrom);
     if (turn !== this.#turn) return session.dispose();
     this.#session = session;
     if (!this.#toolRegistered && session.scope.enabled && this.#settings.get("artifacts.enabled")) {
@@ -91,10 +96,14 @@ class RichContent {
     this.#turn++;
     const session = this.#session;
     this.#session = undefined;
+    const keepViewer = reason === "reload" || reason === "fork";
     try {
-      if (reason !== "quit") session?.attachments.sessionEnds(reason === "reload");
+      if (reason !== "quit") {
+        session?.replies.sessionEnds(keepViewer);
+        session?.attachments.sessionEnds(reason === "reload");
+      }
     } finally {
-      await session?.dispose(reason === "reload");
+      await session?.dispose(keepViewer);
     }
   }
 
@@ -121,11 +130,17 @@ class RichContent {
       "Toggle the viewer: pictures, diagrams, documents and artifacts of the session",
       (session) => session.view((viewer) => viewer.toggle()),
     );
+    register(settings.get("keys.place"), "Move the viewer between a separate pane and fullscreen Pi", (session) =>
+      session.moveViewer(),
+    );
     register(settings.get("keys.source"), "Switch the input field between rendered Markdown and its source", () =>
       settings.set("input.mode", settings.get("input.mode") === "rich" ? "source" : "rich"),
     );
     register(settings.get("keys.attachments"), "View the attachments of the draft or the latest message", (session) =>
       session.viewAttachments(),
+    );
+    register(settings.get("keys.select"), "Select whole blocks in the chat or viewer", (session) =>
+      session.replies.select(),
     );
     register(
       settings.get("keys.reply"),

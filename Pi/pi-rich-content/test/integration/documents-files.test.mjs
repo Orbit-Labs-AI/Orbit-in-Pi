@@ -25,12 +25,21 @@ test("source, Markdown and folder pages read the original; empty, missing and ov
   const missing = await fileItem(join(f.directory, "missing.txt"));
   assert.equal(missing.kind, "card");
   assert.match(missing.detail, /no longer|missing|not found/i);
-  const markdown = "# Results\n\nFormula $x^2$ and **words**.\n\n## Prepared\n\n![local](graph.png)";
+  const markdown =
+    "# Results\n\nFormula $x^2$ and **words**.\n\n- [ ] Order the beans\n\n## Prepared\n\n![local](graph.png)";
   f.write("graph.png", noisePng(10, 8));
   const doc = await f.open("report.md", markdown);
   assert.match(await f.text(doc), /Results/);
   assert.equal(await f.element("strong", "e.textContent"), "words");
   assert.ok(await f.element(".katex", "e.textContent"));
+  const beside = `(() => {
+    const range = document.createRange();
+    range.selectNodeContents(e.parentElement);
+    range.setStartAfter(e);
+    const [box, words] = [e.getBoundingClientRect(), range.getBoundingClientRect()];
+    return box.width < 24 && box.right <= words.left && box.top < words.bottom && box.bottom > words.top;
+  })()`;
+  assert.ok(await f.element("li input[type=checkbox]", beside), "the box of a task stands in front of its words");
   assert.ok(await f.element("img", "e.complete && e.naturalWidth===10"));
   assert.equal(readFileSync(doc.file, "utf8"), markdown);
   await f.click(doc, 'input[type="search"]');
@@ -205,6 +214,6 @@ test("a damaged or empty document says so in plain words, never with an empty pa
   for (const [name, bytes] of Object.entries(files)) {
     const reason = bytes.length ? "It is damaged, incomplete or not what its name says." : "The file is empty.";
     const text = await f.text(await f.open(name, bytes));
-    assert.ok(text.replace(/\s+/g, " ").trim().endsWith(` ${name} cannot be shown here. ${reason}`), text);
+    assert.equal(text.replace(/\s+/g, " ").trim(), `${name} cannot be shown here. ${reason}`);
   }
 });

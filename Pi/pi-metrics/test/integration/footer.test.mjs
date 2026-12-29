@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { SETTINGS } from "../../src/settings.ts";
 import { agentFolder } from "../support/extension.mjs";
 import { metricsSession, reply } from "../support/session.mjs";
@@ -94,9 +95,9 @@ test("the live rate shows only while output arrives, and never carries over to t
   assert.match(s.screen.view(), /TTFT … 500ms/);
   await s.delta("text_delta", "abcd");
   assert.doesNotMatch(s.screen.view(), /OBS TPS/, "one delta gives no rate");
-  s.clock.tick(900);
+  s.clock.tick(1100);
   await s.delta("text_delta", "efgh");
-  assert.match(s.screen.view(), /OBS TPS ≈2\.2 tok\/s/);
+  assert.match(s.screen.view(), /OBS TPS ≈2\.0 tok\/s/);
   s.clock.tick(4000);
   assert.doesNotMatch(s.screen.view(), /OBS TPS/);
   assert.equal(s.clock.timers.size, 1, "hidden, the rate is still sampled");
@@ -121,26 +122,47 @@ test("a long wait for the first token is no part of the decode rate, live, in th
   await s.emit("agent_start");
   await s.emit("context_with_system", { messages: [] });
   s.clock.tick(20_000);
-  await s.delta("text_delta", "abcd");
-  s.clock.tick(20_500);
-  await s.delta("text_delta", "efgh");
-  assert.match(s.screen.view(), /EFF TPS — · pending +⋯ OBS TPS ≈1\.0 tok\/s/);
+  await s.delta("text_delta", "a");
+  s.clock.tick(20_600);
+  await s.delta("text_delta", "x".repeat(49));
+  assert.match(s.screen.view(), /EFF TPS — +⋯ OBS TPS ≈24\.5 tok\/s/);
   s.clock.tick(25_000);
   await s.finish(reply());
   await s.emit("agent_end");
   await s.emit("agent_settled", { aborted: false });
-  assert.equal(s.requests[0].outputTps, 8, "40 tokens in 5 s, not in 25");
+  assert.deepEqual(s.requests[0].decoded, [39.2, 4900]);
   assert.match(s.screen.view(), /EFF TPS 8\.0 tok\/s/);
   assert.match(await s.command(), /Effective TPS 8\.0 tok\/s[^]*TTFT and tool time are excluded/);
   await s.emit("session_start");
   assert.match(s.screen.view(), /EFF TPS 8\.0 tok\/s/);
 });
 
+test("a failed request cannot hide the activity's rate or set the next request's wait", async (t) => {
+  const s = await metricsSession(t);
+  await s.emit("session_start");
+  await s.emit("agent_start");
+  await s.emit("context_with_system", { messages: [] });
+  await s.finish(reply({ stopReason: "error" }));
+  await s.emit("agent_end");
+  await s.respond(reply({ stopReason: "toolUse" }));
+  await s.emit("context_with_system", { messages: [] });
+  s.clock.tick(s.clock.now + 1750);
+  assert.match(s.screen.view(), /EFF TPS [\d.]+ tok\/s · so far/);
+  assert.match(s.screen.view(), /TTFT … 1\.75s/);
+  await s.delta("text_delta", "first");
+  s.clock.tick(s.clock.now + 2000);
+  assert.match(s.screen.view(), /TTFT 1\.75s/);
+  await s.finish(reply());
+  await s.emit("agent_end");
+  await s.emit("agent_settled", { aborted: false });
+  assert.match(s.screen.view(), /TTFT 1\.75s/);
+});
+
 test("the decode rate holds the last estimate through tools, continuations and streams until there is a new one", async (t) => {
   const s = await metricsSession(t);
   await s.emit("session_start");
   await s.emit("context_with_system", { messages: [] });
-  assert.match(s.screen.view(), /EFF TPS — · pending/, "no number is made up before the first");
+  assert.match(s.screen.view(), /EFF TPS —/, "no number is made up before the first");
   await s.emit("session_start");
   await s.respond(reply({ stopReason: "toolUse" }));
   assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · so far/);
@@ -152,7 +174,7 @@ test("the decode rate holds the last estimate through tools, continuations and s
   await s.emit("agent_start");
   await s.emit("context_with_system", { messages: [] });
   for (const [index, type] of ["thinking_delta", "text_delta", "toolcall_delta"].entries()) {
-    assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · last/);
+    assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · so far/);
     s.clock.tick(40_000 + index * 500);
     await s.delta(type, "abcd");
   }
@@ -160,14 +182,14 @@ test("the decode rate holds the last estimate through tools, continuations and s
   const stored = reply();
   stored.usage.output = 200;
   await s.finish(reply(), { stored });
-  assert.match(s.screen.view(), /EFF TPS 29\.6 tok\/s · so far/);
+  assert.match(s.screen.view(), /EFF TPS 24\.4 tok\/s · so far/);
   await s.emit("agent_end");
-  assert.match(s.screen.view(), /EFF TPS 88\.9 tok\/s · so far/, "the stored usage corrects the provisional one");
+  assert.match(s.screen.view(), /EFF TPS 67\.0 tok\/s · so far/, "the stored usage corrects the provisional one");
   await s.emit("agent_settled", { aborted: false });
-  assert.match(s.screen.view(), /EFF TPS 88\.9 tok\/s(?! ·)/);
+  assert.match(s.screen.view(), /EFF TPS 67\.0 tok\/s(?! ·)/);
   await s.emit("agent_start");
   await s.emit("context_with_system", { messages: [] });
-  assert.match(s.screen.view(), /EFF TPS 88\.9 tok\/s · last/, "also into a new activity");
+  assert.match(s.screen.view(), /EFF TPS 67\.0 tok\/s · last/, "also into a new activity");
 });
 
 test("an estimate that the stored reply invalidates is withdrawn, and the one before it returns", async (t) => {
@@ -182,15 +204,15 @@ test("an estimate that the stored reply invalidates is withdrawn, and the one be
       await s.emit("context_with_system", { messages: [] });
       s.clock.tick(start + 10_000);
       await s.delta("text_delta", "abcd");
-      s.clock.tick(start + 10_500);
+      s.clock.tick(start + 10_600);
+      await s.delta("text_delta", "abcd");
       const stored = reply({ stopReason: invalid === "error" ? "error" : "stop" });
       if (invalid === "zero-output") stored.usage.output = 0;
       await s.finish(reply(), { stored });
-      assert.match(s.screen.view(), /EFF TPS 80\.0 tok\/s · so far/);
+      assert.match(s.screen.view(), /EFF TPS 40\.0 tok\/s · so far/);
       await s.emit("agent_end");
       await s.emit("agent_settled", { aborted: false });
-      const { outputTps, run } = s.requests.at(-1);
-      assert.deepEqual([outputTps, run.effectiveTps], [null, null]);
+      assert.equal(s.requests.at(-1).decoded, null);
       const expected = prior ? /EFF TPS 57\.1 tok\/s · last/ : /EFF TPS —/;
       const name = `${prior ? "with" : "without"} an estimate before: ${invalid}`;
       assert.match(s.screen.view(), expected, name);
@@ -208,20 +230,19 @@ test("the held estimate belongs to its branch, and showing it changes no measure
   const branch = s.sm.getLeafId();
   await s.respond(reply({ stopReason: "error" }));
   const before = JSON.stringify(s.sm.getEntries());
-  const { effectiveTps, eligibleRequests, requestCount } = s.requests.at(-1).run;
-  assert.deepEqual([effectiveTps, eligibleRequests, requestCount], [null, 1, 2]);
-  assert.match(s.screen.view(), /error[^]*EFF TPS 57\.1 tok\/s · last/);
+  assert.equal(s.requests.at(-1).decoded, null);
+  assert.match(s.screen.view(), /error[^]*EFF TPS 57\.1 tok\/s(?! · last)/);
   await s.command("footer off");
   await s.command("footer on");
-  assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · last/);
+  assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s(?! · last)/);
   await s.emit("session_start");
-  assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · last/);
+  assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s(?! · last)/);
   s.sm.branch(branch);
   await s.emit("session_tree");
-  assert.match(s.screen.view(), /EFF TPS 57\.1 tok\/s · last/);
+  assert.match(s.screen.view(), /incomplete[^]*EFF TPS 57\.1 tok\/s/);
   s.sm.branch(first);
   await s.emit("session_tree");
-  assert.match(s.screen.view(), /EFF TPS —/, "the reply alone is before its record");
+  assert.match(s.screen.view(), /incomplete[^]*EFF TPS 57\.1 tok\/s/, "the record of a reply goes with it");
   assert.equal(JSON.stringify(s.sm.getEntries()), before);
 });
 
@@ -261,7 +282,11 @@ test("a click, the shortcut and the command fold the footer, without touching th
   assert.equal(rows(), 3);
   assert.deepEqual(mouse("press"), { handled: true, render: false });
   assert.equal(rows(), 3, "a press alone does nothing");
+  assert.equal(mouse("release"), undefined);
   assert.deepEqual(mouse("click"), { handled: true, render: true });
+  assert.equal(rows(), 1);
+  assert.deepEqual(mouse("press", { x: 164 }), { handled: true, render: false }, "More has its own place");
+  assert.equal(mouse("click"), undefined, "the button went down somewhere else");
   assert.equal(rows(), 1);
   for (const change of [{ x: 0 }, { button: "right" }, { ctrl: true }, { y: 1 }, { width: 100 }])
     assert.equal(mouse("click", change), undefined, JSON.stringify(change));
@@ -280,7 +305,7 @@ test("a click, the shortcut and the command fold the footer, without touching th
   await s.respond();
   assert.equal(s.requests.length, 1, "a folded footer still records");
   assert.match(await s.details(), /EFF TPS 57\.1 tok\/s[^]*CACHE[^]*LSP: idle \(hidden when idle\)/);
-  assert.doesNotMatch(JSON.stringify(s.sm.getEntries()), /discard this edit/);
+  assert.doesNotMatch(JSON.stringify(s.sm.getEntries()), /LSP: idle/);
   s.screen.statuses.set("lsp", "LSP: restart failed");
   assert.match(s.screen.view(), /LSP: restart failed/);
 });
@@ -326,11 +351,49 @@ test("after an uninstall a package loaded with -e records nothing more and puts 
   await s.respond();
   assert.ok(s.screen.footer);
   assert.match(await s.command("uninstall"), /Stop passing it with -e/);
-  const count = s.saved("orbit.pi-metrics.v2").length;
+  const count = s.saved("orbit.pi-metrics.v3").length;
   await s.respond().catch(() => undefined);
   await s.emit("session_start");
-  assert.equal(s.saved("orbit.pi-metrics.v2").length, count);
+  assert.equal(s.saved("orbit.pi-metrics.v3").length, count);
   assert.equal(s.screen.footer, undefined);
   assert.match(await s.command("footer on"), /was uninstalled\. Restart Pi without -e/);
   assert.equal(s.screen.footer, undefined);
+});
+
+test("a low screen has one row, including the context risk and a separate way into the full report", async (t) => {
+  const s = await metricsSession(t, { statuses: new Map([["other", "Worker task not finished"]]) });
+  await s.emit("session_start");
+  Object.assign(s.screen.terminal, { rows: 10, columns: 32 });
+  await s.emit("agent_start");
+  await s.emit("context_with_system", { messages: [] });
+  await s.emit("provider_stream_event", { data: { type: "usage_update", used: 987, size: 1000 } });
+  const text = s.screen.view(32);
+  assert.equal(text.split("\n").length, 1);
+  assert.match(text, /98\.7%/);
+  assert.match(text, /More/);
+  const tap = (width, type) =>
+    s.screen.footer.handleMouse({
+      x: visibleWidth(text.slice(0, text.indexOf("More"))),
+      y: 0,
+      width,
+      height: 1,
+      button: "left",
+      type,
+    });
+  assert.equal(tap(50, "press"), undefined);
+  assert.deepEqual(tap(32, "press"), { handled: true, render: false });
+  assert.deepEqual(tap(32, "click"), { handled: true, render: true });
+  for (const [columns, rows, lines] of [
+    [100, 18, 1],
+    [80, 24, 3],
+  ]) {
+    Object.assign(s.screen.terminal, { columns, rows });
+    assert.equal(s.screen.view(columns).split("\n").length, lines, columns + "×" + rows);
+  }
+  const overlay = await until(() => s.screen.overlay, "a reader");
+  assert.match(overlay.render(32).join("\n"), /Pi Metrics/);
+  overlay.handleInput("G");
+  assert.match(overlay.render(32).join("\n"), /Worker task not finished/);
+  overlay.handleInput("\x1b");
+  assert.equal(s.screen.overlay, undefined);
 });

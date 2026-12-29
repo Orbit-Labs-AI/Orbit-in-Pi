@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readObservation } from "../../src/contract/observation.ts";
+import { readObservation } from "../../src/kit/metrics/observation.ts";
 import { agentsFixture, reportV2 } from "../support/agents.mjs";
 import { catalogOf, close } from "../support/pricing.mjs";
 
@@ -52,6 +52,7 @@ test("the agents of every way Antigravity works have a row under its name, at th
     const row = shown.mode(mode);
     assert.deepEqual([row.label, row.agents], [label, agents]);
     close(row.costUsd, price * agents, mode);
+    close(row.equivalentCost, price * agents, mode);
   }
   close(shown.unattributed.cost, price * AGENTS.length);
   close(shown.unattributed.equivalentCost, price * AGENTS.length);

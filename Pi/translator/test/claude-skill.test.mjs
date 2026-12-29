@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { until } from "../../../scripts/pi/testkit/wait.mjs";
 import { COMMAND_SPEC } from "../claude-code/hooks/settings.js";
 
 const version = spawnSync("claude", ["--version"], { encoding: "utf8" });
@@ -285,7 +286,12 @@ test(
       );
       assert.deepEqual(await app.buttons(), ["Input: ON", "Instruction: ON", "Output: OFF"]);
       assert.match(await app.ask("/translator instruction off"), /Translator: Input ON · Instruction OFF · Output OFF/);
-      assert.deepEqual(await app.buttons(), ["Input: ON", "Instruction: OFF", "Output: OFF"]);
+      // Claude can acknowledge the command before the desktop has redrawn the previous row.
+      const changed = await until(async () => {
+        const buttons = await app.buttons();
+        return buttons[1] !== "Instruction: ON" && buttons;
+      }, "the desktop to show the changed Instruction switch");
+      assert.deepEqual(changed, ["Input: ON", "Instruction: OFF", "Output: OFF"]);
       assert.equal(requests.length, 0, "Neither command reached a model");
       assert.deepEqual(app.skippedHooks(), [], "The refused registration skips no hook of the mod");
 

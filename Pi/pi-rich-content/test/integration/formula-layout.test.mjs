@@ -112,7 +112,7 @@ test("the rows of a tall formula begin in one column, with room for what follows
     assert.match(rows[1], /#,/, align);
   }
   const { rows } = await show(table(["---", "---"], "x", TALL), 10);
-  assert.deepEqual(rows, ["a: x", "b:", "######", "######", "######"], "in a narrow record below its label");
+  assert.deepEqual(rows, ["a", "  x", "b", "  ######", "  ######", "  ######"], "in a narrow record below its label");
 });
 
 test("formulas stay text in a Pi that would take the cells of a picture apart", async (t) => {

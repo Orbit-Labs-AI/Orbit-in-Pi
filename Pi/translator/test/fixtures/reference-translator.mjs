@@ -6,7 +6,7 @@ import { protectLiterals } from "../../shared/core.mjs";
 const TOKEN = /__PT_[a-f0-9]{8}_\d+__/gu;
 
 export function referenceTranslator(cases, target) {
-  const table = cases.map((item) => ({ item, literals: protectLiterals(item.source, { output: target === "chinese" }).state.literals.map((part) => part.value) }));
+  const table = cases.map((item) => ({ item, literals: protectLiterals(item.source, { output: target === "chinese", lines: target === "english" }).state.literals.map((part) => part.value) }));
   return (masked) => {
     for (const { item, literals } of table) {
       // A placeholder's random prefix never occurs in the source; token-like text

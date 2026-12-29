@@ -2,184 +2,129 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ENTRY } from "../../src/contract/entries.ts";
 import { RequestLedger } from "../../src/requests/request-ledger.ts";
-import { RunMeter } from "../../src/requests/run-meter.ts";
 import { StoredRequests } from "../../src/requests/stored-requests.ts";
-import { THROUGHPUT_BASIS } from "../../src/requests/throughput.ts";
-import { handClock, recordOf, REPLY } from "../support/requests.mjs";
+import { replyEntry, tokens } from "../support/pricing.mjs";
 
-const FULL_REQUEST = "reported_output_tokens/full_request_elapsed_seconds";
-const REPORTED_STREAM = "reported_output_tokens/observed_stream_elapsed_seconds";
+const custom = (customType, data) => ({ type: "custom", customType, data });
+const timing = (reply, fields) => ({ reply, run: "r", ttftMs: 800, streamMs: 1100, decoded: [100, 1000], ...fields });
+const legacy = {
+  schemaVersion: 2,
+  messageEntryId: "a",
+  runId: "r",
+  ttftMs: 1000,
+  streamMs: 2000,
+  usage: tokens({ output: 100, reasoning: 40 }),
+  stopReason: "stop",
+  outputTps: 999,
+};
+const summary = { run: "r", ttftMs: 600, toolMs: 700, aborted: false };
 
-const custom = (customType, data) => ({ customType, data });
-const stream = (ttft, end) => [[ttft, "thinking_delta", "a"], [end]];
-
-/** What a branch with these replies reads from these entries; reading must not change them. */
 function read(replies, ...entries) {
   const before = JSON.stringify(entries);
-  const stored = new StoredRequests(new Set(replies));
+  const stored = new StoredRequests();
+  for (const id of replies)
+    stored.read(replyEntry({ provider: "test", model: "model", usage: tokens({ output: 200 }) }, { id }));
   for (const entry of entries) stored.read(entry);
   const ledger = new RequestLedger();
   ledger.restore(stored);
   assert.equal(JSON.stringify(entries), before);
-  return { stored, ledger };
+  return ledger;
 }
 
-/** An activity of these records, as a release with another basis for its rates stored it. */
-function activityOf(records, basis) {
-  const run = new RunMeter(true, handClock());
-  for (const record of records) {
-    record.runId = run.id;
-    record.requestIndex = run.startRequest(record.requestId);
-    run.completeRequest(record);
-    record.run = run.view();
-    if (basis)
-      Object.assign(record, {
-        throughputBasis: basis,
-        outputTps: 999,
-        run: { ...record.run, throughputBasis: basis, effectiveTps: 999 },
-      });
-  }
-  return { ...run.view("settled"), ...(basis ? { throughputBasis: basis, effectiveTps: 999 } : {}) };
-}
-
-test("a branch has the last record of each of its replies, and none of another branch", () => {
-  const [a, again, b] = [recordOf(), recordOf(REPLY, { output: 50 }), recordOf(REPLY, { id: "b" })];
-  const { stored, ledger } = read(
+test("a branch has the last record of each reply, and none of another branch", () => {
+  const ledger = read(
     ["a"],
-    custom(ENTRY.request, a),
-    custom(ENTRY.request, again),
-    custom(ENTRY.request, b),
+    custom(ENTRY.request, timing("a")),
+    custom(ENTRY.request, timing("a", { decoded: [50, 1000] })),
+    custom(ENTRY.request, timing("b")),
   );
-  assert.deepEqual(stored.records, [again]);
-  assert.deepEqual([ledger.count, ledger.latest], [1, again]);
+  assert.deepEqual(
+    [ledger.count, ledger.latest.provider, ledger.latest.model, ledger.covered.rate],
+    [1, "test", "model", 50],
+  );
 });
 
-test("a record that breaks the format is ignored", () => {
-  const good = recordOf();
-  for (const bad of [
-    null,
-    {},
-    [],
-    { ...good, schemaVersion: 3 },
-    { ...good, ttftMs: NaN },
-    { ...good, usage: {} },
-    { ...good, run: {} },
-    { ...good, throughputBasis: "guessed" },
-  ])
-    assert.deepEqual(read(["a"], custom(ENTRY.request, bad)).stored.records, []);
+test("the reply supplies the usage and sets an upper bound on measured tokens", () => {
+  for (const bad of [null, {}, [], timing("a", { ttftMs: NaN }), timing("a", { run: {} })])
+    assert.equal(read(["a"], custom(ENTRY.request, bad)).count, 0);
+  for (const decoded of [[], [500, 1000], [100, 1101], [100, 499], [1, Infinity], [NaN, 900], [-1, 600], [1, 1e-300]]) {
+    const ledger = read(["a"], custom(ENTRY.request, timing("a", { decoded })));
+    assert.deepEqual([ledger.count, ledger.covered.rate], [1, null]);
+  }
 });
 
-test("an activity counts where all its replies are, whichever entry carries it", () => {
-  const record = recordOf();
-  const run = activityOf([record]);
+test("the activity has a rate from the requests that reached disk, even without a final entry", () => {
+  const records = [
+    timing("a"),
+    timing("b", { ttftMs: 1600, streamMs: 2100, decoded: [50, 2000] }),
+    timing("c", { decoded: null }),
+  ].map((item) => custom(ENTRY.request, item));
+  const restore = (...extra) => read(["a", "b", "c"], ...records, ...extra);
+  const interrupted = restore();
+  assert.deepEqual([interrupted.latestRun.state, interrupted.retainedRate], ["interrupted", 50]);
+  const ledger = restore(custom(ENTRY.run, summary));
+  assert.deepEqual(
+    [ledger.latestRun.state, ledger.runCount, ledger.runTtft.value, ledger.retainedRate],
+    ["settled", 1, 600, 50],
+  );
+  const { minTtftMs, maxTtftMs, effTps, tpotMs, coveredRequests, totalRequests, wallSplit } = ledger.latency();
+  assert.deepEqual([minTtftMs, maxTtftMs, effTps, tpotMs, coveredRequests, totalRequests], [800, 1600, 50, 20, 2, 3]);
+  assert.deepEqual(wallSplit, { ttftMs: 3200, streamMs: 4300, toolMs: 700, compactionMs: 0 });
+  const ended = restore(custom(ENTRY.run, summary), custom(ENTRY.run, { ...summary, run: "next", aborted: true }));
+  assert.deepEqual([ended.latestRun.effectiveTps, ended.retainedRate], [null, 50]);
+});
+
+test("legacy rates are recomputed from streams of at least two seconds, excluding silent reasoning", () => {
+  for (const schemaVersion of [1, 2]) {
+    const type = schemaVersion === 1 ? ENTRY.requestV1 : ENTRY.requestV2;
+    const record = {
+      ...legacy,
+      schemaVersion,
+      runId: schemaVersion === 1 ? null : "r",
+      charactersByKind: { thinking: 0 },
+    };
+    const rate = (fields) => read(["a"], custom(type, { ...record, ...fields })).covered.rate;
+    assert.equal(rate(), 30);
+    assert.equal(rate({ streamMs: 1999 }), null);
+    assert.equal(rate({ hiddenReasoningTokens: 20 }), 40);
+    assert.equal(rate({ rateUnavailable: "unknown-stream-duration" }), null);
+  }
+});
+
+test("a long wait followed by a short reasoning dump cannot produce a historical speed", () => {
+  const dump = {
+    ...legacy,
+    ttftMs: 50_000,
+    streamMs: 3000,
+    usage: tokens({ output: 10200, reasoning: 10000 }),
+    charactersByKind: { thinking: 11000 },
+    hiddenReasoningTokens: 0,
+  };
+  const ledger = read(["a"], custom(ENTRY.requestV2, dump));
+  assert.equal(ledger.covered.rate, null);
+  assert.equal(ledger.ttft.value, 50_000);
+});
+
+test("an old activity follows its replies, whether saved separately, with a request, or on interruption", () => {
+  const run = {
+    runId: "r",
+    state: "running",
+    requestCount: 1,
+    ttftMs: 800,
+    toolWallMs: 12,
+    messageEntryIds: ["a"],
+    effectiveTps: 999,
+  };
   for (const entry of [
-    custom(ENTRY.run, run),
-    custom(ENTRY.request, { ...record, run }),
-    custom(ENTRY.trace, { kind: "response_checkpoint", record: { ...record, run } }),
+    custom(ENTRY.runV2, run),
+    custom(ENTRY.requestV2, { ...legacy, run }),
+    custom(ENTRY.trace, { kind: "response_checkpoint", record: { run } }),
     custom(ENTRY.trace, { kind: "request_interrupted", run }),
     custom(ENTRY.trace, { kind: "first_observation", run }),
   ]) {
-    assert.deepEqual(read(["a"], entry).stored.runs, [run]);
-    assert.deepEqual(read(["b"], entry).stored.runs, []);
+    const ledger = read(["a"], entry);
+    assert.deepEqual([ledger.runCount, ledger.latestRun.state, ledger.runTtft.value], [1, "interrupted", 800]);
+    assert.equal(read(["b"], entry).runCount, 0);
   }
-  const unborn = { ...run, state: "running", requestCount: 0, messageEntryIds: [] };
-  assert.deepEqual(read(["a"], custom(ENTRY.run, unborn)).stored.runs, [], "a start whose prompt was forked away");
-  assert.deepEqual(read(["a"], custom(ENTRY.trace, { kind: "samples", run })).stored.runs, []);
-});
-
-test("an activity whose session ended first was interrupted, and has no rate", () => {
-  const running = { ...activityOf([recordOf()]), state: "running" };
-  const { latestRun } = read(["a"], custom(ENTRY.run, running)).ledger;
-  assert.deepEqual(
-    [latestRun.state, latestRun.effectiveTps, latestRun.recordingComplete],
-    ["interrupted", null, false],
-  );
-  const once = { ...activityOf([recordOf()]), state: "interrupted", effectiveTps: 100 };
-  assert.equal(
-    read(["a"], custom(ENTRY.run, once)).ledger.latestRun.effectiveTps,
-    null,
-    "also one an old release gave a rate",
-  );
-});
-
-test("records of the first schema keep their times, and get their rate from the stream", () => {
-  const old = { ...recordOf(), schemaVersion: 1, outputTps: 999, run: undefined };
-  const { stored, ledger } = read(["a"], custom(ENTRY.requestV1, old));
-  assert.deepEqual([ledger.count, ledger.covered.rate, ledger.retainedRate, stored.runs.length], [1, 100, 100, 0]);
-});
-
-test("activities stored with rates over the whole request are read with rates over the stream", () => {
-  const records = [
-    recordOf(stream(20_000, 21_000), { id: "a", output: 100 }),
-    recordOf(stream(60_000, 63_000), { id: "b", output: 200 }),
-  ];
-  const { coveredStreamMs: _none, ...run } = activityOf(records, FULL_REQUEST);
-  const entries = records.map((record) => custom(ENTRY.request, record));
-  const [restored] = read(["a", "b"], ...entries, custom(ENTRY.run, run)).stored.runs;
-  assert.deepEqual(
-    [restored.effectiveTps, restored.coveredStreamMs, restored.coveredRequestMs, restored.throughputBasis],
-    [75, 4000, 84_000, THROUGHPUT_BASIS],
-  );
-  const [missing] = read(["a", "b"], entries[0], custom(ENTRY.run, run)).stored.runs;
-  assert.equal(missing.effectiveTps, null, "without the times of every request nobody knows it");
-  const untimed = custom(ENTRY.request, { ...records[1], streamMs: null, ttftMs: null });
-  const { stored, ledger } = read(["a", "b"], entries[0], untimed, custom(ENTRY.run, run));
-  assert.deepEqual([stored.runs[0].effectiveTps, ledger.covered.requests], [null, 1]);
-});
-
-test("activities of 0.0.16 are read without the reasoning their provider never streamed", () => {
-  const silent = (id) => recordOf([[1000, "text_delta", "visible"], [3000]], { id });
-  const records = [silent("a"), silent("b")];
-  const run = activityOf(records, REPORTED_STREAM);
-  const { stored, ledger } = read(
-    ["a", "b"],
-    ...records.map((record) => custom(ENTRY.request, record)),
-    custom(ENTRY.run, run),
-  );
-  assert.deepEqual([stored.runs[0].effectiveTps, ledger.covered.rate], [30, 30], "60 tokens in 2 s each");
-});
-
-test("the rate shown after a resume is the last one that was certain", () => {
-  const last = (records) =>
-    read(
-      records.map(({ messageEntryId }) => messageEntryId),
-      ...records.map((record) => custom(ENTRY.request, record)),
-    ).ledger.retainedRate;
-  const [a, b, failed] = [
-    recordOf(stream(20_000, 21_000), { id: "a", output: 100 }),
-    recordOf(stream(60_000, 63_000), { id: "b", output: 200 }),
-    recordOf(REPLY, { id: "c", stopReason: "error" }),
-  ];
-  activityOf([a, b, failed], FULL_REQUEST);
-  assert.equal(last([]), null);
-  assert.equal(last([a]), 100);
-  assert.equal(last([a, b]), 75, "over the activity, not the latest request");
-  assert.equal(last([a, b, failed]), 75, "a request that failed takes nothing back");
-  assert.equal(last([b, failed]), null, "an activity with a gap has none");
-  assert.equal(last([a, { ...b, streamMs: null }]), 100);
-  const next = recordOf(stream(1000, 3000), { id: "next", output: 40, identity: { runId: "another" } });
-  assert.equal(last([a, b, failed, next]), 20);
-});
-
-test("times and rates of the branch are weighted by what they cover", () => {
-  const ledger = new RequestLedger();
-  ledger.add(recordOf(stream(800, 1000), { id: "a", output: 100 }));
-  ledger.add(recordOf(stream(1600, 3800), { id: "b", output: 200 }));
-  ledger.add(recordOf([[500]], { id: "c", stopReason: "error" }));
-  const {
-    meanTtftMs,
-    minTtftMs,
-    maxTtftMs,
-    p50TtftMs,
-    p95TtftMs,
-    effTps,
-    tpotMs,
-    coveredRequests,
-    totalRequests,
-    wallSplit,
-  } = ledger.latency(undefined, undefined);
-  assert.deepEqual([meanTtftMs, minTtftMs, maxTtftMs, p50TtftMs, p95TtftMs], [1200, 800, 1600, 800, 1600]);
-  assert.deepEqual([effTps, tpotMs, coveredRequests, totalRequests], [125, 8, 2, 3]);
-  assert.deepEqual([wallSplit.ttftMs, wallSplit.streamMs], [2400, 2400]);
-  assert.equal(new RequestLedger().latency(undefined, undefined).effTps, null);
+  assert.equal(read([], custom(ENTRY.runV2, { ...run, requestCount: 0, messageEntryIds: [] })).runCount, 0);
 });

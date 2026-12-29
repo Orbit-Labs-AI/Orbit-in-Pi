@@ -8,6 +8,7 @@ import type { SequenceSink } from "../terminal/kitty.ts";
 import type { sampleBackground } from "./background.ts";
 import type { Paint, Token } from "./layout.ts";
 import type { RowRole } from "./selection.ts";
+import type { Converted } from "./written-code.ts";
 
 export type Tui = typeof import("@earendil-works/pi-tui");
 export interface NativeMarkdown {
@@ -23,6 +24,8 @@ export interface NativeMarkdown {
   cachedTokens?: WeakRef<{ source: string; tokens: Token[] }>;
   /** Pi's rendered blocks by source: while an answer streams, only blocks that changed go through renderToken again. */
   blocks?: WeakRef<object>;
+  /** The colored code of the block that is being drawn, by language and text. Pi keeps it for every width. */
+  blockHighlightedCode?: unknown;
   lexedBlocks?: WeakRef<object>;
   render(width: number): readonly string[];
   invalidate(): void;
@@ -60,6 +63,8 @@ export interface Frame {
   inlineWidth: number;
   inlineFlush: boolean;
   inlineLed: boolean;
+  /** The HTML block that is being drawn. */
+  html?: Converted;
   parent: Surface;
   surfaceKey: string;
   colored: boolean;
@@ -67,9 +72,12 @@ export interface Frame {
   canvas?: [number, number, number];
   /** What rows stand for when a fullscreen selection copies them. Shared with the next frame while Pi reuses blocks. */
   copyRoles: RowRole[];
+  /** Set where a diagram or picture was asked for: the rows it could take. Only these follow the height of the screen. */
+  room?: { readonly scope: ImageScope; readonly rows: number | undefined };
 }
 export interface AdapterOptions {
   enabled(): boolean;
+  printingTranscript?(): boolean;
   images(): boolean;
   foreground(context: MarkdownTransformContext): string;
   visible?(component: object): boolean;
@@ -85,7 +93,12 @@ export interface AdapterOptions {
   /** The oldest formula images went for newer ones: draw everything again. */
   gaveUp?(): void;
   surface?(): string;
+  /** The columns the chat has. With others every answer is laid out again. */
+  columns?(): number;
+  drawing?(active: boolean): void;
   environmentChanged?(): void;
+  /** A drawing begins in which every answer asks for its pictures again: those nobody asks for can go behind it. */
+  renewed?(): void;
   hint?(): void;
   background?(text: string): string;
   /** The address of a link in a component whose theme resolves none (cards, the input field). */
@@ -100,6 +113,8 @@ export interface AdapterOptions {
     pending: () => void,
     visible: () => boolean,
   ): string[];
+  /** The rows a diagram or image can take there, which follow the height of the screen. */
+  visualRows?(scope: ImageScope): number;
   openVisual?(color: number): boolean;
   clearVisual?(scope: "draft" | "input"): void;
   thumbnail?(href: string, columns: number, cellAspect: number, visible: () => boolean): Thumbnail | undefined;

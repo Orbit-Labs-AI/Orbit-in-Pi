@@ -1,4 +1,5 @@
 import { accounts } from "./accounts.ts";
+import { activity } from "./activity.ts";
 import {
   agents,
   changelog,
@@ -9,12 +10,11 @@ import {
   plugins,
   remoteControl,
   savedConversations,
-  skills,
 } from "./agy-cli.ts";
 import { artifact } from "./artifacts.ts";
 import type { CommandCall } from "./call.ts";
 import { btw, compact, unbind } from "./conversation.ts";
-import { commandList, context, models } from "./info.ts";
+import { commandList, context, models, run } from "./info.ts";
 import { orchestrator } from "./orchestrator.ts";
 import { status } from "./status.ts";
 import { swarm } from "./swarm.ts";
@@ -25,6 +25,7 @@ export { CommandCall } from "./call.ts";
 
 export const BODIES = {
   accounts,
+  activity,
   agents,
   artifact,
   btw,
@@ -44,7 +45,7 @@ export const BODIES = {
   permissions,
   plugins,
   "remote-control": remoteControl,
-  skills,
+  run,
   status,
   subagents,
   swarm,

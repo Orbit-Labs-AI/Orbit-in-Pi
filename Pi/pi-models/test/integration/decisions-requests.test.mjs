@@ -48,6 +48,29 @@ test("a request goes to /decisions with the pool's key, and its answers come bac
   assert.deepEqual([result.provider, result.model], ["google-decisions", "gemini-decision-1"]);
 });
 
+test("out-of-range answers and missing or unknown choices fail the whole classification without retrying", async (t) => {
+  const { ask } = setup(t);
+  for (const [name, changes] of [
+    ["ok", { noul: 2 }],
+    ["ok", { noul: -0.1 }],
+    ["ok", { confidence: 2 }],
+    ["q1_kind_of", { choice: "other" }],
+    ["q1_kind_of", { confidence: 1.1 }],
+    ["q1_kind_of", { probabilities: { ci: 1 } }],
+    ["q1_kind_of", { probabilities: { ci: 1, other: 0 } }],
+    ["q1_kind_of", { probabilities: { ci: 1, chat: 0, other: 0 } }],
+    ["q1_kind_of", { probabilities: { ci: 1.1, chat: -0.1 } }],
+    ["tone", { confidence: -1 }],
+    ["tone", { score: 3 }],
+    ["tone", { score: -1 }],
+  ]) {
+    const answers = { ...REPLY.answers, [name]: { ...REPLY.answers[name], ...changes } };
+    const { result, calls, error } = await ask([{ body: { answers } }]);
+    assert.deepEqual([result.stopReason, result.answers, calls.length], ["error", {}, 1], JSON.stringify(changes));
+    assert.ok(error.includes(name === "q1_kind_of" ? "kind/of" : name));
+  }
+});
+
 test("images follow the state", async (t) => {
   const { provider, model } = setup(t);
   const { fetch, calls } = scriptedFetch({});

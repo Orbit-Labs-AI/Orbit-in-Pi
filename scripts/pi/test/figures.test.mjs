@@ -8,6 +8,7 @@ import { deflateSync, inflateSync } from "node:zlib";
 import xterm from "@xterm/headless";
 import { checkFigures, drawFigures } from "../figures/draw.mjs";
 import { readGraphics } from "../figures/graphics.mjs";
+import { pngOf, sizeOf, withFewColors } from "../figures/png.mjs";
 import { renderFigure, validateSvg } from "../figures/render.mjs";
 import { screenPage } from "../figures/screen-page.mjs";
 import { measureText, wrapText } from "../figures/text.mjs";
@@ -74,7 +75,7 @@ test("every drawing and every screenshot carries Orbit's mark in its own outline
   for (const theme of ["light", "dark"]) {
     const drawings = outputs.filter(({ filename }) => filename.includes(theme)).map(({ svg }) => svg);
     assert.equal(drawings.length, 2);
-    for (const picture of [...drawings, screenPage({ terminal, graphics, theme, title: "pi" })])
+    for (const picture of [...drawings, screenPage({ screens: [{ terminal, graphics, title: "pi" }], theme }).html])
       for (const part of markOf(theme)) assert.ok(picture.includes(part), part);
   }
 });
@@ -104,6 +105,95 @@ test("a screenshot has the pictures of a terminal, whether they came as a PNG or
   assert.deepEqual(again.pictures.get("3"), png);
 });
 
+test("a screenshot can place a hidden picture again without an upload, until its data is freed", async () => {
+  const command = (keys) => "\x1b_G" + keys + "\x1b\\";
+  const upload = (id) => command("a=T,f=32,s=1,v=1,i=" + id + ",c=1,r=1;/wAA/w==");
+  const before = upload(1) + upload(2);
+  const hide = command("a=d,d=i,i=1");
+  const show = command("a=p,U=1,i=1,c=2,r=1");
+  const read = (sequence) =>
+    readGraphics(before + sequence, {
+      write: () => {},
+      cursor: () => ({ column: 0, row: 0 }),
+    });
+  const visible = await read(hide + show);
+  assert.deepEqual(
+    visible.placed.map(({ id }) => id),
+    ["2"],
+  );
+  assert.deepEqual(visible.pictures.get("1"), visible.pictures.get("2"));
+  assert.deepEqual(visible.grids.get("1"), { columns: 2, rows: 1 });
+  const hidden = await read(hide + show + hide);
+  assert.equal(hidden.grids.has("1"), false, "the virtual placement is gone too");
+  assert.deepEqual(hidden.sizeOf("1"), { width: 1, height: 1 });
+  const freed = await read(hide + show + command("a=d,d=I,i=1"));
+  assert.deepEqual([...freed.pictures.keys()], ["2"]);
+  assert.equal(freed.grids.has("1"), false);
+  const none = await read(hide + show + command("a=d,d=a"));
+  assert.deepEqual(
+    [none.placed.length, none.grids.size, none.pictures.size],
+    [0, 1, 2],
+    "clearing visible placements does not erase a grid for incoming placeholders",
+  );
+  assert.equal((await read(command("a=d,d=A"))).pictures.size, 0);
+});
+
+/** The colors of a picture with a list of them, pixel by pixel. */
+function listedPixels(png) {
+  const part = (type) => {
+    const at = png.indexOf(type) + 4;
+    return png.subarray(at, at + png.readUInt32BE(at - 8));
+  };
+  const [list, clear, packed] = ["PLTE", "tRNS", "IDAT"].map(part);
+  const { width, height } = sizeOf(png);
+  const lines = inflateSync(packed);
+  return Array.from({ length: width * height }, (_, at) => {
+    const number = lines[Math.trunc(at / width) * (width + 1) + 1 + (at % width)];
+    return [...list.subarray(number * 3, number * 3 + 3), clear[number]];
+  });
+}
+
+test("a saved picture has at most 256 colors: the common ones exactly, the others by a close one", () => {
+  const [width, height] = [100, 40];
+  const ground = [250, 249, 245, 255];
+  const colors = Array.from({ length: width * height }, (_, at) =>
+    at % 4 ? ground : [(at / 4) % 256, 255 - ((at / 4) % 256), Math.trunc(at / 1024) * 60, 255],
+  );
+  const small = withFewColors(pngOf(Buffer.from(colors.flat()), width, height));
+  assert.deepEqual(sizeOf(small), { width, height });
+  const shown = listedPixels(small);
+  assert.ok(new Set(shown.map(String)).size <= 256);
+  for (const [at, color] of colors.entries()) {
+    if (at % 4) assert.deepEqual(shown[at], ground);
+    else
+      assert.ok(
+        color.every((part, index) => Math.abs(part - shown[at][index]) <= 8),
+        `${color} became ${shown[at]}`,
+      );
+  }
+});
+
+test("several terminals stand side by side in one picture, and a notification above them", () => {
+  const screen = (cols, title) => ({
+    title,
+    terminal: new xterm.Terminal({ cols, rows: 4, allowProposedApi: true }),
+    graphics: { pictures: new Map(), grids: new Map(), ids: new Map(), placed: [] },
+  });
+  const [one, two] = [screen(40, "Overview"), screen(40, "Inspector")];
+  const phones = screenPage({ screens: [one, two], theme: "light" });
+  assert.equal(phones.html.match(/class="window phone"/g).length, 2);
+  assert.equal(phones.html.match(/class="mark"/g).length, 1);
+  const alone = screenPage({ screens: [screen(100, "pi")], theme: "light" });
+  const noticed = screenPage({
+    screens: [screen(100, "pi")],
+    theme: "light",
+    notice: { title: "Pi · harbor", body: "Done" },
+  });
+  assert.match(noticed.html, /Pi · harbor[^]*Done/);
+  assert.ok(noticed.size.height > alone.size.height, "it has room above the window");
+  assert.equal(noticed.size.width, alone.size.width);
+});
+
 test("a screenshot keeps the words in front of a picture on their row", async () => {
   const terminal = new xterm.Terminal({ cols: 24, rows: 1, allowProposedApi: true });
   const picture = "\x1b_Ga=T,U=1,f=100,i=1,c=2,r=1;AAAA\x1b\\";
@@ -112,10 +202,10 @@ test("a screenshot keeps the words in front of a picture on their row", async ()
     write: (text) => new Promise((resolve) => terminal.write(text, resolve)),
     cursor: () => ({ column: 0, row: 0 }),
   });
-  const page = screenPage({ terminal, graphics, theme: "dark", title: "pi" });
-  assert.match(page, />Then </);
-  assert.match(page, /AAAA/);
-  assert.match(page, /> follows/);
+  const { html } = screenPage({ screens: [{ terminal, graphics, title: "pi" }], theme: "dark" });
+  assert.match(html, />Then </);
+  assert.match(html, /AAAA/);
+  assert.match(html, /> follows/);
 });
 
 test("--check passes on fresh drawings and names one that is missing, changed or no longer drawn", async (t) => {

@@ -1,9 +1,11 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isToolCallId, MODE_LABELS, modeOf, type AgentMode } from "../contract/observation.ts";
+import { MODE_LABELS, modeOf } from "../contract/observation.ts";
 import { isRecord } from "../kit/json.ts";
+import type { AgentMode } from "../kit/metrics/contract.ts";
+import { isToolCallId } from "../kit/metrics/observation.ts";
 import { hasUsage, sameTotals, type Totals } from "../usage/totals.ts";
 import type { ChildSessions } from "./child-sessions.ts";
-import { delegatedChildren, readChildren, type Delegation, type StoredChildren } from "./stored-children.ts";
+import { legacyChildren, readChildren, type StoredChildren } from "./stored-children.ts";
 import { childrenIn, label, mayHoldAgents, type ToolChild } from "./tool-children.ts";
 
 /** Providers use a tool call's id again, even for the next reply, so a call is known by its reply too. */
@@ -83,8 +85,6 @@ export class ToolAgents {
   readonly #live = new Map<string, ToolChild>();
   /** The finished calls of the current reply, with the entry of their result once there is one. */
   readonly #finished = new Map<string, string | null>();
-  /** Saved delegations identify workers by result entry and array position, not by the tool's names or steps. */
-  readonly #results = new Map<string, { reply: string; toolCallId: string; slots: Map<number, ToolChild> }>();
   #reply = "";
   #activeScripts = 0;
 
@@ -118,12 +118,7 @@ export class ToolAgents {
     const cleared = this.#dropLive(toolCallId);
     const status = isError ? "error" : "complete";
     const children = childrenIn(details, { toolName, toolCallId, entryId, native, status });
-    const slots = entryId && toolName === "subagent" ? new Map<number, ToolChild>() : undefined;
-    if (entryId && slots) this.#results.set(entryId, { reply: this.#reply, toolCallId, slots });
-    for (const child of children) {
-      const own = this.#keep(this.#final, child);
-      slots?.set(child.resultSlot ?? child.slot, own);
-    }
+    for (const child of children) this.#keep(this.#final, child);
     if (cleared || children.length) this.version++;
     return cleared || children.length > 0;
   }
@@ -149,16 +144,18 @@ export class ToolAgents {
     return children.length > 0;
   }
 
-  /** Stored numbers of a `subagent` result, for agents its details no longer have; false when it is on no branch of ours. */
-  restoreDelegation(delegation: Delegation): boolean {
-    const { toolCallId, toolResultEntryId } = delegation;
-    const result = this.#results.get(toolResultEntryId);
-    if (!result || result.toolCallId !== toolCallId) return false;
-    const { reply, slots } = result;
-    const native = this.native.has(callKey(reply, toolCallId));
-    for (const saved of delegatedChildren(delegation, native)) {
+  /** A legacy entry can complete a pruned result, never replace a worker that Pi still has. */
+  restoreDelegation(data: unknown): void {
+    if (!isRecord(data) || !isToolCallId(data.toolCallId) || typeof data.toolResultEntryId !== "string") return;
+    const { toolCallId, toolResultEntryId } = data;
+    if (this.#finished.get(toolCallId) !== toolResultEntryId) return;
+    const native = this.native.has(callKey(this.#reply, toolCallId));
+    const slots = new Map<number, ToolChild>();
+    for (const child of this.#final.values())
+      if (child.toolResultEntryId === toolResultEntryId) slots.set(child.resultSlot ?? child.slot, child);
+    for (const saved of legacyChildren(data, native)) {
       const child = slots.get(saved.slot);
-      if (!child) this.#restore([saved], reply);
+      if (!child) this.#restore([saved], this.#reply);
       else if (!hasUsage(child.tokens) && hasUsage(saved.tokens)) {
         child.tokens = saved.tokens;
         child.turns = saved.turns;
@@ -166,7 +163,6 @@ export class ToolAgents {
         this.version++;
       }
     }
-    return true;
   }
 
   /** The agents a codemode script's tool calls started, from the entry that keeps them. */
@@ -189,11 +185,12 @@ export class ToolAgents {
   report({ kind, note, provider, model }: UsageEntry, totals: Totals, onBranch: boolean): void {
     const named = note?.startsWith(CALL_NOTE) ? note.slice(CALL_NOTE.length) : undefined;
     const call = onBranch && isToolCallId(named) ? callKey(this.#reply, named) : undefined;
-    if (onBranch && hasUsage(totals)) {
+    const mode = modeOf(kind);
+    // A translation is never what an agent used.
+    if (onBranch && hasUsage(totals) && mode !== "translator") {
       if (call) this.native.add(call);
       else if (this.#reply) this.native.addUnlinked(this.#reply, totals);
     }
-    const mode = modeOf(kind);
     this.reports.push({ call, mode, label: label(note || kind) ?? MODE_LABELS[mode], provider, model, totals });
     this.version++;
   }
@@ -216,11 +213,10 @@ export class ToolAgents {
     return true;
   }
 
-  #keep(children: Map<string, ToolChild>, child: ToolChild): ToolChild {
+  #keep(children: Map<string, ToolChild>, child: ToolChild): void {
     const own = this.#ofReply(child, this.#reply);
     children.set(own.key, own);
     this.#sessions.link(own);
-    return own;
   }
 
   #ofReply(child: ToolChild, reply: string): ToolChild {

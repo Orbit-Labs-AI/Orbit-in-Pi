@@ -14,6 +14,7 @@ import { PageServer } from "../../src/browser/page-server.ts";
 import { PageSession } from "../../src/browser/page-session.ts";
 import { FilePage } from "../../src/browser/page.ts";
 import { PageBrowser } from "../../src/browser/pages.ts";
+import { Panel } from "../../src/pane/dock.ts";
 import { fileItem } from "../../src/viewer/media.ts";
 import { SessionViewer } from "../../src/viewer/session-viewer.ts";
 import { PageStage } from "../../src/viewer/stage-page.ts";
@@ -94,15 +95,17 @@ function fixture(t, { mode = "fullscreen", autoOpen = "side", columns = 160, lib
     },
     settings: {
       "keys.viewer": "ctrl+shift+v",
+      "keys.select": "ctrl+shift+x",
       "keys.reply": "ctrl+shift+r",
       "artifacts.open": autoOpen,
       "artifacts.libraries": libraries,
     },
   });
   scope.copy = async (text) => log.push(["copy", text]);
+  const layout = new Panel(scope);
   const viewer = new SessionViewer(
     scope,
-    (chat) => new TerminalDisplay(scope, chat, () => {}),
+    (chat) => new TerminalDisplay(scope, chat, () => {}, layout),
     ({ comment }, aside) => {
       log.push(["quote", comment, aside]);
       return "At your prompt";
@@ -144,6 +147,7 @@ function fixture(t, { mode = "fullscreen", autoOpen = "side", columns = 160, lib
     },
     editor,
     viewer,
+    layout,
     ui: scope.ctx.ui,
     log,
     failing,
@@ -310,7 +314,7 @@ test("a new artifact opens beside the chat, is used with the mouse and the keybo
     [79, 38, 632, 608],
     "as many pixels as the cells have",
   );
-  assert.match(f.line(0), /│ Board .*Reload {2}Full {2}Browser {2}Close/);
+  assert.match(f.line(0), /│ Board .*Reload {2}Select {2}Full {2}Browser {2}More {2}Close/);
 
   f.terminal.input("x");
   assert.equal(f.editor.typed, "x", "a page that opened by itself leaves the keyboard to the chat");
@@ -419,6 +423,9 @@ test("a comment gets what is typed right behind its shortcut, and Escape closes 
   await f.until(() => f.log.some(([what]) => what === "quote"), "the comment is added");
   assert.deepEqual(f.log.at(-1), ["quote", "Why", false]);
   await f.until(() => /At your prompt/.test(f.line(-1)), "the viewer says so");
+  // The keyboard repeats a shortcut that is held down, and says when it is let go.
+  for (const key of ["\x1b[114;6:2u", "\x1b[114;6:3u"]) f.terminal.input(key);
+  assert.equal(opening.mock.callCount(), 1);
   slow.mock.restore();
   await select();
   f.terminal.input("\x1b");
@@ -430,6 +437,42 @@ test("a comment gets what is typed right behind its shortcut, and Escape closes 
   assert.equal(f.editor.typed, "y");
   f.terminal.input("\x1b[114;6u");
   assert.deepEqual(f.log.filter(([what]) => what === "quote").length, 1, "the shortcut is the chat's again");
+});
+
+test("a key of the viewer acts once, and not again when it is let go", async (t) => {
+  const f = fixture(t);
+  await f.show();
+  await f.opened();
+  await f.click(400, 300);
+  const zoomed = (to) => f.until(() => f.line(-1).includes(` at ${to}%`), `the page at ${to}%`);
+  for (const key of ["\x1b[61;5u", "\x1b[61;5:3u"]) f.terminal.input(key);
+  await zoomed(110);
+  f.terminal.input("\x1b[61;5:2u");
+  await zoomed(125);
+});
+
+test("Select and its key change only the page, and Escape leaves the viewer on the page", async (t) => {
+  const f = fixture(t);
+  await f.show();
+  const page = await f.opened();
+  const title = f.line(0);
+  const x = title.indexOf("Select");
+  assert.ok(x > 0, title);
+  for (const end of ["M", "m"]) f.terminal.input("\x1b[<0;" + (x + 1) + ";1" + end);
+  await f.until(() => page.replies.selecting, "Select in the title switches on block selection");
+  assert.match(f.line(0), /Done/);
+  await f.click(200, 60);
+  await f.until(async () => /Count/.test(await page.controls.selection()), "the button is selected");
+  assert.match((await f.show()).text, /Count\s+0/);
+  for (const key of ["\x1b[120;6u", "\x1b[120;6:2u", "\x1b[120;6:3u"]) f.terminal.input(key);
+  await f.until(() => !page.replies.selecting, "the shortcut leaves selection only once");
+  f.terminal.input("\x1b[120;6u");
+  await f.until(() => page.replies.selecting, "the shortcut brings it back");
+  assert.match(await page.controls.selection(), /Count/);
+  f.terminal.input("\x1b");
+  await f.until(() => !page.replies.selecting, "Escape ends selection");
+  assert.equal(f.editor.typed, "");
+  assert.match(f.line(0), /Select/);
 });
 
 test("a label in the chat leads to its passage in the page that is open, also in one the model made", async (t) => {
@@ -461,7 +504,7 @@ test("a label in the chat leads to its passage in the page that is open, also in
   const colored = () => tab.inspect('[...(CSS.highlights.get("pi-reply") ?? [])].join()');
   const source = { kind: "page", title: "Board", path: f.file };
   for (const [quotes, marked] of [
-    [[{ id: 1, text: "The passage below.", source }], "The passage below."],
+    [[{ id: 1, comment: "", passages: [{ text: "The passage below.", source }] }], "The passage below."],
     [[], ""],
   ]) {
     f.viewer.toggle();
@@ -477,7 +520,10 @@ for (const pane of [false, true])
   test(`Escape dismisses document search and contents before leaving the ${pane ? "pane" : "dock"}`, async (t) => {
     const f = fixture(t);
     const focusChat = t.mock.fn();
-    if (pane) f.scope.pane = { focusChat };
+    if (pane) {
+      f.scope.pane = { focused: true };
+      t.mock.method(f.layout, "leave", focusChat);
+    }
     const sessions = t.mock.method(PageSession, "open");
     const file = writePdf(join(f.directory, "chapters.pdf"));
     await f.viewer.openItems([await fileItem(file)], { by: "key" });
@@ -544,7 +590,7 @@ test("an address the page made is shown in full before it opens, and no key mean
   );
   await f.show();
   const asked = () =>
-    f.panel().slice(-10).join("").replace(/\s+/g, "").includes(`Letthepageopenthisaddress?${address}YesNo`);
+    f.panel().slice(-10).join("").replace(/\s+/g, "").includes(`Letthepageopenthisaddress?${address}EscnoEnteryes`);
   const ask = async () => {
     await f.click(200, 60);
     await f.until(asked, "the whole address is there to read");
@@ -554,8 +600,13 @@ test("an address the page made is shown in full before it opens, and no key mean
   let elapsed = 0;
   const clock = t.mock.method(performance, "now", () => now + elapsed);
   await ask();
+  const press = (word) => {
+    const column = f.line(-1).lastIndexOf(word);
+    for (const end of ["M", "m"]) f.terminal.input(`\x1b[<0;${column + 1};40${end}`);
+  };
   for (const key of ["y", "\r", "\x1b[13;1:3u"]) f.terminal.input(key);
-  assert.ok(asked(), "whoever was typing has not read it yet");
+  press("yes");
+  assert.ok(asked(), "whoever was typing, or clicks twice, has not read it yet");
   f.terminal.input("a");
   assert.ok(gone(), "and typing on means no");
   await ask();
@@ -567,9 +618,10 @@ test("an address the page made is shown in full before it opens, and no key mean
   f.terminal.input("\x1b");
   assert.ok(gone());
   await ask();
-  const column = f.line(-1).lastIndexOf("Yes");
-  for (const end of ["M", "m"]) f.terminal.input(`\x1b[<0;${column + 1};40${end}`);
-  await f.until(() => f.log.length === 2, "and so does a click on Yes");
+  await f.until(() => {
+    press("yes");
+    return f.log.length === 2;
+  }, "and so does a click on yes, once there was time to read");
   assert.deepEqual(f.log, [
     ["address", address],
     ["address", address],
@@ -577,9 +629,10 @@ test("an address the page made is shown in full before it opens, and no key mean
 
   f.terminal.input("\t");
   f.terminal.input("\x1b[13u");
-  await f.until(() => /Delete 14 builds\?/.test(f.line(-1)), "a button pressed with Enter asks");
+  const questioned = () => /Delete 14 builds\?/.test(f.panel().join("\n"));
+  await f.until(questioned, "a button pressed with Enter asks");
   for (const event of ["2", "3"]) f.terminal.input(`\x1b[13;1:${event}u`);
-  assert.match(f.line(-1), /Delete 14 builds\?/, "the same Enter, held and let go, is no answer");
+  assert.ok(questioned(), "the same Enter, held and let go, is no answer");
   f.terminal.input("\x1b[13u");
   await f.until(async () => /answer: true/.test((await f.show()).text), "the next one is");
 });
@@ -741,10 +794,11 @@ test("a file that is saved while the viewer is away is announced in the chat", a
   mkdirSync(join(home, "Downloads"));
   setEnv(t, { HOME: home });
   const f = fixture(t);
+  const name = "report-".repeat(11) + "end.spreadsheetdata";
   const script = `<script>const save = () => {
     const link = document.createElement("a");
     link.href = URL.createObjectURL(new Blob(["rows"]));
-    link.download = "rows.txt";
+    link.download = "${name}";
     link.click();
   };</script>`;
   writeFileSync(f.file, BOARD.replace(/onclick="[^"]*"/, 'onclick="save()"') + script);
@@ -761,8 +815,8 @@ test("a file that is saved while the viewer is away is announced in the chat", a
   await f.showClosed();
   asked.resolve();
   await until(() => f.log.length, "the user hears of it");
-  assert.match(f.log[0].join(" "), /^notify Saved to .*rows\.txt$/);
-  assert.equal(readFileSync(join(home, "Downloads", "rows.txt"), "utf8"), "rows");
+  assert.deepEqual(f.log[0], ["notify", "Saved to ~/Downloads/" + name]);
+  assert.equal(readFileSync(join(home, "Downloads", name), "utf8"), "rows");
 });
 
 for (const [way, leave, back] of [

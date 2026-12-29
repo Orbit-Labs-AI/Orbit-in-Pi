@@ -1,9 +1,14 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MetricsEngine } from "../engine/engine.ts";
+import { IDENTITY } from "../identity.ts";
+import { isChildAgent } from "../kit/child-agent.ts";
 import { UsageError } from "../kit/command/hub.ts";
 import { lazy } from "../kit/lazy.ts";
 import { JobQueue } from "../kit/process-state.ts";
-import type { Exec } from "../kit/rex/client.ts";
+import type { Exec, RexClient } from "../kit/rex/client.ts";
+import { SavedPanes } from "../kit/rex/saved.ts";
+import { SessionUi } from "../kit/session-ui.ts";
+import { errorMessage } from "../kit/text.ts";
 import type { DashboardSource } from "../protocol/questions.ts";
 import type { MetricsSettings } from "../settings.ts";
 import type { DashboardWindow } from "./window.ts";
@@ -35,14 +40,6 @@ const tell = (ctx: ExtensionContext, message: string | undefined): void => {
   if (message && ctx.hasUI) ctx.ui.notify(message, "info");
 };
 
-/** An agent that another Pi started in a terminal of its own shows its parent nothing. */
-function isAgent(
-  { PI_SUBAGENT_CHILD, PI_SUBAGENT_CHILD_AGENT, PI_SUBAGENT_PARENT_PID, PI_SUBAGENT_RUN_ID } = process.env,
-) {
-  const named = PI_SUBAGENT_CHILD_AGENT || PI_SUBAGENT_PARENT_PID || PI_SUBAGENT_RUN_ID;
-  return Boolean(named) || /^(?:1|true)$/.test(PI_SUBAGENT_CHILD ?? "");
-}
-
 /**
  * The live dashboard: at most one window, in a Rex pane beside Pi or else over Pi. What opens, closes and moves it runs
  * one after another, so that nothing acts on a window that is still being opened.
@@ -51,6 +48,7 @@ export class Dashboard {
   readonly #options: DashboardOptions;
   readonly #queue = new JobQueue();
   #source: DashboardSource | undefined;
+  #saved: SavedPanes | undefined;
   #window: DashboardWindow | undefined;
   /** The side a command named for this session; the setting is for every one. */
   #side: PaneSide | undefined;
@@ -65,13 +63,35 @@ export class Dashboard {
     });
   }
 
+  start(ctx: ExtensionContext): void {
+    this.#saved = isChildAgent() ? undefined : SavedPanes.for(IDENTITY, ctx);
+    const saved = this.#saved;
+    if (!saved?.pending) return;
+    const ui = new SessionUi();
+    ui.attach(ctx);
+    void this.#queue
+      .run(async () => {
+        const rex = (await rexClient()).RexClient.fromEnvironment(this.#options.exec);
+        if (!rex || this.isOpen) return;
+        const old = (await saved.leftovers(rex)).find(({ key }) => key === "dashboard");
+        if (!old) return;
+        try {
+          this.#window = await this.#inRex(rex, await this.#feed(), false, old.block);
+        } catch (error) {
+          await saved.discard(rex, old.block);
+          throw error;
+        }
+      })
+      .catch((error: unknown) => ui.notify("Could not restore the dashboard: " + errorMessage(error), "warning"));
+  }
+
   get isOpen(): boolean {
     return this.#window !== undefined && !this.#window.closed;
   }
 
   /** Runs `/metrics pane <words>`, or a shortcut for it. */
   async run([name = "open", value = ""]: readonly string[], ctx: ExtensionContext): Promise<void> {
-    if (isAgent()) {
+    if (isChildAgent()) {
       tell(ctx, DASHBOARD_NEEDS_TERMINAL);
       return;
     }
@@ -139,22 +159,26 @@ export class Dashboard {
     if (open && (await open.alive())) return open;
     if (open && !(await open.close())) throw new UsageError(NOT_CLOSED);
     const { engine, store } = this.#options;
-    const source = (this.#source ??= new (await dashboardFeed()).DashboardFeed(engine));
+    const source = await this.#feed();
+    const rex = process.env.REX_BLOCK && (await rexClient()).RexClient.fromEnvironment(this.#options.exec);
+    const pane =
+      rex && (await rex.current()) ? await this.#inRex(rex, source, focus).catch(() => undefined) : undefined;
     this.#window =
-      (await this.#inRex(source, focus)) ??
+      pane ??
       new (await overlayWindow()).OverlayWindow(ctx, { source, pi: engine.pi, closeKey: store.get("keys.dashboard") });
     return this.#window;
   }
 
-  /** Undefined outside Rex, and when Rex opened no pane: the overlay shows the same. */
-  async #inRex(source: DashboardSource, focus: boolean): Promise<DashboardWindow | undefined> {
-    const { engine, store, exec } = this.#options;
-    if (!process.env.REX_BLOCK) return undefined;
-    const [{ RexClient }, { RexWindow }] = await Promise.all([rexClient(), rexWindow()]);
-    const rex = RexClient.fromEnvironment(exec);
-    if (!rex || !(await rex.current())) return undefined;
+  async #feed(): Promise<DashboardSource> {
+    return (this.#source ??= new (await dashboardFeed()).DashboardFeed(this.#options.engine));
+  }
+
+  async #inRex(rex: RexClient, source: DashboardSource, focus: boolean, old?: string): Promise<DashboardWindow> {
+    const { engine, store } = this.#options;
+    const { RexWindow } = await rexWindow();
     const first = { side: this.#side ?? sideOf(store), share: this.#share };
     const { appearance } = engine.pi;
-    return RexWindow.open({ rex, source, first, focus, appearance }).catch(() => undefined);
+    const mark = this.#saved?.mark({ key: "dashboard" });
+    return RexWindow.open({ rex, source, first, focus, appearance, old, mark });
   }
 }

@@ -2,5 +2,6 @@
   "name": "@orbit-labs-ai/pi-kit-sample",
   "version": "0.0.1",
   "type": "module",
-  "files": ["index.ts", "src"]
+  "files": ["index.ts", "src", "CHANGELOG.md"],
+  "pi": { "extensions": ["./index.ts"] }
 }

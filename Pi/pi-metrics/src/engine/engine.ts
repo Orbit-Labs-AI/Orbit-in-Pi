@@ -1,4 +1,4 @@
-import type { AssistantMessage, ToolResultMessage, Usage } from "@earendil-works/pi-ai";
+import type { Usage } from "@earendil-works/pi-ai";
 import type {
   BeforeAgentStartEvent,
   ExtensionAPI,
@@ -11,20 +11,19 @@ import type { MainAgent } from "../agents/agents.ts";
 import type { ScriptSummary } from "../codemode/script-run.ts";
 import type { PromptOptions } from "../context/system-prompt.ts";
 import { ENTRY } from "../contract/entries.ts";
-import { AGENT_EVENT, AGENT_EVENT_V2, type AnyObservation } from "../contract/observation.ts";
-import { QUOTA_EVENT, readQuotaReport } from "../contract/quota-report.ts";
+import { readQuotaReport } from "../contract/quota-report.ts";
 import { isRecord } from "../kit/json.ts";
+import { AGENT_EVENT, AGENT_EVENT_V2, type AnyObservation, QUOTA_EVENT } from "../kit/metrics/contract.ts";
 import { PiView, sessionsOf } from "../pi-view.ts";
-import type { SnapshotSection } from "../protocol/delta.ts";
 import type { Appearance } from "../protocol/snapshot.ts";
 import type { RequestRecord } from "../requests/record.ts";
 import type { Measurement } from "../requests/request-meter.ts";
 import type { RunRecord } from "../requests/run-record.ts";
-import { namedBilling } from "../usage/billing.ts";
+import { CreditPool, namedBilling, type BillingKind } from "../usage/billing.ts";
 import { PriceCatalog } from "../usage/catalog.ts";
 import { chargeFor } from "../usage/cost.ts";
 import { sumTotals, type Totals } from "../usage/totals.ts";
-import type { Additions } from "./publisher.ts";
+import type { Additions, ChangedPart } from "./publisher.ts";
 import { SessionMetrics } from "./session-metrics.ts";
 
 type SaveEntry = (type: string, data: unknown) => boolean;
@@ -37,7 +36,7 @@ export interface LiveActivity {
 
 /** Hears what changes, by the parts of a dashboard. */
 export interface EngineListener {
-  changed(sections: readonly SnapshotSection[], added?: Additions): void;
+  changed(parts: readonly ChangedPart[], added?: Additions): void;
   /** The session was read anew. */
   restored(): void;
   /** The running request got further. */
@@ -60,6 +59,7 @@ export class MetricsEngine {
   #sessionName: string | undefined;
   #gitBranch: string | null = null;
   #appearance: Appearance = "dark";
+  #credits = new CreditPool();
   #compactingSince: number | undefined;
 
   constructor(pi: ExtensionAPI, agentDir: string) {
@@ -94,6 +94,11 @@ export class MetricsEngine {
     return this.#working;
   }
 
+  /** How the selected model is paid for. */
+  get billing(): BillingKind {
+    return this.#credits.kindOf(this.pi.model, this.pi.context?.modelRegistry);
+  }
+
   get mainAgent(): MainAgent {
     return this.session.mainAgent(this.#working, this.live.run);
   }
@@ -109,13 +114,16 @@ export class MetricsEngine {
     this.recordingFailed = false;
     this.#sessionName = ctx.sessionManager.getSessionName();
     const previous = this.#session;
-    if (previous?.cursor.sessionId !== ctx.sessionManager.getSessionId()) this.#prompt = { contextFiles: [] };
+    if (previous?.cursor.sessionId !== ctx.sessionManager.getSessionId()) {
+      this.#prompt = { contextFiles: [] };
+      this.#credits = new CreditPool();
+    }
     const options = {
       pi: this.pi,
       catalog: this.#catalog,
       agentDir: this.#agentDir,
       prompt: this.#prompt,
-      changed: (sections: readonly SnapshotSection[], added?: Additions) => this.#changed(sections, added),
+      changed: (parts: readonly ChangedPart[], added?: Additions) => this.#changed(parts, added),
     };
     this.#session = new SessionMetrics(sessionsOf(ctx), options, previous);
     this.#version++;
@@ -184,24 +192,26 @@ export class MetricsEngine {
     this.#compactingSince = performance.now();
   }
 
-  /** Also when it failed: the user waited all the same. */
-  compactionEnded(): void {
+  /** Also when it failed: the user waited all the same. Pi's own entry does not say how long. */
+  compactionEnded(save: SaveEntry): void {
     if (this.#compactingSince === undefined) return;
-    this.session.requests.addCompaction(performance.now() - this.#compactingSince);
+    const ms = Math.round(performance.now() - this.#compactingSince);
     this.#compactingSince = undefined;
+    this.session.requests.addCompaction(ms);
+    save(ENTRY.trace, { schemaVersion: 2, kind: "compaction", ms });
     this.#changed(["telemetry"]);
   }
 
   preparePrompt({ systemPrompt, systemPromptOptions }: BeforeAgentStartEvent): void {
     const contextFiles = systemPromptOptions.contextFiles ?? [];
     this.#prompt = { systemPrompt, contextFiles };
-    this.session.context.prepare(this.#prompt);
+    if (this.session.context.prepare(this.#prompt)) this.#changed(["contents"]);
   }
 
   requestStarted(messages: readonly unknown[], ctx: ExtensionContext): void {
     this.sync(ctx);
     this.session.context.read(messages);
-    this.#changed(["context"]);
+    this.#changed(["context", "contents"]);
   }
 
   /** What the provider counts of the running request while it answers; false when that is nothing new. */
@@ -223,12 +233,14 @@ export class MetricsEngine {
     this.#changed(["telemetry", "session", "agents"]);
   }
 
-  recordHttpError(status: number): void {
-    this.session.addHttpError(status, Date.now());
+  /** The headers of an answer can tell what it is billed to; no other of them is read. */
+  providerAnswered(status: number, headers: Readonly<Record<string, string>>, ctx: ExtensionContext): void {
+    this.pi.attach(ctx);
+    if (this.#credits.observe(status, headers, this.pi.model)) this.#changed(["model"]);
   }
 
-  totalsWith(message: AssistantMessage): Totals {
-    return this.session.usage.with(message);
+  recordHttpError(status: number): void {
+    this.session.addHttpError(status, Date.now());
   }
 
   receiveReport(value: unknown, save: SaveEntry): void {
@@ -257,13 +269,13 @@ export class MetricsEngine {
   }
 
   toolStarted({ toolCallId, toolName, parentToolCallId, args }: ToolExecutionStartEvent): void {
-    const { codemode, timeline } = this.session;
+    const { codemode } = this.session;
     if (toolName === "codemode") {
-      codemode.start(toolCallId, timeline.turns.length, args);
+      codemode.start(toolCallId, args);
       this.#scriptsChanged();
     } else if (parentToolCallId && codemode.isActive(parentToolCallId)) {
       codemode.startTool(parentToolCallId, toolCallId, toolName, args);
-      this.#changed(["codemode"]);
+      this.#changed(["scripts"]);
     }
   }
 
@@ -272,7 +284,7 @@ export class MetricsEngine {
     const { codemode, agents } = this.session;
     const details = isRecord(partialResult) ? partialResult.details : undefined;
     if (codemode.isActive(toolCallId)) {
-      if (codemode.update(toolCallId, details)) this.#changed(["codemode"]);
+      if (codemode.update(toolCallId, details)) this.#changed(["scripts"]);
     } else if (toolName !== "codemode" && agents.tools.progress(toolCallId, toolName, details)) this.#agentsChanged();
   }
 
@@ -280,23 +292,12 @@ export class MetricsEngine {
     const { codemode } = this.session;
     if (parentToolCallId && codemode.isActive(parentToolCallId)) {
       codemode.endTool(parentToolCallId, toolCallId, result, isError);
-      this.#changed(["codemode"]);
+      this.#changed(["scripts"]);
       return undefined;
     }
     const summary = codemode.finish(toolCallId, result, isError);
     if (summary) this.#scriptsChanged();
     return summary;
-  }
-
-  /** Keeps the numbers of `subagent` results that are new, in case their details are pruned later. */
-  keepDelegations(results: readonly { entryId: string; message: ToolResultMessage }[], save: SaveEntry): void {
-    const { agents } = this.session;
-    const kept = results.filter(
-      ({ entryId, message: { toolName, toolCallId, details } }) =>
-        toolName === "subagent" &&
-        agents.storeDelegation({ entryId, toolCallId, details }, (data) => save(ENTRY.delegation, data)),
-    );
-    if (kept.length) this.#agentsChanged();
   }
 
   /** The result of a tool a codemode script called, which Pi keeps nowhere: its agents are saved by themselves. */
@@ -321,9 +322,9 @@ export class MetricsEngine {
     return true;
   }
 
-  #changed(sections: readonly SnapshotSection[], added?: Additions): void {
+  #changed(parts: readonly ChangedPart[], added?: Additions): void {
     this.#version++;
-    this.listener?.changed(sections, added);
+    this.listener?.changed(parts, added);
   }
 
   #agentsChanged(): void {
@@ -333,6 +334,6 @@ export class MetricsEngine {
   #scriptsChanged(): void {
     const { agents, codemode } = this.session;
     agents.tools.activeScripts = codemode.activeCount;
-    this.#changed(["codemode", "agents"]);
+    this.#changed(["scripts", "agents"]);
   }
 }

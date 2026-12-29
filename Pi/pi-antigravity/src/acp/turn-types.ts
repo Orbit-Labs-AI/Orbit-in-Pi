@@ -25,8 +25,11 @@ export interface TurnOutcome {
   readonly error?: string;
 }
 
+/** News of a conversation. The list of its commands is none: the connection keeps that itself. */
+export type TurnUpdate = Exclude<AcpUpdateEvent, { type: "available_commands" }>;
+
 export type TurnActivity =
-  | AcpUpdateEvent
+  | TurnUpdate
   | { type: "bridge_call"; call: BridgeToolCall }
   /** What follows answers a steer that cut the turn off. */
   | { type: "steer_boundary" };

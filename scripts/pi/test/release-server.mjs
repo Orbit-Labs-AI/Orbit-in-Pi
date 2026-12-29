@@ -13,8 +13,19 @@ export function nextRelease(t, source, destination) {
   const cwd = stage(source, tempDir(t));
   const manifest = readJson(join(cwd, "package.json"));
   const [major, minor, patch] = manifest.version.split(".").map(Number);
-  manifest.version = [major, minor, patch + 1].join(".");
-  writeFiles(cwd, { "package.json": manifest });
+  const version = [major, minor, patch + 1].join(".");
+  const date = new Date().toISOString().slice(0, 10);
+  const notes = { "CHANGELOG.md": "Test update.", "CHANGELOG.zh-CN.md": "测试更新。" };
+  for (const folder of ["", ...manifest.files.filter((path) => path.startsWith("Pi/"))]) {
+    const dir = join(cwd, folder);
+    const pkg = folder ? readJson(join(dir, "package.json")) : manifest;
+    writeFiles(dir, { "package.json": { ...pkg, version } });
+    for (const [log, note] of Object.entries(notes)) {
+      const text = readFileSync(join(dir, log), "utf8");
+      const heading = `## ${version} — ${date}\n\n- ${note}\n\n`;
+      writeFiles(dir, { [log]: text.replace(/^(?=## )(?:## Unreleased\s*)?/m, heading) });
+    }
+  }
   const args = ["pack", "--ignore-scripts", "--json", "--pack-destination", destination];
   return packEntry(execFileSync("npm", args, { cwd, encoding: "utf8" }));
 }

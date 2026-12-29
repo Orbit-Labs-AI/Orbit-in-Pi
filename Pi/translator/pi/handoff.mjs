@@ -70,8 +70,7 @@ export function createParentHandoff() {
 }
 
 // A reload must not interpret this process’s outgoing tasks as its own assignment.
-const LEGACY_INHERITED = Symbol.for("orbit-labs.translator.handoff");
-const INHERITED = globalThis[LEGACY_INHERITED] ? LEGACY_INHERITED : Symbol.for("orbit.translator.handoff");
+const INHERITED = Symbol.for("orbit.translator.handoff");
 export function childHandoff() {
   const inherited = (globalThis[INHERITED] ??= { raw: process.env[KEY], owned: false });
   let ticket;

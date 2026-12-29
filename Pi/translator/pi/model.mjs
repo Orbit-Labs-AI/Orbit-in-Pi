@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { fallbackFamily } from "../shared/core.mjs";
-
-const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+import { bill } from "./usage.mjs";
 
 export function translationModel(ctx, config, fallback = false) {
   const model = config.model ? ctx.modelRegistry.find(config.provider, config.model) : ctx.model;
@@ -38,45 +38,58 @@ export function translationModel(ctx, config, fallback = false) {
   return other;
 }
 
-// Pi clamps upward first and omits reasoning entirely for off.
-export function translationReasoning(model, level) {
-  if (!model.reasoning) return undefined;
-  const supported = LEVELS.filter((candidate) => {
-    const mapped = model.thinkingLevelMap?.[candidate];
-    return mapped !== null && (!["xhigh", "max"].includes(candidate) || mapped !== undefined);
-  });
-  const index = LEVELS.indexOf(level);
-  const clamped = supported.includes(level)
-    ? level
-    : (LEVELS.slice(index + 1).find((candidate) => supported.includes(candidate)) ??
-      LEVELS.slice(0, index).findLast((candidate) => supported.includes(candidate)));
-  return clamped === "off" ? undefined : clamped;
-}
-
-export function translationOptions(model, config, signal) {
+/**
+ * Calls the translating model as Pi calls its own: the same thinking levels, the same patience with a provider that is
+ * busy or drops the line, the same bill. The functions come from Pi, which only its entry can import.
+ */
+export function createModelCalls(pi, { clampThinkingLevel, retryAssistantCall, retryPolicy }) {
+  const open = new Set();
   return {
-    signal,
-    reasoning: translationReasoning(model, config.thinkingLevel),
-    cacheRetention: "none",
-    sessionId: randomUUID(),
-    maxRetries: 0,
+    thinkingLevel: clampThinkingLevel,
+    /** Resolves once cancelled requests have said what they used. A provider that does not react costs a second at most. */
+    ended: () => Promise.race([Promise.allSettled(open), delay(1000, undefined, { ref: false })]),
+    /** What the core needs for one text. Its parts run side by side and share `names`. */
+    completion(ctx, names, { assertCurrent, onRequest, onRetry, direction }) {
+      const ask =
+        (fallback) =>
+        async (context, { config, signal }) => {
+          assertCurrent();
+          const model = translationModel(ctx, config, fallback);
+          const thinking = clampThinkingLevel(model, config.thinkingLevel);
+          // Preserve the fallback identity even if another part finishes later.
+          if (fallback) names.fallbackFrom ??= names.model;
+          if (fallback || !names.fallbackFrom)
+            [names.model, names.thinkingLevel] = [`${model.provider}/${model.id}`, thinking];
+          onRequest();
+          const request = async () => {
+            const reply = await ctx.modelRegistry
+              .streamSimple(model, context, {
+                signal,
+                reasoning: thinking === "off" ? undefined : thinking,
+                cacheRetention: "none",
+                sessionId: randomUUID(),
+                maxRetries: 0,
+              })
+              .result();
+            bill(pi, reply, direction);
+            return reply;
+          };
+          const reply = request();
+          open.add(reply);
+          try {
+            return await reply;
+          } finally {
+            open.delete(reply);
+          }
+        };
+      return {
+        complete: ask(false),
+        fallback: ask(true),
+        repeat: (attempt, signal) =>
+          retryAssistantCall(attempt, retryPolicy(), signal, {
+            onRetryScheduled: (retry, retries, delayMs) => onRetry?.({ retry, retries, delayMs }),
+          }),
+      };
+    },
   };
-}
-
-// Parallel parts share a record. Preserve the fallback identity even if another part finishes later.
-export function translationRequest(ctx, names, { assertCurrent, onRequest, usage, direction }) {
-  return (fallback) =>
-    async (context, { config, signal }) => {
-      assertCurrent();
-      signal.throwIfAborted();
-      const model = translationModel(ctx, config, fallback);
-      const options = translationOptions(model, config, signal);
-      if (fallback) names.fallbackFrom ??= names.model;
-      if (fallback || !names.fallbackFrom)
-        [names.model, names.thinkingLevel] = [`${model.provider}/${model.id}`, options.reasoning ?? "off"];
-      onRequest();
-      return usage
-        ? usage.complete(ctx, model, context, options, direction)
-        : ctx.modelRegistry.streamSimple(model, context, options).result();
-    };
 }

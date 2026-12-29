@@ -6,6 +6,7 @@ import { stripVTControlCharacters as strip } from "node:util";
 import { sample } from "../../src/app/demo.ts";
 import { installAdapter } from "../../src/markdown/adapter.ts";
 import { literalLines } from "../../src/markdown/layout.ts";
+import { rolesOf } from "../../src/markdown/selection.ts";
 import { tui, piVersion, plainTheme, styledTheme, sdkFile } from "../support/host.mjs";
 
 function fixture(t) {
@@ -99,6 +100,28 @@ test("nested numbered lists align with the parent text even for three-digit mark
   assert.match(preserved, /^9\) Nine$/m);
 });
 
+test("lists and quotes within each other fit every width, and each level adds only its own rows", (t) => {
+  const { markdown } = fixture(t);
+  for (const level of ["> - ", "> 10. ", "- > ", "- 1. "])
+    for (const depth of [3, 9])
+      for (let width = 1; width < 60; width += width < 14 ? 1 : 9) {
+        const lines = markdown(level.repeat(depth) + "one two").render(width);
+        const where = `${level}× ${depth} at ${width}`;
+        assert.ok(
+          lines.every((line) => tui.visibleWidth(line) <= width),
+          where,
+        );
+        assert.ok(lines.length <= 7 + 5 * depth, `${where}: ${lines.length} rows`);
+        assert.match(
+          plain(lines)
+            .join("")
+            .replace(/[^a-z]/g, ""),
+          /onetwo$/,
+          where,
+        );
+      }
+});
+
 test("tables have closed borders, wrapped cells, alignment, and a readable narrow fallback", (t) => {
   const { markdown } = fixture(t);
   const source = "| Name | Count | City |\n| :-- | --: | :--: |\n| A long value | 42 | 中文 |";
@@ -113,10 +136,84 @@ test("tables have closed borders, wrapped cells, alignment, and a readable narro
     assert.match(lines.join(""), /中文/);
   }
   const narrow = plain(component.render(14)).join("\n");
-  assert.match(narrow, /Name:/);
-  assert.match(narrow, /Count: 42/);
-  assert.match(narrow, /City: 中文/);
-  assert.match(plain(markdown("| Name | Value |\n| --- | --- |").render(8)).join("\n"), /Name:/);
+  assert.equal(narrow, "Name\n  A long value\nCount\n  42\nCity\n  中文");
+  assert.equal(plain(markdown("| Name | Value |\n| --- | --- |").render(8)).join("\n"), "Name\nValue");
+});
+
+test("a table breaks no number and no title: it becomes records before that, and numbers end below each other", (t) => {
+  const { markdown } = fixture(t);
+  const source = [
+    "| Region | Orders | Revenue (EUR) | Share | Remark |",
+    "|---|---|---|---|:---|",
+    "| North | 14 | 1,204.50 | 3.4% | 12 |",
+    "| West region, corrected | 987654321 | 24,090.00 | 71.2% | |",
+    "| East | 7 | -12.25 | — | returns of two pallets |",
+  ].join("\n");
+  const whole = [
+    "Orders",
+    "Revenue",
+    "(EUR)",
+    "Share",
+    "Remark",
+    "987654321",
+    "24,090.00",
+    "-12.25",
+    "corrected",
+    "returns",
+  ];
+  let isTable = false;
+  for (let width = 28; width <= 120; width++) {
+    const rows = plain(markdown(source).render(width));
+    assert.ok(rows.every((row) => tui.visibleWidth(row) <= width));
+    const words = new Set(rows.join(" ").split(/[\s│]+/));
+    for (const word of whole) assert.ok(words.has(word), `${word} at ${width}: ${rows.join("\n")}`);
+    const ends = ["14", "987654321", "7"].map((value) => {
+      const row = rows.find((line) => new RegExp(`(?:^|\\s)${value}(?:\\s|$)`).test(line));
+      return row.indexOf(value) + value.length;
+    });
+    const beside = new Set(ends).size === 1;
+    if (isTable) assert.ok(beside, `numbers at ${width}`);
+    isTable ||= /^╭/.test(rows[0]);
+    if (!isTable) assert.match(rows.join("\n"), /^Region +North\nOrders +14\n/, `records at ${width}`);
+  }
+  assert.ok(isTable);
+  const text = plain(markdown(source).render(120)).find((row) => /North/.test(row));
+  assert.match(text, /│ 12 +│$/, "a column that is marked, or not all numbers, keeps to the left");
+});
+
+test("a wide table drawn as records keeps only the cell positions on each line", (t) => {
+  const { markdown } = fixture(t);
+  const columns = Array.from({ length: 200 }, (_, i) => "Field " + i);
+  const table = [columns, columns.map(() => "---"), columns.map((_, i) => String(i))];
+  const rows = markdown(table.map((row) => "| " + row.join(" | ") + " |").join("\n")).render(32);
+  assert.match(plain(rows).at(-1), /Field 199 +199/);
+  const positions = rolesOf(rows)
+    .flat()
+    .filter((role) => role.kind === "table");
+  assert.equal(positions.length, columns.length);
+  const count = positions.reduce(
+    (total, { columns, titles }) => total + columns.length + (titles?.columns.length ?? 0),
+    0,
+  );
+  assert.equal(count, 2 * columns.length, "one title and one value per line");
+});
+
+test("the name of a code block is there in full, also behind its language", (t) => {
+  const { markdown } = fixture(t);
+  const name = "src/viewer/a-folder-with-a-long-name/session-viewer-with-a-long-name.test.ts";
+  for (const fence of [name, `ts title="${name}"`])
+    for (const [width, indent] of [
+      [32, "> ".repeat(7)],
+      [32, ""],
+      [40, ""],
+      [80, ""],
+      [120, ""],
+    ]) {
+      const rows = plain(markdown(`${indent}~~~${fence}\n${indent}const a = 1;\n${indent}~~~`).render(width));
+      const said = rows.join("").replace(/[\s│─╭╮]/g, "");
+      assert.ok(said.includes(name), `${width}: ${rows.join("\n")}`);
+      assert.ok(rows.every((row) => tui.visibleWidth(row) === width));
+    }
 });
 
 test("a short table cell with a hard break keeps both lines within aligned borders", (t) => {

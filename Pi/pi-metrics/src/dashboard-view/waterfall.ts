@@ -1,53 +1,100 @@
-import type { CodemodeSpanSummary } from "../protocol/snapshot.ts";
-import { field, padCells } from "./cells.ts";
-import { Table } from "./columns.ts";
+import { clean } from "../format.ts";
+import type { Column } from "../kit/layout/columns.ts";
+import type { Look } from "../kit/layout/look.ts";
+import type { CodemodeExecutionSummary, CodemodeSpanSummary } from "../protocol/snapshot.ts";
+import type { Color, Mark } from "./colors.ts";
 import { fmtMs, fmtUsd } from "./format.ts";
-import { mark, type Mark, type Palette } from "./palette.ts";
+import { paintBar } from "./meters.ts";
 
-/** The sign of a call: how it stands, or whether a tool or a model works. */
-function signOf({ status, kind }: CodemodeSpanSummary): Mark {
+/** The script itself, or a call in it. */
+export interface Call {
+  readonly id: string;
+  readonly name: string;
+  readonly run: CodemodeExecutionSummary;
+  readonly span?: CodemodeSpanSummary;
+}
+
+/** The part of the time line on show, in milliseconds from the start of the script. */
+export interface Span {
+  readonly from: number;
+  readonly to: number;
+}
+
+type Status = CodemodeSpanSummary["status"];
+
+const statusOf = ({ run, span }: Call): Status => span?.status ?? run.status;
+
+export const colorOf = (call: Call): Color => {
+  const status = statusOf(call);
+  return status === "running" ? "accent" : status === "ok" ? "text" : "warning";
+};
+
+/** How a call stands, or whether a script, a tool or a model works. */
+function signOf(call: Call): Mark {
+  const status = statusOf(call);
   if (status === "running") return ["accent", "●"];
-  if (status !== "ok") return ["warn", "✕"];
-  return ["muted", kind === "modelCall" ? "✦" : "⚙"];
+  if (status !== "ok") return ["warning", "✕"];
+  return ["muted", call.span ? (call.span.kind === "modelCall" ? "✦" : "⚙") : "▣"];
 }
 
 /** What was called, and with a model which one. */
-function callName(span: CodemodeSpanSummary, p: Palette): string {
-  const name = p.fg2(field(span, span.name.replace(/^models\./, "")));
-  const model = span.kind === "modelCall" && span.model?.split("/").at(-1);
-  return model ? `${name}  ${p.muted(field(span, model))}` : name;
+export function callName({ name, span }: Call): string {
+  const model = span?.kind === "modelCall" ? span.model?.split("/").at(-1) : undefined;
+  return clean(`${name.replace(/^models\./, "")}${model ? ` ${model}` : ""}`);
 }
 
-/** When a call ran. One that still does has no end yet. */
-function drawCall(span: CodemodeSpanSummary, spanMs: number, width: number, p: Palette): string {
-  if (span.startOffsetMs === null) return p.muted("began at an unknown time");
-  const start = Math.max(0, span.startOffsetMs);
-  const end = Math.max(start, span.endOffsetMs ?? start + span.durationMs);
-  const from = Math.min(width - 1, Math.floor((start / spanMs) * width));
-  const to = Math.min(width, Math.max(from + 1, Math.ceil((end / spanMs) * width)));
-  const line = "━".repeat(to - from);
-  const running = span.status === "running";
-  const drawn = running ? p.accent(line.slice(0, -1) + "▸") : p[span.status === "ok" ? "fg2" : "warn"](line);
-  return p.faint("─".repeat(from)) + drawn + p.faint("─".repeat(width - to));
+/** How far the calls of a script reach. */
+export function extentOf({ wallMs, spans }: CodemodeExecutionSummary): number {
+  const ends = spans.map(
+    ({ startOffsetMs, endOffsetMs, durationMs }) => endOffsetMs ?? (startOffsetMs ?? 0) + durationMs,
+  );
+  return Math.max(1, wallMs, ...ends);
 }
 
-function axis(spanMs: number, width: number): string {
-  const [middle, end] = [fmtMs(spanMs / 2), fmtMs(spanMs)];
-  if (width < 24) return "0" + padCells(end, width - 1, "right");
-  const half = Math.floor(width / 2);
-  return padCells("0", half) + padCells(middle, width - half - end.length) + end;
+/** When a call ran, thick on the thin line of the script. One that still does has no end yet. */
+function timeLine(call: Call, { from, to }: Span, width: number): string {
+  const { run, span } = call;
+  const start = span ? span.startOffsetMs : 0;
+  if (start === null) return "";
+  const end = Math.max(start, span?.endOffsetMs ?? start + (span?.durationMs ?? run.wallMs));
+  const at = (ms: number): number => ((ms - from) / (to - from)) * width;
+  const first = Math.max(0, Math.min(width - 1, Math.floor(at(start))));
+  const last = Math.max(first + 1, Math.min(width, Math.ceil(at(end))));
+  if (end < from || start > to) return "─".repeat(width);
+  const line = "━".repeat(last - first);
+  const drawn = statusOf(call) === "running" ? `${line.slice(0, -1)}▸` : line;
+  return "─".repeat(first) + drawn + "─".repeat(width - last);
 }
 
-/** The calls of a script on one time line, `spanMs` long. */
-export function callTable(cols: number, p: Palette, spanMs: number) {
-  const table = new Table<CodemodeSpanSummary>(cols, p, 36, [
-    { head: "time", width: 9, cell: ({ durationMs }) => p.fg(fmtMs(durationMs)) },
-    { head: (width) => axis(spanMs, width), cell: (span, width) => drawCall(span, spanMs, width, p) },
-    { head: "cost", width: 9, from: 56, cell: ({ costUsd }) => (costUsd ? p.fg(fmtUsd(costUsd)) : "") },
-  ]);
-  return {
-    head: (title: string): string => table.head(title),
-    row: (span: CodemodeSpanSummary): string => table.row(`${mark(p, signOf(span))} ${callName(span, p)}`, span),
-    names: table.names,
-  };
+export function callColumns(look: Look, shown: () => Span): Column<Call>[] {
+  return [
+    { head: "", cell: (call) => signOf(call)[1], paint: (text, call) => look.fg(signOf(call)[0], text) },
+    { head: "calls", min: 14, lines: 2, cell: (call) => (call.span ? `  ${callName(call)}` : callName(call)) },
+    {
+      head: "time",
+      align: "right",
+      cell: ({ run, span }) => fmtMs(span ? span.durationMs : run.wallMs),
+    },
+    {
+      get head() {
+        const { from, to } = shown();
+        return `${from ? fmtMs(from) : "0"} to ${fmtMs(to)}`;
+      },
+      fill: 100,
+      min: 16,
+      rank: 2,
+      cell: (call, width) => timeLine(call, shown(), width),
+      paint: (text, call) =>
+        paintBar(text, look, colorOf(call) === "text" ? "text" : (colorOf(call) as "accent" | "warning")),
+    },
+    {
+      head: "cost",
+      align: "right",
+      rank: 1,
+      cell: ({ run, span }) => {
+        const cost = span ? span.costUsd : run.costUsd;
+        return cost ? fmtUsd(cost) : "";
+      },
+    },
+  ];
 }

@@ -65,6 +65,23 @@ test("Markdown file links open the existing file, with or without a resolver in 
   }
 });
 
+test("the file of a link is looked for once, whoever looks", (t) => {
+  const { render, host } = fixture(t);
+  const looked = [];
+  const theme = { ...host, resolveLink: (href) => (looked.push(href), host.resolveLink(href)) };
+  for (const [source, paths] of [
+    ["[main](src/main.ts:12)", ["src/main.ts:12"]],
+    ["[old](src/gone.ts)", ["src/gone.ts"]],
+    ['<a href="src/main.ts">main</a>', ["src/main.ts"]],
+    ["`src/main.ts`", ["src/main.ts"]],
+    ["[notes](my%20file.md)", ["my%20file.md", "my file.md", "my file.md"]],
+  ]) {
+    looked.length = 0;
+    render(source, { theme });
+    assert.deepEqual(looked, paths, source);
+  }
+});
+
 test("showLinkUrls prints targets next to clickable links, in Markdown and in HTML", (t) => {
   const { render, host, url } = fixture(t);
   const theme = { ...host, showLinkUrls: true };

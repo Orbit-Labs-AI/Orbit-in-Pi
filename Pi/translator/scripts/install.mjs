@@ -29,7 +29,7 @@ import {
 } from "../shared/file-update.mjs";
 
 const SOURCE_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const MINIMUM = { pi: "1.7.0", claude: "2.1.334" };
+const MINIMUM = { pi: "1.8.0", claude: "2.1.334" };
 const HELP = `Usage: ./install.sh [--agent auto|pi|claude|both] [--yes] [--dry-run]
                     [--pi-dir PATH] [--claude-dir PATH]
 Installed from npm, run it as: translator install [options].
@@ -40,7 +40,7 @@ Both agents: choose interactively; --yes selects both, or use --agent explicitly
 --pi-dir      Pi config directory (default: PI_CODING_AGENT_DIR or ~/.pi/agent).
 --claude-dir  Claude config directory (default: CLAUDE_CONFIG_DIR or ~/.claude).
 
-Requires Node >=22.19, Pi >=1.7.0 / Claude Code >=2.1.334 (selected hosts only).
+Requires Node >=22.19, Pi >=1.8.0 / Claude Code >=2.1.334 (selected hosts only).
 Installs local symlinks, never agents/dependencies; no network or credential access.
 Existing settings/config/history are preserved. Conflicting paths are not replaced.
 `;

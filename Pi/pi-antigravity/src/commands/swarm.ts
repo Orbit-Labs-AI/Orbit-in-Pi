@@ -1,6 +1,7 @@
 import { UsageError } from "../kit/command/hub.ts";
 import type { PaneConversation } from "../panes/panes.ts";
 import { VIEWS } from "../panes/views.ts";
+import type { SwarmStatus } from "../swarm/status.ts";
 import { swarmReport, swarmSummary } from "../swarm/text.ts";
 import type { CommandCall } from "./call.ts";
 
@@ -9,30 +10,30 @@ const isId = (text: string): boolean => !text || /^(?:[0-9a-f]{8,}|[\w-]*[\d-][\
 
 const NO_SWARM = "There is no Swarm in this Pi session yet. Start one with /agy swarm <task>.";
 
+const noSwarmIn = ({ id }: PaneConversation): string => `No Swarm found for conversation ${id}.`;
+
 function need(conversation: PaneConversation | undefined): PaneConversation {
   if (!conversation) throw new UsageError(NO_SWARM);
   return conversation;
 }
 
+function statusOf(call: CommandCall, conversation: PaneConversation): SwarmStatus {
+  const status = call.telemetry(conversation).readSwarmStatus(conversation.id);
+  if (!status) throw new UsageError(noSwarmIn(conversation));
+  return call.runtime.swarms.isWorking(conversation, status) ? status : status.atEnd();
+}
+
 async function board(call: CommandCall, conversation: PaneConversation): Promise<void> {
-  const { panes, telemetry } = call.runtime;
-  if (await panes.view(VIEWS.board, conversation, call.ctx)) return;
-  const status = telemetry.for(conversation.accountId).readSwarmStatus(conversation.id);
-  if (!status) throw new UsageError(`No Swarm found for conversation ${conversation.id.slice(0, 8)}.`);
+  if (await call.runtime.panes.view(VIEWS.board, conversation, call.ctx)) return;
+  const status = statusOf(call, conversation);
   call.say(
     `${swarmSummary(status)}\nIn the Rex terminal its board opens beside Pi; /agy swarm web shows it in the browser.`,
   );
 }
 
-function report(call: CommandCall, conversation: PaneConversation): void {
-  const status = call.telemetry(conversation).readSwarmStatus(conversation.id);
-  if (!status) throw new UsageError(`No Swarm found for conversation ${conversation.id.slice(0, 8)}.`);
-  call.say(swarmReport(status));
-}
-
 const ACTIONS: Readonly<Record<string, (call: CommandCall, named: string) => Promise<void> | void>> = {
   board: (call, named) => board(call, need(call.swarm(named))),
-  status: (call, named) => report(call, need(call.swarm(named))),
+  status: (call, named) => call.say(swarmReport(statusOf(call, need(call.swarm(named))))),
   // Without a Swarm it shows the list of all.
   web: async (call, named) => call.say(await call.runtime.panes.page("swarm-web", call.swarm(named), call.ctx)),
 };

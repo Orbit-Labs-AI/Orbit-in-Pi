@@ -1,4 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AGENT_EVENT, AGENT_EVENT_V2, type AgentObservationV2 } from "../kit/metrics/contract.ts";
+import { readObservation } from "../kit/metrics/observation.ts";
 import type { ActiveSession } from "../sessions/active.ts";
 import { basePiSessionId } from "../sessions/ids.ts";
 import type { SwarmStatus } from "../swarm/status.ts";
@@ -6,7 +8,6 @@ import { Timer } from "../system/timer.ts";
 import type { StepTelemetry } from "../telemetry/types.ts";
 import { asNonEmptyString, plainObject } from "../values.ts";
 import { ChildConversations, childModeFor, type ChildReading } from "./children.ts";
-import { PI_METRICS_AGENT_EVENT, PI_METRICS_AGENT_EVENT_V2, type AgentObservationV2 } from "./contract.ts";
 import { stepObservation } from "./observations.ts";
 import { newestByRequest, PendingUsageStore } from "./pending-usage.ts";
 import { SwarmObservations } from "./swarm-observations.ts";
@@ -27,14 +28,17 @@ interface UsageReportOptions {
   readonly maxWaiting?: number;
 }
 
-/** The requests pi-metrics has saved in a session already. */
-function savedRequests(ctx: ExtensionContext): Set<string> {
-  const ids = ctx.sessionManager.getEntries().flatMap((entry) => {
-    const { customType, data } = plainObject(entry) ?? {};
-    const isObservation = customType === PI_METRICS_AGENT_EVENT || customType === PI_METRICS_AGENT_EVENT_V2;
-    return (isObservation && asNonEmptyString(plainObject(data)?.requestId)) || [];
-  });
-  return new Set(ids);
+/** A damaged entry in Pi's journal cannot stand in for a report waiting on disk. */
+function unsavedReports(ctx: ExtensionContext, reports: AgentObservationV2[]): AgentObservationV2[] {
+  const pending = new Map(reports.map((report) => [report.requestId, report]));
+  for (const entry of ctx.sessionManager.getEntries()) {
+    if (entry.type !== "custom" || (entry.customType !== AGENT_EVENT && entry.customType !== AGENT_EVENT_V2)) continue;
+    const id = asNonEmptyString(plainObject(entry.data)?.requestId);
+    if (!id || !pending.has(id)) continue;
+    if (readObservation(entry.data)?.sessionId === pending.get(id)?.sessionId) pending.delete(id);
+    if (!pending.size) break;
+  }
+  return [...pending.values()];
 }
 
 /** pi-metrics takes observations only for the session on the screen; those of another one wait for it, on disk too. */
@@ -93,9 +97,7 @@ export class UsageReports {
     const waited = [...this.#pending.take(piSessionId), ...(this.#waiting.get(piSessionId) ?? [])];
     this.#waiting.delete(piSessionId);
     if (!waited.length) return;
-    const saved = savedRequests(ctx);
-    const unsaved = newestByRequest(waited, this.#max).filter(({ requestId }) => !saved.has(requestId));
-    this.#report(piSessionId, unsaved);
+    this.#report(piSessionId, unsavedReports(ctx, newestByRequest(waited, this.#max)));
   }
 
   /** Looks at every watched conversation now: a run without a terminal ends before the next look. */

@@ -1,4 +1,4 @@
-import type { QuotaBucket, QuotaGroup, QuotaReport } from "../contract/quota-report.ts";
+import type { QuotaBucket, QuotaGroup, QuotaReport } from "../kit/metrics/contract.ts";
 
 interface TrackedBucket {
   last: QuotaBucket;

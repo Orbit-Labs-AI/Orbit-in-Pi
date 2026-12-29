@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
-import { isAlive } from "../../src/protocol.mjs";
+import { endMark, isAlive } from "../../src/protocol.mjs";
 import { exitedPi, fakeTasks, metaOf, plant, TASK_A } from "../support/tasks.mjs";
 
 const ended = (registry) => {
@@ -14,6 +14,22 @@ const ended = (registry) => {
   registry.on("ended", ({ taskId }) => tasks.push(taskId));
   return tasks;
 };
+
+test("a pane can reattach to a surviving terminal only for this session and after its old Pi exited", async (t) => {
+  const { registry, project, server } = fakeTasks(t, { sessionId: "same" });
+  const old = exitedPi("before");
+  plant(project, old, TASK_A, { meta: { piSessionId: "same" } });
+  server.sessions.add(metaOf(TASK_A, old).sessionName);
+  const task = await registry.forPane(TASK_A);
+  assert.equal(task.taskId, TASK_A);
+  assert.equal(server.calls.start, 0, "the command is never run again");
+  const other = fakeTasks(t, { project, server, sessionId: "different" });
+  assert.equal(await other.registry.forPane(TASK_A), undefined);
+  const live = fakeTasks(t, { project, server, sessionId: "same" });
+  const started = await live.start();
+  assert.equal(await registry.forPane(started.taskId), undefined);
+  await live.end(started);
+});
 
 test("a start tells the running task, with a name that fits one line", async (t) => {
   const { registry, start } = fakeTasks(t);
@@ -24,6 +40,9 @@ test("a start tells the running task, with a name that fits one line", async (t)
   assert.deepEqual([started, task.status], [[task], "running"]);
   assert.ok(task.attachCommand);
   assert.equal((await start({ name: " unit\n  tests " })).name, "unit tests");
+  const long = await start({ command: `${"x".repeat(79)}🧑‍💻 -server` });
+  assert.ok(long.name.isWellFormed());
+  assert.ok(long.name.endsWith("-server"));
   await assert.rejects(start({ command: "  " }), /must not be empty/);
 });
 
@@ -57,11 +76,23 @@ test("an end is told once, and the registry looks after tasks only while some ru
   assert.equal(registry.active, true);
   await end(second, { status: "failed", exitCode: 3 });
   await until(() => !registry.active, "nothing left to look after");
-  const asked = server.calls.exists;
+  const asked = server.calls.leader;
   await delay(80);
-  assert.deepEqual([told, server.calls.exists], [[first.taskId, second.taskId], asked]);
+  assert.deepEqual([told, server.calls.leader], [[first.taskId, second.taskId], asked]);
   const { status, exitCode, attachCommand } = await registry.get(second.taskId);
   assert.deepEqual([status, exitCode, attachCommand], ["failed", 3, undefined]);
+});
+
+test("an end is told once the last output is in the log, also when a signal ended the command", async (t) => {
+  const { registry, start, store } = fakeTasks(t);
+  const told = ended(registry);
+  const { taskId, startedAt, logPath } = await start();
+  rmSync(endMark(logPath));
+  store.own(taskId).finish({ status: "failed", exitCode: null, signal: "SIGSEGV", startedAt });
+  await delay(80);
+  assert.deepEqual(told, []);
+  writeFileSync(endMark(logPath), "");
+  await until(() => told.length, "the end");
 });
 
 test("a reloaded registry takes over the running tasks of its Pi process", async (t) => {
@@ -101,7 +132,10 @@ test("a running task costs no tmux process: its runner's pid answers, and tmux o
   server.runner = runner.pid;
   const task = await start();
   await delay(60);
-  assert.deepEqual([(await registry.get(task.taskId)).status, server.calls.exists], ["running", 0]);
+  assert.deepEqual(
+    [(await registry.get(task.taskId)).status, server.calls.exists, server.calls.leader],
+    ["running", 0, 0],
+  );
   server.sessions.clear();
   runner.kill("SIGKILL");
   await until(() => !registry.active, "the killed runner is noticed");
@@ -128,11 +162,11 @@ test("what outlives a killed runner ends too, also when tmux was last asked abou
 test("looks at the tasks never overlap when tmux answers slowly", async (t) => {
   const { server, start } = fakeTasks(t, { everyMs: 5 });
   let [now, most] = [0, 0];
-  server.terminals.exists = async () => {
+  server.terminals.leader = async () => {
     most = Math.max(most, ++now);
     await delay(30);
     now -= 1;
-    return true;
+    return 99_999_991;
   };
   await start();
   most = 0;
@@ -143,8 +177,8 @@ test("looks at the tasks never overlap when tmux answers slowly", async (t) => {
 test("a tmux that does not answer says nothing about a task: it runs on", async (t) => {
   const { registry, server, start, store } = fakeTasks(t);
   const task = await start();
-  server.terminals.exists = async () => {
-    throw new Error("tmux has-session failed: spawn tmux EAGAIN");
+  server.terminals.leader = async () => {
+    throw new Error("tmux list-panes failed: spawn tmux EAGAIN");
   };
   assert.equal((await registry.get(task.taskId)).status, "running");
   assert.equal(store.own(task.taskId).ended, false);
@@ -180,7 +214,8 @@ test("a stop that fails leaves the task running and says so", async (t) => {
 });
 
 test("stopping everything passes over tasks that ended, also one whose record is damaged", async (t) => {
-  const { registry, server, start, end, store } = fakeTasks(t);
+  // No look at the tasks in between: it would find this one's process gone before anybody asked it to stop.
+  const { registry, server, start, end, store } = fakeTasks(t, { everyMs: 60_000 });
   const [ended, running] = [await start(), await start()];
   await end(ended);
   writeFileSync(join(store.own(ended.taskId).folder, "meta.json"), "{ truncated");
@@ -258,6 +293,8 @@ test("a damaged result or record, or a folder that went with its project, ends t
   const [torn, nameless, lost] = [await start(), await start(), await start()];
   const damage = ({ taskId }, file) => writeFileSync(join(store.own(taskId).folder, file), "{ truncated");
   const counts = [];
+  const removed = [];
+  registry.on("removed", (ids) => removed.push(...ids));
   registry.on("changed", () => counts.push(registry.liveCount()));
   damage(torn, "result.json");
   await until(() => registry.liveCount() === 2, "the damaged result");
@@ -267,6 +304,7 @@ test("a damaged result or record, or a folder that went with its project, ends t
   rmSync(store.own(lost.taskId).folder, { recursive: true });
   await until(() => !registry.active, "the lost folder");
   assert.deepEqual(counts, [2, 1, 0]);
+  assert.deepEqual(removed, [torn.taskId, nameless.taskId, lost.taskId], "no unopenable task stays in the row");
   await assert.rejects(registry.get(lost.taskId), /Task not found/);
 });
 

@@ -203,7 +203,7 @@ test("the conversations a turn started are named with their role once AGY has th
   assert.deepEqual(started(), []);
   data.write(
     "root",
-    { ...subagent("child-a", { role: "Reviewer" }), idx: 1 },
+    { ...subagent("child-a", { role: "Reviewer", prompt: 'Check {"conversationId": "example"}.' }), idx: 1 },
     subagent("child-b"),
     subagent("no-child", { role: "Reader", tool: "read_file" }),
   );

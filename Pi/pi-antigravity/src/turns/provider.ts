@@ -7,20 +7,25 @@ import type {
   TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { SteerDeliveryResult, TurnHandle } from "../acp/turn-types.ts";
+import { offerText, parsePromptCommand } from "../agy/commands.ts";
+import { fitsUpdate } from "../bridge/results.ts";
 import type { BridgeTools } from "../bridge/types.ts";
 import { fitMessage } from "../history/limits.ts";
-import { extractToolResults, steeredInputs, type ToolOutcome, type Transcript } from "../history/messages.ts";
+import { extractToolResults, steeredInputs, withLostSteers, type Transcript } from "../history/messages.ts";
 import { promptBlocks } from "../history/prompt-blocks.ts";
+import { promptChanges } from "../history/system-prompt.ts";
 import { errorMessage } from "../kit/text.ts";
 import type { ModelCatalog } from "../models/catalog.ts";
+import { CommandNotOfferedError } from "../pool/errors.ts";
 import type { AsideRequest, BoundSession, TurnRequest } from "../pool/types.ts";
 import type { ActiveSession } from "../sessions/active.ts";
-import { bindConversation, swarmStarted } from "../sessions/binding.ts";
+import { bindConversation, currentConversation, swarmStarted } from "../sessions/binding.ts";
 import { oneOffKey, sessionIdOr } from "../sessions/ids.ts";
 import type { SessionStore } from "../sessions/store.ts";
 import type { SettingsReader } from "../settings.ts";
 import type { TelemetryReaders } from "../telemetry/readers.ts";
 import type { StepTelemetry } from "../telemetry/types.ts";
+import { sliceUtf8Prefix } from "../text/utf8.ts";
 import { plainObject } from "../values.ts";
 import { UsageLedger, type LedgerWaits } from "./ledger.ts";
 import { TurnPlanner, type TurnPlan } from "./planner.ts";
@@ -29,6 +34,7 @@ import { Reply } from "./reply.ts";
 import { PiRequest } from "./request.ts";
 import { RunningTurn } from "./running-turn.ts";
 import { TurnSession } from "./session.ts";
+import { currentBinding, Synced } from "./sync.ts";
 import type { TurnBridge, TurnListener, TurnPool, TurnUsage } from "./types.ts";
 
 interface ProviderOptions {
@@ -45,6 +51,9 @@ interface ProviderOptions {
   readonly waits?: LedgerWaits;
   readonly silenceMs?: RelayServices["silenceMs"];
 }
+
+/** So much of a steer tells it apart; AGY gets a very long one shortened behind its beginning. */
+const STEER_BYTES = 1_000;
 
 /** What the work gives, or undefined as soon as the signal aborts; the work itself goes on. */
 async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T | undefined> {
@@ -67,7 +76,15 @@ export class AntigravityProvider {
   readonly #planner: TurnPlanner;
   readonly #ledger: UsageLedger;
   readonly #relay: RelayServices;
-  readonly #running = new WeakMap<TurnHandle, RunningTurn>();
+  readonly #running = new WeakMap<
+    TurnHandle,
+    {
+      turn: RunningTurn;
+      model: string;
+      effort: TurnRequest["effort"];
+      applied: string | undefined;
+    }
+  >();
   readonly #oneOffs = new Map<string, TurnSession>();
   #oneOffCount = 0;
 
@@ -169,41 +186,45 @@ export class AntigravityProvider {
     return session;
   }
 
-  /** Brings the results of Pi's tools to the turn that waits for them, unless the user switched to another account. */
-  #goOn({ messages, session }: PiRequest): RunningTurn | undefined {
+  /** Only the same account, model and thinking level can go on with a parked tool call. */
+  #goOn(request: PiRequest): RunningTurn | undefined {
+    const { messages, session, reply } = request;
     const { pool, bridge } = this.#options;
     const handle = pool.activeTurn(session.id);
-    const turn = handle && this.#running.get(handle);
-    if (!turn || turn.session.accountId !== session.accountId) return undefined;
+    const active = handle && this.#running.get(handle);
+    if (!active || active.turn.session.accountId !== session.accountId) return undefined;
     const results = extractToolResults(messages, bridge.pendingCallIds(session.id));
-    if (!results.length) return undefined;
-    turn.hasArrived = this.#ledger.arrival(session, handle.sessionId, { kind: "toolResults", count: results.length });
-    this.#resolve(results, messages);
-    return turn;
-  }
-
-  /** What the user said while the tools ran goes with the last result. */
-  #resolve(results: readonly ToolOutcome[], messages: Transcript): void {
+    const last = results.at(-1);
+    if (!last) return undefined;
+    const { model, effort } = this.#planner.modelFor(request);
+    const { turn } = active;
     const said = steeredInputs(messages);
+    if (said.some(({ text }) => parsePromptCommand(text))) return undefined;
     const steer = {
+      changes:
+        handle.profile === "strict" ? promptChanges(messages, session.binding?.lastSyncedCount ?? messages.length) : "",
       text: said
         .map(({ text }) => text)
         .filter(Boolean)
         .join("\n\n"),
       images: said.flatMap(({ images }) => images),
     };
-    for (const { toolCallId, content, isError } of results)
-      this.#options.bridge.resolveToolResult(
-        toolCallId,
-        { content, isError },
-        toolCallId === results.at(-1)?.toolCallId ? steer : undefined,
-      );
+    if (model !== active.model || effort !== active.effort || !fitsUpdate(last.content, steer)) {
+      request.continuingTools = true;
+      return undefined;
+    }
+    if (active.applied) reply.thinksAt(active.applied);
+    turn.hasArrived = this.#ledger.arrival(session, handle.sessionId, { kind: "toolResults", count: results.length });
+    for (const result of results)
+      bridge.resolveToolResult(result.toolCallId, result, result === last ? steer : undefined);
+    return turn;
   }
 
   async #begin(request: PiRequest, tools: BridgeTools): Promise<RunningTurn | undefined> {
     const { session, reply } = request;
     // One that an abort left behind, or that runs on the account the user has just switched away from.
     await this.callOff(session.id, "Superseded by new turn");
+    request.messages = this.#withLostSteers(request);
     const plan = this.#planner.plan(request, tools);
     if (!plan) {
       reply.fail("error", "No user message to send to Antigravity.");
@@ -213,9 +234,23 @@ export class AntigravityProvider {
     try {
       return await this.#start(request, plan);
     } catch (error) {
-      await request.fail(errorMessage(error), "Antigravity failed to start turn: ");
+      if (error instanceof CommandNotOfferedError) {
+        this.#notice(session, offerText(error.offered));
+        reply.fail("error", error.message);
+      } else await request.fail(errorMessage(error), "Antigravity failed to start turn: ");
       return undefined;
     }
+  }
+
+  /** A steer counts as told once it is sent. AGY's record says whether it took one before it ended or failed. */
+  #withLostSteers({ messages, session }: PiRequest): Transcript {
+    const binding = currentBinding(session, messages);
+    const conversation = currentConversation(binding);
+    if (!conversation) return messages;
+    const telemetry = this.#options.telemetry.for(session.accountId);
+    return withLostSteers(messages, new Synced(messages, binding).count, (text) => {
+      return telemetry.hasPrompt(conversation.id, sliceUtf8Prefix(text, STEER_BYTES)) === false;
+    });
   }
 
   async #start(request: PiRequest, plan: TurnPlan): Promise<RunningTurn | undefined> {
@@ -240,8 +275,9 @@ export class AntigravityProvider {
       reply.abort();
       return undefined;
     }
-    const turn = new RunningTurn(handle, session, hasArrived);
-    this.#running.set(handle, turn);
+    const turn = new RunningTurn(handle, session, hasArrived, plan.sessionOnly);
+    const { model, effort } = plan.request;
+    this.#running.set(handle, { turn, model, effort, applied: reply.message.providerThinkingLevel });
     bridge.bindTurn(session.id, handle);
     if (session.isOneOff) void handle.outcome.then(() => this.#forget(session, handle));
     await request.respond(200);

@@ -36,6 +36,12 @@ interface Above {
   readonly privateMember: boolean;
 }
 
+function publicEndpoint(name: string, value: unknown): boolean {
+  if (typeof value !== "string" || !/^token_?(?:endpoint|url|uri)$/i.test(name)) return false;
+  const url = URL.parse(value);
+  return !!url && /^https?:$/.test(url.protocol) && !url.username && !url.password && !url.search && !url.hash;
+}
+
 function walk(value: unknown, keep: Keep, above: Above, depth = 0): void {
   if (depth > MAX_DEPTH) return;
   if (typeof value === "string") {
@@ -45,6 +51,7 @@ function walk(value: unknown, keep: Keep, above: Above, depth = 0): void {
   } else if (isRecord(value)) {
     const webKey = typeof value.kty === "string";
     for (const [name, child] of Object.entries(value)) {
+      if (!above.mentioned && publicEndpoint(name, child)) continue;
       const known = NAMES.has(name.toLowerCase());
       if (typeof child === "string" && (known || NAME_ENDS.test(name))) keep(child);
       const mentioned = above.mentioned || known || NAME_MENTIONS.test(name);

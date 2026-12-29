@@ -1,9 +1,13 @@
 import type { AcpPlanEntry } from "../acp/types.ts";
-import type { AgyEvent, SwarmEvent } from "../entries.ts";
-import { countMembers } from "../swarm/status.ts";
+import type { AgyEvent } from "../entries.ts";
+import { firstLine, joined } from "../text/lines.ts";
 import { blockCard } from "./block-card.ts";
+import { indented, marked, type Part } from "./card.ts";
+import { callsCard, messageCard } from "./message-card.ts";
+import { handed } from "./speakers.ts";
+import { swarmCard } from "./swarm-card.ts";
 import { toolCard } from "./tool-card.ts";
-import { firstLine, joined, type View } from "./view.ts";
+import type { View } from "./view.ts";
 
 export function planProgress(entries: readonly AcpPlanEntry[], maxStep: number): { done: string; step: string } {
   const completed = entries.filter(({ status }) => status === "completed").length;
@@ -14,64 +18,50 @@ export function planProgress(entries: readonly AcpPlanEntry[], maxStep: number):
   };
 }
 
-function planEntry({ status, content, priority }: AcpPlanEntry, view: View): string {
+function planEntry({ status, content, priority }: AcpPlanEntry, view: View): Part {
   const box = {
-    completed: () => view.paint("success", "[✓]"),
-    in_progress: () => view.paint("accent", "[▶]"),
+    completed: () => view.paint("success", "✓"),
+    in_progress: () => view.paint("accent", "▶"),
   }[status ?? ""];
-  return `  ${joined(box?.() ?? view.muted("[ ]"), content, priority && view.dim(`(${priority})`))}`;
-}
-
-type Member = NonNullable<SwarmEvent["swarmMembers"]>[number];
-
-function memberLine({ name, role, phase = "", killed, model }: Member, view: View): string {
-  const state = killed ? "killed" : phase.trim().toLowerCase();
-  const color = { killed: "dim", working: "accent", running: "accent", waiting: "success" } as const;
-  const painted = view.paint(Object.hasOwn(color, state) ? color[state as keyof typeof color] : "muted", state);
-  return `  ${joined(name, view.dim(`[${role}]`), painted, model && view.dim(`(${model})`))}`;
+  return indented(marked(box?.() ?? view.muted("○"), joined(content, priority && view.dim(`(${priority})`))));
 }
 
 type CardsByKind = {
-  readonly [K in AgyEvent["kind"]]: (event: Extract<AgyEvent, { kind: K }>, view: View) => string[];
+  readonly [K in AgyEvent["kind"]]: (event: Extract<AgyEvent, { kind: K }>, view: View) => readonly Part[];
 };
 
 const CARDS: CardsByKind = {
   tool_call: toolCard,
-  content_block: ({ block }, view) => blockCard(block, view),
-  plan: ({ planEntries: entries = [], planText = "" }, view) => {
+  tool_calls: callsCard,
+  agent_message: messageCard,
+  swarm_activity: swarmCard,
+  content_block: blockCard,
+  plan: (event, view) => {
+    const { planEntries: entries = [], planText = "" } = event;
     const { done, step } = planProgress(entries, 80);
     const about = entries.length ? `${done} completed${step}` : (firstLine(planText, 120) ?? "updated");
     return [
-      `📋 ${view.title("Plan")} ${view.muted(about)}`,
+      handed(event, view, view.title("plan"), view.muted(about)),
       ...view.details(
         () => entries.map((entry) => planEntry(entry, view)),
-        // A plan is there to be read, so it is shown whole.
-        () => (!entries.length && planText ? view.block(planText, "toolOutput", Number.POSITIVE_INFINITY) : []),
+        () => (!entries.length && planText ? [indented(view.words(planText))] : []),
       ),
     ];
   },
-  mode_change: ({ mode = "unknown" }, view) => [`⚙ ${view.title("AGY mode")} ${view.paint("accent", `→ ${mode}`)}`],
-  // Written by releases up to 0.0.20; one without members said nothing.
-  swarm_activity: ({ swarmMembers: members = [], swarmTitle }, view) => {
-    if (!members.length) return [];
-    const { working, waiting, killed } = countMembers(members);
-    const about = `${working} working · ${waiting} waiting${killed ? ` · ${killed} killed` : ""}`;
-    return [
-      `🐝 ${view.title(swarmTitle || "Swarm")} ${view.muted(about)}`,
-      ...view.details(() => members.map((member) => memberLine(member, view))),
-    ];
-  },
-  unknown_update: ({ name, raw }, view) => [
-    `◇ ${view.title(`AGY update: ${name || "unknown"}`)}`,
-    ...view.details(() => (raw === undefined ? [] : view.json(raw, "dim"))),
+  mode_change: (event, view) => [
+    handed(event, view, view.title("mode"), view.paint("accent", event.mode ?? "unknown")),
   ],
-  notice: ({ text = "" }, view) => [`${view.paint("error", "⚠")} ${view.muted(text)}`],
+  unknown_update: (event, view) => [
+    handed(event, view, view.title(`update "${event.name || "unknown"}"`)),
+    ...view.details(() => (event.raw === undefined ? [] : view.json(event.raw, "dim").map((line) => indented(line)))),
+  ],
+  notice: ({ text = "" }, view) => [marked(view.paint("warning", "!"), view.muted(text))],
 };
 
-export function cardLines(event: AgyEvent | undefined, view: View): string[] {
+export function cardParts(event: AgyEvent | undefined, view: View): readonly Part[] {
   const card = event && Object.hasOwn(CARDS, event.kind) ? CARDS[event.kind] : undefined;
   // SAFETY: the card was looked up by the event's own kind.
   return card
-    ? (card as (event: AgyEvent, view: View) => string[])(event as AgyEvent, view)
+    ? (card as (event: AgyEvent, view: View) => readonly Part[])(event as AgyEvent, view)
     : [view.dim("◇ Antigravity event")];
 }

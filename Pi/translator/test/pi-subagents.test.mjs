@@ -7,6 +7,8 @@ import { createTranslationCard } from "../pi/card.mjs";
 import { createOutputHandler } from "../pi/output.mjs";
 import { createSubagentHandler, subagentAnswers, subagentTasks, SUBAGENT_INPUT_ENTRY_TYPE } from "../pi/subagents.mjs";
 import { DEFAULTS, LANGUAGE_INSTRUCTION } from "../shared/core.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
+import { EXAMPLE_PARAMETERS, exampleTools } from "./fixtures/pi-example.mjs";
 
 const answer = (text = "Public child answer.", extra = {}) => ({
   role: "assistant",
@@ -91,17 +93,38 @@ function fixture(overrides = {}) {
     context.systemPrompt.includes("response translator")
       ? "公开子任务回答译文。"
       : textOf(context).replaceAll("请检查", "Please check").replaceAll("代码。", "the code.");
-  const pi = { appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }) };
+  const pi = {
+    getAllTools: exampleTools,
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+  };
   const controls = {
     getConfig: () => {
       f.getConfigCalls++;
       return f.config;
     },
   };
-  const output = createOutputHandler(pi, controls),
-    handler = createSubagentHandler(pi, output, controls);
+  const shared = { ...controls, calls: modelCalls(pi) };
+  const output = createOutputHandler(pi, shared),
+    handler = createSubagentHandler(pi, output, shared);
   return Object.assign(f, { ctx, pi, handler, output, requests, entries, notices, statuses });
 }
+
+test("tools with the same task names but a different schema keep both task and report out of Translator", async () => {
+  for (const shape of ["missing option", "different item", "different type"]) {
+    const f = fixture();
+    const parameters = structuredClone(EXAMPLE_PARAMETERS);
+    if (shape === "missing option") delete parameters.properties.confirmProjectAgents;
+    if (shape === "different item") parameters.properties.tasks.items.properties.model = { type: "string" };
+    if (shape === "different type") parameters.properties.chain = { type: "string" };
+    f.pi.getAllTools = () => [{ name: "subagent", parameters }];
+    const task = call();
+    await f.handler.toolCall(task, f.ctx);
+    await f.handler.toolEnd(toolEnd(), f.ctx);
+    assert.deepEqual(task, call(), shape);
+    assert.equal(f.requests.length, 0, shape);
+    assert.deepEqual(f.entries, [], shape);
+  }
+});
 
 for (const mode of ["single", "parallel", "chain"])
   test(`subagent ${mode}: translates every task atomically, preserving all routing fields`, async () => {
@@ -315,7 +338,7 @@ for (const cancelled of [false, true])
     }
   });
 
-test("literal-only tasks and unrelated tools skip before config; unsupported custom subagent shapes are explicit", async () => {
+test("literal-only tasks, unrelated tools and calls the tool itself refuses skip before config", async () => {
   const f = fixture();
   for (const event of [
     call({ tasks: [{ agent: "a", task: "报告.md" }] }),
@@ -323,24 +346,21 @@ test("literal-only tasks and unrelated tools skip before config; unsupported cus
   ]) {
     assert.equal(await f.handler.toolCall(event, f.ctx), undefined);
   }
-  assert.equal(f.getConfigCalls, 0);
   for (const input of [
     { prompt: "请检查" },
     { agent: "a", task: "请检查", async: true },
     { tasks: [] },
     { agent: "a", task: "请检查", chain: [{ agent: "b", task: "请检查" }] },
     { tasks: [{ agent: "a", task: 42 }] },
+    { tasks: Array(2) },
+    { tasks: Array.from({ length: 9 }, () => ({ agent: "a", task: "请检查" })) },
   ]) {
     assert.equal(subagentTasks(input), undefined);
-    assert.equal((await f.handler.toolCall(call(input), f.ctx)).block, true);
+    assert.equal(await f.handler.toolCall(freeze(call(input)), f.ctx), undefined);
   }
+  assert.equal(f.getConfigCalls, 0);
   f.config.enabled = false;
-  assert.equal(
-    await f.handler.toolCall(call({ prompt: "请检查" }), f.ctx),
-    undefined,
-    "Explicit Input off permits the original tool",
-  );
-  assert.equal(await f.handler.toolCall(call(), f.ctx), undefined);
+  assert.equal(await f.handler.toolCall(call(), f.ctx), undefined, "Input off permits the original task");
   assert.equal(f.requests.length, 0);
 });
 
@@ -555,7 +575,7 @@ for (const mode of ["tui", "rpc", "json", "print"])
 test("a subagent output translation failure keeps original results and permits the next successful sibling", async () => {
   const f = fixture();
   f.translate = async () => {
-    if (f.requests.length <= 2) throw new Error("offline");
+    if (f.requests.length === 1) throw new Error("offline");
     return "第二个回答。";
   };
   const event = freeze(toolEnd("parallel", [result("a"), result("b")]));
@@ -564,7 +584,7 @@ test("a subagent output translation failure keeps original results and permits t
     f.entries.map((entry) => entry.data.status),
     ["failed", "translated"],
   );
-  assert.equal(f.requests.length, 3, "One failed retry for the first child, then one successful sibling request");
+  assert.equal(f.requests.length, 2);
   assert.equal(event.result.content[0].text, "ORIGINAL MODEL-VISIBLE RESULT");
 });
 

@@ -13,7 +13,7 @@
  * @property {(steps: number) => void} zoom steps in or out, or back to the best fit with 0
  * @property {(page: number) => void} goTo
  * @property {() => Promise<string>} text the beginning of the document, for a model that sees no pictures
- * @property {() => string | undefined} [selection] what the user selected, where the text of the page is not it
+ * @property {() => { text: string, place: string, anchor: string } | undefined} [chosen] the cells the user selected
  * @property {(text: string, back: boolean) => void} find the next match; an empty text ends the search
  */
 
@@ -33,7 +33,10 @@ function pageParts(view) {
   }));
 }
 
-/** The bar above a document: where one is, how large it is, and what one looks for. */
+/**
+ * The bar above a document: where one is, how large it is, and what one looks for. It is one row at every width: what has
+ * no room goes into a menu, and the field for the search becomes a button.
+ */
 export class Toolbar {
   /** @type {View | undefined} */
   #view;
@@ -43,22 +46,31 @@ export class Toolbar {
   #list;
   #at;
   #of;
+  #zoom;
   #scale;
   #note;
+  #more;
+  #menu;
   #query;
   #found;
+  /** The list that is open: the contents or the menu. */
+  #shown;
   #open = false;
+  /** What decides how much room the bar needs. */
+  #fitted = "";
 
   #focus;
   #source;
+  #isNeeded = false;
   constructor(bar, focus) {
     this.#focus = focus;
     this.#bar = bar;
     this.#parts = this.#button(bar, "☰", "Contents", () => this.contents());
     this.#parts.hidden = true;
     this.#list = make(document.body, "nav", { className: "index", ariaLabel: "Contents", hidden: true });
+    this.#menu = make(document.body, "nav", { className: "index menu", ariaLabel: "More", hidden: true });
     document.addEventListener("pointerdown", ({ target }) => {
-      if (target !== this.#parts && !this.#list.contains(target)) this.#showList(false);
+      if (target !== this.#parts && target !== this.#more && !this.#shown?.contains(target)) this.#show();
     });
     this.#pages = make(bar, "div", { className: "group", hidden: true });
     this.#button(this.#pages, "‹", "Previous page", () => this.#turn(-1));
@@ -73,15 +85,18 @@ export class Toolbar {
       const value = this.#at.value.trim().toUpperCase();
       if (this.#view.cell && /^[A-Z]{1,3}[1-9]\d{0,6}$/.test(value)) this.#view.cell(value);
       else if (/^\d+$/.test(value) && this.#view.place) this.#go(Number(value));
+      if (this.#shown === this.#menu) this.dismiss();
       this.update();
     });
-    const zoom = make(bar, "div", { className: "group" });
+    const zoom = (this.#zoom = make(bar, "div", { className: "group" }));
     this.#button(zoom, "−", "Smaller", () => this.#view?.zoom(-1));
     this.#scale = this.#button(zoom, "", "Reset zoom", () => this.#view?.zoom(0));
     this.#scale.className = "scale";
     this.#button(zoom, "+", "Larger", () => this.#view?.zoom(1));
     this.#note = make(bar, "span", { className: "note", hidden: true });
     this.#button(bar, "Find", "Find", () => this.startFind()).className = "toggle";
+    this.#more = this.#button(bar, "⋯", "More (m)", () => this.more());
+    this.#more.hidden = true;
     const find = make(bar, "form", { className: "group find" });
     this.#query = make(find, "input", { type: "search", placeholder: "Find", ariaLabel: "Find" });
     this.#found = make(find, "output");
@@ -97,25 +112,40 @@ export class Toolbar {
     this.#query.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.isComposing) this.#find(event.shiftKey);
     });
+    new ResizeObserver(() => this.#fit()).observe(bar);
   }
 
-  source(run) {
-    this.#source = this.#button(this.#bar, "Source", "Show source (v)", async () => {
+  /**
+   * A button between two ways to see the document. `run` changes from one to the other, and the button names the other.
+   * One that is `needed` stays in the bar longer than the pages and the zoom. Gives what does the same by itself.
+   */
+  source(run, [first, second], needed) {
+    const name = (label) =>
+      Object.assign(this.#source, { textContent: label, title: `Show the ${label.toLowerCase()} (v)` });
+    this.#isNeeded = needed;
+    const change = async (byUser) => {
       this.#source.disabled = true;
+      this.#show();
       try {
-        await run();
-        const raw = this.#source.textContent === "Source";
-        this.#source.textContent = raw ? "Preview" : "Source";
-        this.#source.title = raw ? "Show preview (v)" : "Show source (v)";
+        await run(byUser);
+        name(this.#source.textContent === first ? second : first);
       } catch (error) {
         this.#note.hidden = false;
         this.#note.textContent = error.message;
         console.error(error);
       } finally {
         this.#source.disabled = false;
+        this.#fit();
       }
-    });
+    };
+    this.#source = this.#button(this.#bar, "", "", () => change(true));
+    name(first);
     this.#source.className = "switch-source";
+    return change;
+  }
+
+  get busy() {
+    return this.#open || this.#source?.disabled;
   }
 
   toggleSource() {
@@ -132,7 +162,7 @@ export class Toolbar {
     this.#at.inputMode = view.cell ? "text" : "numeric";
     this.#at.placeholder = view.cell ? "A1" : "";
     this.#of.hidden = !!view.cell;
-    this.#showList(false);
+    this.#show();
     for (const button of this.#pages.querySelectorAll("button")) button.hidden = !!view.cell;
     this.update();
   }
@@ -140,32 +170,40 @@ export class Toolbar {
   contents() {
     if (this.#parts.hidden) return;
     const list = this.#list;
-    if (!list.hidden) return this.#showList(false);
+    if (!list.hidden) return this.#show();
     list.replaceChildren();
     const parts = this.#view.parts?.() ?? pageParts(this.#view);
     for (const { title, go } of parts)
       this.#button(list, title, title, () => {
-        this.#showList(false);
+        this.#show();
         go();
       });
-    this.#showList(true);
+    this.#show(list);
     list.firstChild?.focus();
   }
 
+  more() {
+    if (this.#more.hidden) return;
+    this.#show(this.#shown === this.#menu ? undefined : this.#menu);
+    if (this.#shown) this.#menu.querySelector("button")?.focus();
+  }
+
   jump() {
-    if (!this.#pages.hidden) this.#at.focus();
+    if (this.#pages.hidden) return;
+    this.#show(this.#menu.contains(this.#at) ? this.#menu : undefined);
+    this.#at.focus();
   }
 
   dismiss() {
-    if (!this.#list.hidden) {
-      this.#showList(false);
+    if (this.#shown) {
+      this.#show();
       if ("finding" in this.#bar.dataset) return this.#query.focus();
     } else if ("finding" in this.#bar.dataset) this.#endFind();
     this.#focus();
   }
 
   startFind() {
-    this.#showList(false);
+    this.#show();
     this.#bar.dataset.finding = "";
     this.#query.focus();
     this.#query.select();
@@ -188,6 +226,37 @@ export class Toolbar {
     if (note) Object.assign(this.#note, { textContent: note.text, title: note.title });
     setText(this.#found, matches ? `${matches.at}/${matches.of}` : "");
     this.#query.ariaInvalid = String(matches?.of === 0);
+    const needs = [this.#pages.hidden, this.#parts.hidden, this.#of.textContent.length, note?.text].join();
+    if (needs !== this.#fitted) this.#fit();
+    this.#fitted = needs;
+  }
+
+  /** Moves into the menu what has no room, what is needed least first, and back when there is some again. */
+  #fit() {
+    const [bar, menu] = [this.#bar, this.#menu];
+    if (!bar.clientWidth) return;
+    const isTight = () => bar.scrollWidth > bar.clientWidth;
+    if ("finding" in bar.dataset) {
+      if (isTight()) bar.dataset.narrow = "";
+      return;
+    }
+    const last = this.#isNeeded ? [this.#zoom, this.#pages, this.#source] : [this.#source, this.#zoom];
+    const parts = [this.#note, ...last].filter((part) => part && !part.hidden);
+    const focused = document.activeElement;
+    for (const part of [this.#pages, this.#zoom, this.#note, this.#source])
+      if (part && part.parentElement !== bar) bar.insertBefore(part, bar.querySelector(".toggle"));
+    delete bar.dataset.narrow;
+    delete bar.dataset.tight;
+    this.#more.hidden = true;
+    if (isTight()) bar.dataset.narrow = "";
+    for (const part of parts) {
+      if (!isTight()) break;
+      this.#more.hidden = false;
+      menu.prepend(part);
+    }
+    if (isTight()) bar.dataset.tight = "";
+    if (this.#more.hidden && this.#shown === menu) this.#show();
+    if (focused !== document.activeElement && focused?.isConnected) focused.focus();
   }
 
   #button(parent, label, title, run) {
@@ -209,14 +278,17 @@ export class Toolbar {
     this.#view?.find(this.#query.value, back);
   }
 
-  #showList(visible) {
-    if (this.#list.hidden === !visible) return;
-    this.#list.hidden = !visible;
+  /** Opens a list in place of the one that is open, or closes that. */
+  #show(list) {
+    if (this.#shown === list) return;
+    if (this.#shown) this.#shown.hidden = true;
+    this.#shown = list;
+    if (list) list.hidden = false;
     this.#notify();
   }
 
   #notify() {
-    const open = !this.#list.hidden || "finding" in this.#bar.dataset;
+    const open = !!this.#shown || "finding" in this.#bar.dataset;
     if (this.#open === open) return;
     this.#open = open;
     dispatchEvent(new CustomEvent("pi:toolbar", { detail: open }));
@@ -225,6 +297,7 @@ export class Toolbar {
   #endFind() {
     delete this.#bar.dataset.finding;
     this.#notify();
+    this.#fit();
     this.#query.value = "";
     this.#find(false);
   }

@@ -48,9 +48,9 @@ export async function openAccounts(t, { channels = [], labels = {}, auth = {}, .
 export async function mirrorOf(t, base, { id = `${base.id}-api-2`, auth = "api_key", siblings = [id] } = {}) {
   const channel = { id, base: base.id, auth, account: "Second" };
   const alias = new Alias(id, base.id, () => siblings);
-  const catalog = await new Catalogs(tempDir(t), () => siblings).open(base, alias);
+  const catalog = new Catalogs(tempDir(t), () => siblings).open(base, alias);
   const signedIn = [];
-  const parts = { channel, name: "Second", rank: 0, alias, catalog, signedIn: () => void signedIn.push(id) };
+  const parts = { channel, name: "Second", rank: 0, alias, catalog, signIn: () => () => void signedIn.push(id) };
   return { provider: mirrorProvider(base, parts), signedIn };
 }
 

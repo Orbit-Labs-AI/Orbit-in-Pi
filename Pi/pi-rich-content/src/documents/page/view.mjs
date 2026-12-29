@@ -33,6 +33,36 @@ export function style(file) {
   });
 }
 
+/** How much of a part has gone by at the upper edge of its scroller, and how far that is scrolled to the side. */
+export function placeIn(root, part) {
+  const { height, top } = part.getBoundingClientRect();
+  return { gone: height ? (root.getBoundingClientRect().top - top) / height : 0, left: root.scrollLeft };
+}
+
+/** Goes there again. What is drawn on the way can change how tall things are, so it looks again until it stays. */
+export async function goToPlace(root, find, { gone, left }) {
+  const distance = () => {
+    const { height, top } = find().getBoundingClientRect();
+    return top + gone * height - root.getBoundingClientRect().top;
+  };
+  for (let tries = 0; tries < 12 && find(); tries++) {
+    const off = distance();
+    if (tries && Math.abs(off) < 1) break;
+    root.scrollTop += off / root.currentCSSZoom;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+  root.scrollLeft = left;
+}
+
+/** The part at the upper edge of its scroller. */
+export const partOnTop = (root, parts) => {
+  const { top } = root.getBoundingClientRect();
+  return Math.max(
+    0,
+    parts.findIndex((part) => part.getBoundingClientRect().bottom > top + 1),
+  );
+};
+
 /** Search keeps its position until the query or the list changes. */
 export class View {
   scale = 1;
@@ -57,6 +87,14 @@ export class View {
 
   resize() {
     this.root.style.zoom = this.scale;
+  }
+
+  /** As it was in another window: see spot.js. */
+  async goBack({ scale }) {
+    if (scale === this.scale) return;
+    this.scale = scale;
+    this.resize();
+    this.changed();
   }
 
   find(query, back) {

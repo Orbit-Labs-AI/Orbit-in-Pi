@@ -5,7 +5,7 @@ import { logsTool, statusTool, waitTool } from "./inspect.ts";
 import { registerTaskTool } from "./tool.ts";
 
 export function registerTools(
-  pi: Pick<ExtensionAPI, "registerTool" | "appendEntry">,
+  pi: Pick<ExtensionAPI, "registerTool" | "appendEntry" | "getSettings">,
   tasks: () => Promise<TaskRegistry>,
 ): void {
   registerTaskTool(pi, tasks, startTool(pi));

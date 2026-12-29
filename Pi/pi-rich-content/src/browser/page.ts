@@ -7,26 +7,23 @@ import type { PausedRequest } from "./page-events.ts";
 import { PageControls } from "./page-input.ts";
 import { PageProblems } from "./page-problems.ts";
 import { PageQuestions } from "./page-questions.ts";
-import { PageReplies, REPLIES_BINDING, type PageMarks, type PagePassage } from "./page-replies.ts";
-import { BINDING, DESCRIPTION, pageReport, pageScript } from "./page-script.ts";
+import { PageReplies, REPLIES_BINDING, type PageReplyEvents } from "./page-replies.ts";
+import { BINDING, DESCRIPTION, pageReport, pageScript, type PageDescription } from "./page-script.ts";
 import { PageServer } from "./page-server.ts";
 import { HANG_MS, unanswered, type PageSession } from "./page-session.ts";
+import { PageSpot, SPOT_BINDING } from "./page-spot.ts";
 import { PageStorage } from "./page-storage.ts";
 import { Screencast, type FrameSize, type ShowFrame } from "./screencast.ts";
 import { hearWindow, windowGesture, WINDOW_INPUT, windowSize } from "./window.ts";
 
-/** What a page does that concerns someone outside it. Each needs a click or key of the user just before. */
-export interface PageEvents {
+export interface PageEvents extends PageReplyEvents {
   send(text: string): void;
-  copy(text: string): void;
   /** An address outside the page: of a link the user pressed, or one they said yes to. */
   open(url: string): void;
-  notice(text: string): void;
   /** There is a yes-or-no question for the user, or none any more. */
   question(): void;
   caret(): void;
-  quote(passage: PagePassage, aside: boolean): void;
-  marks(): PageMarks;
+  moved?(spot: unknown): void;
   closed?(): void;
 }
 
@@ -37,14 +34,6 @@ interface PageOptions {
   readonly appearance: "dark" | "light";
   readonly stateFile: string;
   readonly events: PageEvents;
-}
-
-interface PageDescription {
-  readonly width: number;
-  readonly height: number;
-  readonly contentWidth: number;
-  readonly contentHeight: number;
-  readonly text: string;
 }
 
 const LOAD_MS = 10_000;
@@ -75,11 +64,11 @@ export class FilePage {
   readonly #frames = new Set<string>();
   readonly controls: PageControls;
   readonly replies: PageReplies;
+  readonly spot: PageSpot;
   readonly activity: PageActivity;
   readonly #screencast: Screencast;
   readonly #unlisten: () => void;
   #restore: string | undefined;
-  /** The file as it was loaded; undefined before that. */
   #stamp: string | undefined;
   #check: ReturnType<typeof setTimeout> | undefined;
   #marksPending = false;
@@ -113,10 +102,12 @@ export class FilePage {
       events: options.events,
       seen: () => this.#screencast.running,
     });
-    this.replies = new PageReplies(session, file, {
+    const scripts = session.scripts(file);
+    this.spot = new PageSpot(scripts, (spot) => options.events.moved?.(spot));
+    this.replies = new PageReplies(scripts, {
       events: options.events,
       // In a window the user's keys do not come through here, and our script tells them from made-up ones.
-      recent: () => options.window === true || this.#gestures.recent,
+      recent: () => options.window === true || this.#gestures.recentAnywhere,
       caret: (value) => {
         this.#cursor(value);
         // A comment is typed to the chat: the page may not take its keys for a wish to send something.
@@ -133,7 +124,7 @@ export class FilePage {
         this.#screencast.input();
         this.#monitor();
       },
-      () => this.replies.selection(),
+      this.replies,
     );
     this.#unlisten = session.listenTo({
       "Fetch.requestPaused": (paused) => void this.#request(paused).catch(() => undefined),
@@ -153,6 +144,7 @@ export class FilePage {
         options.events.notice("Choosing a file works only in your browser. Click Open to use the page there."),
       "Runtime.bindingCalled": ({ name, payload }) => {
         if (name === WINDOW_INPUT && options.window) windowGesture(this.#gestures, payload);
+        else if (name === SPOT_BINDING) this.spot.heard(payload);
         else if (name === REPLIES_BINDING) this.replies.heard(payload);
         else if (name === BINDING) this.#report(payload);
       },
@@ -208,7 +200,6 @@ export class FilePage {
     return this.#problems.list;
   }
 
-  /** The page waits for the answer to a question and does nothing else. */
   get waiting(): boolean {
     return this.#session.waiting;
   }
@@ -233,7 +224,6 @@ export class FilePage {
     return this.#stamp !== (await stampOf(this.file));
   }
 
-  /** Whether the page still runs. One that does not is closed: nothing but a new window brings it back. */
   async responds(): Promise<boolean> {
     // An intentionally suspended script is not a hung one.
     if (this.waiting || !this.activity.active) return !this.closed;
@@ -263,6 +253,7 @@ export class FilePage {
   }
 
   async #load(): Promise<void> {
+    await this.replies.leave();
     await this.settle();
     await this.#captured;
     this.#gestures.reset();
@@ -304,6 +295,7 @@ export class FilePage {
   }
 
   async refreshMarks(): Promise<void> {
+    this.replies.report();
     this.#marksPending = !this.activity.active;
     if (!this.#marksPending) await this.activity.hold(() => this.replies.refresh());
   }
@@ -313,7 +305,9 @@ export class FilePage {
     this.#gestures.shown();
     await this.activity.display(true);
     if (this.#marksPending && this.activity.shown && !this.closed) await this.refreshMarks();
-    if (this.activity.shown && !this.closed) await this.#screencast.start(size, frame);
+    if (!this.activity.shown || this.closed) return;
+    this.spot.repeat();
+    await this.#screencast.start(size, frame);
   }
 
   /** Save before freezing: the next view resumes the same document, including its scripts. */
@@ -389,6 +383,7 @@ export class FilePage {
   async close(): Promise<void> {
     if (this.#closing) return;
     this.#closing = true;
+    this.replies.end();
     if (!this.#session.open) return;
     const settled = this.settle()
       .catch(() => undefined)
@@ -406,6 +401,7 @@ export class FilePage {
       session.call("Fetch.enable", { patterns: [{ urlPattern: "*" }] }),
       session.call("Runtime.addBinding", { name: BINDING }),
       this.replies.install(),
+      this.spot.install(),
       ...(this.#options.window ? [hearWindow(session)] : []),
       session.call("Emulation.setFocusEmulationEnabled", { enabled: true }),
       session.call("Page.setInterceptFileChooserDialog", { enabled: true }),
@@ -437,6 +433,7 @@ export class FilePage {
   #stop(reason: string): void {
     if (!this.#session.open && this.#closing) return;
     this.#closing = true;
+    this.replies.end();
     clearTimeout(this.#check);
     this.#screencast.drop();
     this.#questions.drop();

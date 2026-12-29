@@ -5,6 +5,7 @@ import { isAccountId } from "../accounts/account.ts";
 import { homeRemoval } from "../accounts/home.ts";
 import { AgyOwnSettings } from "../agy/settings.ts";
 import { PROVIDER_ID } from "../identity.ts";
+import { confirmChange } from "../kit/lifecycle/interaction.ts";
 import type { UninstallPlan } from "../kit/lifecycle/uninstall.ts";
 import type { Plugin } from "../plugin.ts";
 import { freezeStateWrites } from "../state/files.ts";
@@ -70,7 +71,8 @@ export function uninstallPlan(plugin: Plugin, ctx: ExtensionCommandContext): Uni
             {
               label: `Ask before deleting the homes of ${kept.length} added account(s) (${names}): their AGY sign-in and conversations`,
               run: async () => {
-                const isAgreed = await ctx.ui.confirm(
+                const isAgreed = await confirmChange(
+                  ctx,
                   "Delete the added Antigravity accounts too?",
                   `${names}: their AGY sign-in and conversations in ${homes} are deleted for good. Choose No to keep them.`,
                 );

@@ -12,7 +12,7 @@ Claude Code 默认用自己的模型翻译。安装、默认设置和三个开�
 
 ## 选择模型
 
-`/translator model sonnet` 指定原生翻译模型，`/translator model follow` 恢复跟随会话模型。也可以输入完整的模型 ID。提供商会在实际翻译时检查模型是否可用。
+`/translator model sonnet` 指定原生翻译模型，`/translator model follow` 恢复跟随会话模型。也可以输入完整的模型 ID。服务商会在实际翻译时检查模型是否可用。
 
 如果想改用单独配置的 Pi，把 `claudeBackend` 设为 `pi`，然后选择 Pi 的 `provider/model`，或用 `follow` 跟随 Pi 的默认模型。这不会改变 Claude 的主模型。如果自定义 `bridgePath`，它必须指向配套的 `claude-code/bridge.mjs`；留空则使用插件自带的进程脚本。
 

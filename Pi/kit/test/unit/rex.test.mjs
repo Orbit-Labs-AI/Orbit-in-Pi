@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { FakeRex } from "../../../../scripts/pi/testkit/rex.mjs";
 import { RexClient } from "../../src/rex/client.ts";
+import { sideOf } from "../../src/rex/layout.ts";
 import { SideStrip } from "../../src/rex/strip.ts";
 
 const KEY = Symbol.for("orbit.rex.side-strip.v1");
@@ -20,6 +23,31 @@ test("the panes of several packages form one strip beside Pi, each with an equal
   assert.equal(rex.picture, "pi | ((metrics / tasks) / swarm)");
   assert.deepEqual(rex.shares, { pi: 0.6, metrics: 0.13, tasks: 0.13, swarm: 0.13 });
   assert.equal(rex.state.focused, FakeRex.PI, "the user goes on typing in Pi");
+});
+
+test("the page gets two rows for each row of a task, whichever opens first", async (t) => {
+  for (const roles of [
+    ["viewer", "task"],
+    ["task", "viewer"],
+  ]) {
+    const { rex, client, program } = session(t);
+    for (const role of roles) await new SideStrip(client).open({ ...program(role), role });
+    assert.deepEqual(rex.shares, { pi: 0.6, viewer: 0.27, task: 0.13 });
+  }
+  const { rex, strip, program } = session(t, { size: { columns: 70, rows: 40 } });
+  for (const role of ["task", "viewer"]) await strip.open({ ...program(role), role });
+  assert.deepEqual(rex.shares, { pi: 0.6, viewer: 0.2, task: 0.2 }, "only heights change");
+});
+
+test("adding and closing another pane respects a divider the user moved between a page and a task", async (t) => {
+  const { rex, client, program, strip } = session(t);
+  const viewer = await strip.open({ ...program("page"), role: "viewer" });
+  const task = await strip.open({ ...program("log"), role: "task" });
+  await client.resize({ before_block_id: viewer, after_block_id: task, direction: "vertical", ratio: 0.75 });
+  const third = await strip.open(program("other"));
+  assert.equal(rex.state.layout.split.after.split.before.split.ratio, 0.75);
+  await strip.close(third);
+  assert.deepEqual(rex.shares, { pi: 0.6, page: 0.3, log: 0.1 });
 });
 
 test("in a narrow window the strip lies below Pi and grows sideways", async (t) => {
@@ -62,15 +90,38 @@ test("a program starts with the bare variables of Rex, or with those of the user
   const { rex, strip, program } = session(t);
   await strip.open(program("metrics"));
   await strip.open({ ...program("aside"), inShell: true });
-  const started = Object.values(rex.state.programs).map(({ interactive, label, shell }) => ({
+  const started = Object.values(rex.state.programs).map(({ interactive, label, login, shell }) => ({
     label,
     interactive,
+    login,
     shell,
   }));
   assert.deepEqual(started, [
-    { label: "metrics", interactive: undefined, shell: "none" },
-    { label: "aside", interactive: true, shell: undefined },
+    // Without `login`, Rex puts /usr/bin/login and a bash before the program, and no resume rule recognizes it.
+    { label: "metrics", interactive: undefined, login: false, shell: "none" },
+    { label: "aside", interactive: true, login: undefined, shell: undefined },
   ]);
+});
+
+test("no call can start a Rex server: while Rex stops, a second one would take over its sessions", async (t) => {
+  const { rex, strip, program } = session(t);
+  const run = rex.exec();
+  const calls = [];
+  const client = new RexClient({
+    block: rex.self,
+    exec: async (binary, args) => {
+      calls.push(args);
+      return run(binary, args);
+    },
+  });
+  const pane = await new SideStrip(client).open(program("metrics"));
+  await client.focus(pane);
+  await client.size();
+  await strip.close(pane);
+  await client.run(["open", "https://example.org"]).catch(() => undefined);
+  await assert.rejects(client.run(["block", "inspect", "block:gone"]), /^Error: rex block inspect block:gone: /);
+  assert.ok(calls.length >= 6);
+  for (const [flag, ...args] of calls) assert.equal(flag, "--autostart=false", args.join(" "));
 });
 
 test("layout changes run one at a time, also behind one that failed", async (t) => {
@@ -116,44 +167,85 @@ test("a viewer that already exited does not make the next split try another Rex 
   assert.deepEqual([...new Set(commands)], ["rex"]);
 });
 
-test("the first split needs one Rex call; a detached pane rejoins its peers without restarting", async (t) => {
+test("the first split needs one Rex call, and closing it leaves the full space available again", async (t) => {
   const { rex, client, strip, program } = session(t);
   const viewer = await strip.open(program("viewer"), { side: "right", share: 0.5 });
   assert.equal(rex.calls.length, 1);
-  await strip.detach(viewer);
-  assert.equal(rex.picture, "pi");
-  const other = new SideStrip(client);
-  await assert.rejects(other.open(viewer), /Not a detached pane/);
-  await assert.rejects(strip.detach(client.block), /Not a pane/);
-  await other.open(program("metrics"));
-  await other.open(program("tasks"));
-  await strip.open(viewer);
-  assert.deepEqual(rex.shares, { pi: 0.6, metrics: 0.13, tasks: 0.13, viewer: 0.13 });
-  assert.equal(rex.panes.at(-1), viewer);
-  assert.equal(Object.keys(rex.state.programs).length, 3);
-  await strip.detach(viewer);
-  assert.equal(await other.close(viewer), false);
   assert.equal(await strip.close(viewer), true);
-  assert.deepEqual(rex.state.detached, []);
+  await new SideStrip(client).open(program("metrics"));
+  assert.deepEqual(rex.shares, { pi: 0.6, metrics: 0.4 });
 });
 
-test("a pane that is taken out says where the user had it beside Pi, and whether they were in it", async (t) => {
+test("the four sides give the share beside Pi, unless the pane shares its side", async (t) => {
   const { rex, client, strip, program } = session(t);
-  const viewer = await strip.open(program("viewer"), { side: "right", share: 0.5 });
   for (const side of ["left", "above", "below", "right"]) {
-    await strip.detach(viewer);
-    await strip.open(viewer, { side, share: 0.3 });
+    const viewer = await strip.open(program("viewer"), { side, share: 0.3 });
     const pair = side === "left" || side === "above" ? ["viewer", "pi"] : ["pi", "viewer"];
     assert.equal(rex.picture, pair.join(side === "left" || side === "right" ? " | " : " / "));
-    assert.equal(rex.shares.viewer, 0.3);
-    rex.state.focused = side === "above" ? viewer : FakeRex.PI;
-    const { place, focused } = await strip.detach(viewer);
-    assert.deepEqual([place.side, Number(place.share.toFixed(9)), focused], [side, 0.3, side === "above"]);
-    await strip.open(viewer, place);
+    const place = sideOf(await client.view(), viewer, client.block);
+    assert.deepEqual([place.side, Number(place.share.toFixed(9))], [side, 0.3]);
+    if (side !== "right") await strip.close(viewer);
   }
+  const viewer = rex.panes[0];
   await new SideStrip(client).open(program("tasks"));
   assert.equal(rex.picture, "pi | (viewer / tasks)");
-  assert.deepEqual(await strip.detach(viewer), { place: undefined, focused: false }, "its place was not its own");
+  assert.equal(sideOf(await client.view(), viewer, client.block), undefined, "its place was not its own");
+});
+
+test("after a restart a new pane takes the exact place of the one that is left, among others too", async (t) => {
+  const { rex, strip, program } = session(t);
+  const left = await strip.open(program("viewer"), { side: "left", share: 0.3 });
+  await strip.open(program("tasks"));
+  await strip.resize(left, 0.27);
+  // Pi came back as well: it knows of no pane.
+  delete globalThis[KEY];
+  const { picture, shares } = rex;
+  rex.restart({ [left]: { foreground: { script: "/viewer" } } });
+  const block = await strip.replace(left, program("viewer"), "/viewer");
+  assert.notEqual(block, left);
+  assert.equal(rex.picture, picture);
+  assert.deepEqual(rex.shares, shares);
+  assert.equal(await strip.close(block), true, "it is one of ours like any other");
+  assert.equal(rex.picture, "tasks | pi");
+});
+
+test("a Pi that is still ending when Rex is back closes none of the panes the next Pi brings back", async (t) => {
+  const { rex, strip, program } = session(t);
+  const forgotten = [];
+  const mark = { save: () => undefined, forget: (block) => forgotten.push(block) };
+  const block = await strip.open({ ...program("dashboard"), mark });
+  t.after(syncBuiltinESMExports);
+  t.mock.method(fs, "writeSync", () => {
+    throw Object.assign(new Error("write EIO"), { code: "EIO" });
+  });
+  syncBuiltinESMExports();
+  rex.state.startedAt = new Date().toISOString();
+  assert.equal(await strip.close(block), false);
+  const answer = rex.answer.bind(rex);
+  // No server is there yet when Pi asks, and the new one is when it would close the pane.
+  rex.answer = (args) => {
+    if (args[0] === "whoami") throw new Error("no Rex server is running");
+    return answer(args);
+  };
+  assert.equal(await strip.close(block), false);
+  assert.deepEqual([rex.picture, forgotten], ["pi | dashboard", []]);
+  rex.answer = answer;
+  delete rex.state.startedAt;
+  assert.equal(await strip.close(block), true, "a pane goes with a Pi whose own pane was closed");
+});
+
+test("a refused replacement leaves no new pane behind", async (t) => {
+  const { rex, strip, program } = session(t);
+  const left = await strip.open(program("waiting"));
+  delete globalThis[KEY];
+  const answer = rex.answer.bind(rex);
+  rex.answer = (args) => {
+    if (args[1] === "close" && args[2] === left) throw new Error("still in use");
+    return answer(args);
+  };
+  rex.restart({ [left]: { foreground: { script: "/viewer" } } });
+  await assert.rejects(strip.replace(left, program("viewer"), "/viewer"), /still in use/);
+  assert.equal(rex.picture, "pi | waiting");
 });
 
 test("a failure of rex names the command and what rex said", async () => {
@@ -253,4 +345,37 @@ test("a transaction can combine strips loaded from different package copies", { 
     await new Other(client).open(program("b"));
   });
   assert.equal(rex.picture, "pi | (a / b)");
+});
+
+/** Rex takes this many calls of a kind without an answer. */
+function silent(rex, verb, times = 1) {
+  const run = rex.exec();
+  return async (program, args) =>
+    args[2] === verb && times-- > 0 ? { code: 1, stdout: "", stderr: "", killed: true } : run(program, args);
+}
+
+test("a pane the user moved to another tab stays ours, and the next one opens beside Pi", async (t) => {
+  const { rex, client, strip, program } = session(t);
+  const [first, moved] = [await strip.open(program("a")), await strip.open(program("b"))];
+  await strip.open(program("c"));
+  rex.moveAway(moved);
+  await strip.open(program("d"));
+  assert.equal(rex.picture, "pi | ((a / c) / d)");
+  assert.deepEqual(rex.shares, { pi: 0.6, a: 0.13, c: 0.13, d: 0.13 }, "the ones beside Pi share its side equally");
+  assert.ok(strip.panes(await client.view()).includes(moved));
+  assert.equal(await strip.close(moved), true);
+  for (const block of rex.panes) rex.moveAway(block);
+  await strip.open(program("e"), { side: "left", share: 0.3 });
+  assert.equal(rex.picture, "e | pi", "with none beside Pi it goes where the user wants the first one");
+  assert.ok(client.owns(first));
+});
+
+test("a Rex that does not answer says nothing about a pane; only Rex can say that it is gone", async (t) => {
+  const { rex, strip, program } = session(t);
+  const client = new RexClient({ block: rex.self, exec: silent(rex, "inspect") });
+  const pane = await strip.open(program("a"));
+  assert.equal(await client.exists(pane), true, "no answer");
+  assert.equal(await client.exists(pane), true);
+  rex.drop(pane);
+  assert.equal(await client.exists(pane), false);
 });

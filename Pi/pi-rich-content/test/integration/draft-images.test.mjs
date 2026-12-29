@@ -107,6 +107,20 @@ async function observeFiles(run, afterRead = async () => {}) {
   }
 }
 
+test("a preview shows the file that is named and no other: a leading @ is part of the name, as for Pi's own tools", async (t) => {
+  const { cwd, create } = await fixture(t);
+  await writeFile(join(cwd, "sample.png"), png);
+  await mkdir(join(cwd, "@shots"));
+  await writeFile(join(cwd, "@shots", "a.png"), png);
+  const images = create();
+  const names = ["@sample.png", "@shots/a.png", "sample.png"];
+  images.update(names);
+  await settled(images, names);
+  assert.deepEqual(images.get("@sample.png"), { state: "unavailable", problem: "there is no such file" });
+  assert.equal(images.get("@shots/a.png").state, "ready");
+  assert.equal(images.get("sample.png").state, "ready");
+});
+
 test("in-cwd raster is loaded asynchronously and get returns a detached base64 result", async (t) => {
   const { cwd, create } = await fixture(t);
   await writeFile(join(cwd, "a.png"), png);

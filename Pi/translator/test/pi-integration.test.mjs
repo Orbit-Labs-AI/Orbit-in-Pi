@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { applyPlan, buildPlan } from "../scripts/install.mjs";
+import { takeExitCode } from "./fixtures/exit-code.mjs";
 import {
   CHINESE_ARTIFACT_ANSWER,
   CHINESE_STORAGE_ANSWER,
@@ -313,14 +314,9 @@ test(
         },
       });
       assert.equal(disposition, "handled");
-      assert.equal(
-        requests.length,
-        6,
-        "A persistent API failure makes two isolated attempts and no main-agent request",
-      );
-      assert.ok(
-        requests.slice(4).every((request) => JSON.stringify(request.messages[0]).includes("prompt translator")),
-      );
+      assert.equal(takeExitCode(), 1);
+      assert.equal(requests.length, 5, "One attempt, since Pi's settings repeat none, and no main-agent request");
+      assert.ok(JSON.stringify(requests[4].messages[0]).includes("prompt translator"));
       assert.equal(session.messages.length, beforeFailure, "Failure leaves the main trajectory unchanged");
       assert.ok(!JSON.stringify(session.messages).includes("这个输入"));
       assert.equal(
@@ -555,10 +551,11 @@ test(
           },
         });
         assert.equal(disposition, "handled");
+        assert.equal(takeExitCode(), 1);
         assert.equal(
           requests.length,
-          before + 2,
-          "Only two isolated translator attempts; persistent API failure never reaches the main agent",
+          before + 1,
+          "Only one isolated translator attempt; an API failure never reaches the main agent",
         );
         assert.ok(
           requests.slice(before).every((request) => JSON.stringify(request.messages[0]).includes("prompt translator")),

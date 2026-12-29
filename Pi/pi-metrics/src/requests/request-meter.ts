@@ -1,53 +1,18 @@
-import type { ContextUsage } from "@earendil-works/pi-coding-agent";
 import { perSecond } from "../numbers.ts";
-import { cleanContext } from "../usage/totals.ts";
 
-/** Durations come from a clock that never jumps, dates from the calendar. */
 export interface Clock {
   now(): number;
-  date(): string;
 }
-
-export const SYSTEM_CLOCK: Clock = { now: () => performance.now(), date: () => new Date().toISOString() };
-
-export const since = (start: number | null, time: number | null | undefined): number | null =>
-  start === null || time === null || time === undefined ? null : time - start;
 
 const OUTPUT = { text_delta: "text", thinking_delta: "thinking", toolcall_delta: "toolArguments" } as const;
 
-export type DeltaKind = keyof typeof OUTPUT;
-export type CharacterCounts = Record<(typeof OUTPUT)[DeltaKind], number>;
+type DeltaKind = keyof typeof OUTPUT;
+type CharacterCounts = Record<(typeof OUTPUT)[DeltaKind], number>;
 
 const outputKind = (kind: DeltaKind): keyof CharacterCounts => OUTPUT[kind];
 
 export function isDeltaKind(type: string): type is DeltaKind {
   return Object.hasOwn(OUTPUT, type);
-}
-
-export class Arrivals {
-  readonly #times = new Map<DeltaKind, number>();
-
-  note(kind: DeltaKind, now: number): void {
-    if (!this.#times.has(kind)) this.#times.set(kind, now);
-  }
-
-  get first(): number | null {
-    return this.#earliest?.[1] ?? null;
-  }
-
-  timing(start: number | null) {
-    return {
-      ttftMs: since(start, this.first),
-      firstTextMs: since(start, this.#times.get("text_delta")),
-      firstThinkingMs: since(start, this.#times.get("thinking_delta")),
-      firstToolCallMs: since(start, this.#times.get("toolcall_delta")),
-      firstDeltaKind: this.#earliest?.[0] ?? null,
-    };
-  }
-
-  get #earliest(): [DeltaKind, number] | undefined {
-    return this.#times.entries().next().value;
-  }
 }
 
 /**
@@ -92,55 +57,49 @@ export class ReasoningLead {
 export const REFRESH_MS = 250;
 const WINDOW_MS = 2000;
 const BUCKET_MS = 100;
-/** English text has about four characters to a token. */
-const CHARACTERS_PER_TOKEN = 4;
+
+/** A provider can hold back the start of a reply and send it in dozens of pieces at once. */
+export const HELD_MS = 100;
+export const MIN_DECODE_MS = 500;
+
+/** A block of reasoning can be buffered for most of the response and take seconds to deliver. */
+export function delayedReasoning(wait: number | null, stream: number, thinking: number, total: number): boolean {
+  return wait !== null && wait > stream && thinking > total / 2;
+}
 
 interface RateSample {
   elapsedMs: number;
-  /** An estimate from the observed characters: neither the provider's tokens nor hidden reasoning. */
   tps: number | null;
-  /** Absent in records of the first schema. */
-  observedCharacters?: CharacterCounts;
+  observedCharacters: CharacterCounts;
 }
 
-export interface Timing {
-  startedAt: string | null;
-  timingBasis: "context_with_system" | "unavailable";
+export interface Measurement {
   ttftMs: number | null;
-  firstTextMs: number | null;
   responseMs: number | null;
   streamMs: number | null;
-  observedCharacters: number;
-  deltaCount: number;
-  estimatedOutputTokens: number;
+  /** What was seen of the reply, and the part of it that came with the opening burst, by the length of the text. */
+  observedTokens: number;
+  heldTokens: number;
   liveTps: number | null;
-  samples: RateSample[];
-  sampleIntervalMs: number;
-  requestContext: ContextUsage | null;
-}
-
-export interface Measurement extends Timing {
-  observedRateBasis: "codepoints/4/request-clipped-rolling-window";
-  observedWindowMs: number;
-  observedBucketMs: number;
-  endedAt: string | null;
-  firstThinkingMs: number | null;
-  firstToolCallMs: number | null;
-  firstDeltaKind: DeltaKind | null;
-  charactersByKind: CharacterCounts;
   reasoningLeadShare: number;
-  sampleCount: number;
 }
 
-/** Characters as a person counts them: a pair of surrogates is one. */
-function countCharacters(text: string): number {
-  let count = text.length;
-  for (let index = 0; index < text.length - 1; index++) {
-    if ((text.charCodeAt(index) & 0xfc00) !== 0xd800 || (text.charCodeAt(index + 1) & 0xfc00) !== 0xdc00) continue;
-    count--;
+/** Chinese, Japanese, Korean and pictographs begin here: each is about a token, as four letters of other scripts are. */
+const DENSE = 0x2e80;
+
+/** Characters as a person counts them, where a pair of surrogates is one, and about how many tokens they make. */
+function sizeOf(text: string): { characters: number; tokens: number } {
+  let characters = text.length;
+  let dense = 0;
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code < DENSE) continue;
+    dense++;
+    if ((code & 0xfc00) !== 0xd800 || (text.charCodeAt(index + 1) & 0xfc00) !== 0xdc00) continue;
+    characters--;
     index++;
   }
-  return count;
+  return { characters, tokens: dense + (characters - dense) / 4 };
 }
 
 class RollingCount {
@@ -166,50 +125,37 @@ class RollingCount {
 export class RequestMeter {
   readonly #clock: Clock;
   readonly #start: number | null;
-  readonly #startedAt: string | null;
-  readonly #context: ContextUsage | null;
-  readonly #arrivals = new Arrivals();
   readonly #reasoning = new ReasoningLead();
   readonly #rolling = new RollingCount();
   readonly #characters: CharacterCounts = { text: 0, thinking: 0, toolArguments: 0 };
-  #deltas = 0;
+  readonly #tokens = { all: 0, held: 0, thinking: 0 };
+  #first: number | null = null;
   #end: number | null = null;
-  #endedAt: string | null = null;
   #samples: RateSample[] = [];
-  #sampleCount = 0;
   #lastSample = -Infinity;
 
-  /** `started` is false for a reply whose request was never seen: it has no times, only counts. */
-  constructor({
-    context,
-    started = true,
-    clock = SYSTEM_CLOCK,
-  }: { context?: ContextUsage | null; started?: boolean; clock?: Clock } = {}) {
+  constructor({ started = true, clock = performance }: { started?: boolean; clock?: Clock } = {}) {
     this.#clock = clock;
     this.#start = started ? clock.now() : null;
-    this.#startedAt = started ? clock.date() : null;
-    this.#context = cleanContext(context);
-  }
-
-  get streaming(): boolean {
-    return this.#end === null;
   }
 
   get pendingSamples(): readonly RateSample[] {
     return this.#samples;
   }
 
-  /** Every event of the reply: those without output tell where its thinking blocks begin and end. */
+  /** Events without output still tell us when thinking blocks begin and end. */
   observe(type: string, delta: string, now = this.#clock.now()): void {
-    if (!this.streaming) return;
+    if (this.#end !== null) return;
     const output = delta !== "" && isDeltaKind(type);
     this.#reasoning.note(type, output, now);
     if (!output) return;
-    const count = countCharacters(delta);
-    this.#arrivals.note(type, now);
-    this.#characters[outputKind(type)] += count;
-    this.#rolling.add(count, now);
-    this.#deltas++;
+    const { characters, tokens } = sizeOf(delta);
+    this.#first ??= now;
+    this.#characters[outputKind(type)] += characters;
+    this.#tokens.all += tokens;
+    if (type === "thinking_delta") this.#tokens.thinking += tokens;
+    if (now - this.#first <= HELD_MS) this.#tokens.held += tokens;
+    else this.#rolling.add(tokens, now);
   }
 
   sample(force = false): void {
@@ -219,7 +165,6 @@ export class RequestMeter {
     const passed = elapsedMs - this.#lastSample;
     if (passed <= 0 || (!force && passed < REFRESH_MS)) return;
     this.#lastSample = elapsedMs;
-    this.#sampleCount++;
     this.#samples.push({ elapsedMs, tps: this.#rate(now), observedCharacters: { ...this.#characters } });
   }
 
@@ -228,43 +173,28 @@ export class RequestMeter {
   }
 
   finish(): void {
-    if (!this.streaming) return;
-    this.#end = this.#clock.now();
-    this.#endedAt = this.#clock.date();
-    this.sample(true);
+    this.#end ??= this.#clock.now();
   }
 
-  view(withSamples = false): Measurement {
+  view(): Measurement {
     const now = this.#end ?? this.#clock.now();
-    const { text, thinking, toolArguments } = this.#characters;
-    const observed = text + thinking + toolArguments;
     return {
-      observedRateBasis: "codepoints/4/request-clipped-rolling-window",
-      observedWindowMs: WINDOW_MS,
-      observedBucketMs: BUCKET_MS,
-      startedAt: this.#startedAt,
-      endedAt: this.#endedAt,
-      timingBasis: this.#start === null ? "unavailable" : "context_with_system",
-      ...this.#arrivals.timing(this.#start),
-      responseMs: since(this.#start, now),
-      streamMs: since(this.#arrivals.first, now),
-      observedCharacters: observed,
-      charactersByKind: { ...this.#characters },
+      ttftMs: this.#start !== null && this.#first !== null ? this.#first - this.#start : null,
+      responseMs: this.#start !== null ? now - this.#start : null,
+      streamMs: this.#first !== null ? now - this.#first : null,
+      observedTokens: this.#tokens.all,
+      heldTokens: this.#tokens.held,
       reasoningLeadShare: this.#reasoning.share(now),
-      deltaCount: this.#deltas,
-      estimatedOutputTokens: observed / CHARACTERS_PER_TOKEN,
       liveTps: this.#rate(now),
-      samples: withSamples ? [...this.#samples] : [],
-      sampleCount: this.#sampleCount,
-      sampleIntervalMs: REFRESH_MS,
-      requestContext: this.#context,
     };
   }
 
   #rate(now: number): number | null {
-    const { first } = this.#arrivals;
-    if (this.#start === null || first === null || this.#deltas < 2 || now - first < REFRESH_MS) return null;
-    // From the start of the request, not the first arrival: a large first chunk would look like a burst of speed.
-    return perSecond(this.#rolling.at(now) / CHARACTERS_PER_TOKEN, Math.min(WINDOW_MS, now - this.#start));
+    const { all, held, thinking } = this.#tokens;
+    if (this.#start === null || this.#first === null || all === held) return null;
+    const stream = now - this.#first;
+    const ms = stream - HELD_MS;
+    if (ms < MIN_DECODE_MS || delayedReasoning(this.#first - this.#start, stream, thinking, all)) return null;
+    return perSecond(this.#rolling.at(now), Math.min(WINDOW_MS, ms));
   }
 }

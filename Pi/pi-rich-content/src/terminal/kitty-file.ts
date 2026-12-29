@@ -7,7 +7,7 @@ export interface KittyFeedback {
 }
 
 const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-const REPLY_MS = 500;
+export const KITTY_REPLY_MS = 500;
 
 /** Ask the terminal to read one private file. Never overwrite pixels before it confirms reading them.
  * While the writer is busy only the newest picture is kept. No reply, or an error, switches back to inline PNG. */
@@ -75,7 +75,7 @@ export class KittyFile {
       // The picture must precede its cells; time this write together with the terminal for backpressure.
       const path = join(this.#folder, "frame.png");
       writeFileSync(path, typeof png === "string" ? Buffer.from(png, "base64") : png, { mode: 0o600 });
-      this.#waiting = setTimeout(() => this.#answered(false), REPLY_MS).unref();
+      this.#waiting = setTimeout(() => this.#answered(false), KITTY_REPLY_MS).unref();
       this.#write(`\x1b_G${controls},t=f;${Buffer.from(path).toString("base64")}\x1b\\`);
     } catch {
       this.#answered(false);

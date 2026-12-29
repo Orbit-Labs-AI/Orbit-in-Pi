@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { IDENTITY } from "./identity.ts";
 import { CommandHub, notify, UsageError, type Say, type Subcommand } from "./kit/command/hub.ts";
 import { lazy } from "./kit/lazy.ts";
+import { confirmChange } from "./kit/lifecycle/interaction.ts";
 import { maintenanceCommands, type PackageLifecycle } from "./kit/lifecycle/lifecycle.ts";
 import { dataDirectory, slash } from "./kit/package.ts";
 import { settingsCommands } from "./kit/settings/commands.ts";
@@ -15,7 +16,7 @@ import { writeOutput } from "./transcript/entries.ts";
 
 const dashboardModule = lazy(() => import("./dashboard/dashboard.ts"), "tui");
 
-type Pi = Pick<ExtensionAPI, "appendEntry" | "registerCommand">;
+type Pi = Pick<ExtensionAPI, "appendEntry" | "registerCommand" | "getActiveTools">;
 
 interface CommandParts {
   readonly settings: Settings;
@@ -28,7 +29,7 @@ const ALIASES = { "bg-tasks": "tasks", "bg-attach": "attach", "bg-clear": "clear
 const lines = (tasks: readonly TaskSummary[]): string =>
   tasks.map((task) => `${task.status.padEnd(11)} ${task.taskId} ${task.name}`).join("\n") || "No background tasks.";
 
-const showTasks = (pi: Pi, { session }: CommandParts): Subcommand => ({
+const showTasks = (pi: Pi, { session, settings }: CommandParts): Subcommand => ({
   name: "tasks",
   takes: "[all]",
   about: "The live panel of the current branch's tasks; all shows the project's history",
@@ -41,7 +42,7 @@ const showTasks = (pi: Pi, { session }: CommandParts): Subcommand => ({
       return;
     }
     const { showDashboard } = await dashboardModule();
-    await showDashboard(ctx.ui, await session.tasks(), scope);
+    await showDashboard(ctx.ui, await session.tasks(), { scope, closeKey: settings.get("keys.tasks") });
   },
 });
 
@@ -79,7 +80,7 @@ const clear = ({ session }: CommandParts, say: Say): Subcommand => ({
       return;
     }
     const question = `Delete ${plural(finished.length, "finished task record")} and their logs?`;
-    if (!(await ctx.ui.confirm("Clear background task history?", question))) return;
+    if (!(await confirmChange(ctx, "Clear background task history?", question))) return;
     const count = await tasks.clear(new Set(finished.map(({ taskId }) => taskId)));
     say(ctx, `Cleared ${plural(count, "background task record")}`);
   },
@@ -165,7 +166,15 @@ const panes = (parts: CommandParts, say: Say): Subcommand => ({
   },
 });
 
-const status = (parts: CommandParts, say: Say): Subcommand => ({
+function modelAccess(pi: Pi): string {
+  const active = pi.getActiveTools();
+  const discovery = active.filter((name) => name === "codemode" || name === "tool_search");
+  if (discovery.length) return `Model: background tasks via ${discovery.join(" and ")}.`;
+  if (active.includes("task_start")) return "Model: task_start is active directly.";
+  return "Model: enable codemode or tool_search to discover background tasks (pi --tools +codemode).";
+}
+
+const status = (pi: Pi, parts: CommandParts, say: Say): Subcommand => ({
   name: "status",
   about: "Version, settings and task counts",
   run: async (_input, ctx) => {
@@ -175,6 +184,7 @@ const status = (parts: CommandParts, say: Say): Subcommand => ({
     const report = [
       `${IDENTITY.product} ${IDENTITY.version}`,
       `${plural(running, "running task")}, ${plural(tasks.length - running, "other task")} on this branch`,
+      modelAccess(pi),
       `Rex panes: ${await paneStatus(parts)}`,
       "Settings:",
       ...settings.keys.map((key) => `  ${key} = ${settings.shown(key)} (${settings.source(key)})`),
@@ -200,7 +210,7 @@ export function registerCommands(pi: Pi, parts: CommandParts): void {
     attach(pi, parts),
     clear(parts, say),
     panes(parts, say),
-    status(parts, say),
+    status(pi, parts, say),
     ...settingsCommands(settings, { identity: IDENTITY, say }),
     ...maintenanceCommands(lifecycle, {
       plan: () => ({

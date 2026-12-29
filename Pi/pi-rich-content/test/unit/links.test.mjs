@@ -53,10 +53,12 @@ test("other schemes, other machines and control characters never open, whatever 
     "file://server/share",
     "a\x1b]8;;b",
     "a\nb",
+    "https://example.test/a\u202eb",
   ]) {
     assert.deepEqual(linkTarget(href, everything), { kind: "refused" }, JSON.stringify(href));
   }
   assert.equal(linkTarget("//server/share", everything).url, undefined);
+  for (const href of ["a%1Bb", "a%E2%80%AEb"]) assert.equal(linkTarget(href, everything).href, href, "stays encoded");
   assert.equal(
     linkTarget("main.ts:12", everything).url,
     "file:///p/anything",

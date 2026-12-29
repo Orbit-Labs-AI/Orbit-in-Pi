@@ -1,6 +1,6 @@
 import type { SessionScope } from "../host/scope.ts";
 import { processState } from "../kit/process-state.ts";
-import type { PageItem } from "../viewer/media.ts";
+import type { MediaItem, PageItem } from "../viewer/media.ts";
 import type { Connection } from "./connection.ts";
 import type { Driver } from "./place.ts";
 
@@ -9,7 +9,8 @@ type Handoff =
   | {
       readonly kind: "live";
       readonly connection: Connection;
-      readonly driver: Driver | "window";
+      readonly driver: Driver | "window" | "dock";
+      readonly item?: MediaItem | undefined;
       readonly key: string;
       readonly waiting?: PageItem | undefined;
     };
@@ -18,15 +19,21 @@ type Pending = { readonly state: Handoff; readonly timer: NodeJS.Timeout };
 
 const waiting = () =>
   processState<Map<string, Pending>>(
-    "orbit.rich-content.viewer.v3",
+    "orbit.rich-content.viewer.v5",
     () => new Map(),
     (value): value is Map<string, Pending> => value instanceof Map,
   );
-const session = (scope: SessionScope) => scope.agentDir + "\0" + scope.ctx.sessionManager.getSessionId();
+const session = (scope: SessionScope, file?: string) =>
+  scope.agentDir +
+  "\0" +
+  (file ?? scope.ctx.sessionManager.getSessionFile?.() ?? scope.ctx.sessionManager.getSessionId());
 
 export function handoff(scope: SessionScope, state: Handoff): void {
   const id = session(scope);
-  if (state.kind === "live") state.connection.listen(undefined);
+  if (state.kind === "live") {
+    state.connection.listen(undefined);
+    state.connection.pause();
+  }
   const timer = setTimeout(() => {
     waiting().delete(id);
     if (state.kind === "live") void state.connection.dispose();
@@ -34,9 +41,9 @@ export function handoff(scope: SessionScope, state: Handoff): void {
   waiting().set(id, { state, timer });
 }
 
-export function resume(scope: SessionScope): Handoff | undefined {
+export function resume(scope: SessionScope, forkedFrom?: string): Handoff | undefined {
   if (!waiting().size) return undefined;
-  const id = session(scope);
+  const id = session(scope, forkedFrom);
   const saved = waiting().get(id);
   if (!saved) return undefined;
   waiting().delete(id);

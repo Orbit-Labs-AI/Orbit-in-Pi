@@ -62,6 +62,23 @@ test("Pi processes that share the file see each other's bindings, and none overw
   assert.equal(a.get("pi-2"), undefined, "a removal reaches the others too");
 });
 
+test("a store reads another Pi's writes but never parses its own write again", (t) => {
+  const file = storeFile(t);
+  const [a, b] = [new SessionStore(file), new SessionStore(file)];
+  a.patch("pi-1", { strictSessionId: "agy-1" });
+  a.flush();
+  const parse = t.mock.method(JSON, "parse");
+  assert.equal(a.get("pi-1").strictSessionId, "agy-1");
+  assert.equal(a.list().length, 1);
+  assert.equal(parse.mock.callCount(), 0);
+  b.patch("pi-2", { strictSessionId: "agy-2" });
+  b.flush();
+  parse.mock.resetCalls();
+  assert.equal(a.get("pi-2").strictSessionId, "agy-2");
+  assert.equal(a.list().length, 2);
+  assert.equal(parse.mock.callCount(), 1);
+});
+
 test("a burst of changes is written once, soon, and a change that changes nothing is not written", async (t) => {
   const file = storeFile(t);
   const store = new SessionStore(file);
@@ -82,8 +99,8 @@ test("a burst of changes is written once, soon, and a change that changes nothin
 test("the bindings of many sessions are read whatever they take, and those of a month ago are dropped at a write", (t) => {
   const file = storeFile(t);
   const store = new SessionStore(file);
-  const commands = Array.from({ length: 20 }, (_, i) => ({ name: `command-${i}`, description: "x".repeat(100) }));
-  for (let i = 0; i < 300; i++) store.patch(`pi-${i}`, { strictSessionId: `agy-${i}`, availableCommands: commands });
+  for (let i = 0; i < 300; i++)
+    store.patch(`pi-${i}`, { strictSessionId: `agy-${i}`, forkBoundary: "x".repeat(2_600) });
   store.patch("old", { strictSessionId: "agy-old", updatedAt: Date.now() - 31 * 24 * 3_600_000 });
   store.flush();
   const later = new SessionStore(file);

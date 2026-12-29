@@ -97,15 +97,11 @@ test("unsupported, lossy, oversized, unclosed, disabled, and streaming diagrams 
   assert.match(plain(component.render(64)), /Mermaid · diagram/);
   const narrow = component.render(12);
   assert.ok(narrow.every((line) => tui.visibleWidth(line) <= 12));
-  assert.equal(
-    narrow
-      .slice(1, -1)
-      .map((line) => plain([line]).slice(2, -2))
-      .join("")
-      .replace(/\s/g, ""),
-    "flowchartLRA-->B",
+  assert.match(
+    plain(narrow).replace(/[\s╭─╮│╰╯]/g, ""),
+    /^Mermaid·source·needs\d+columnsflowchartLRA-->B$/,
+    "both the full reason for the fallback and the literal source",
   );
-  assert.doesNotMatch(plain(narrow), /· diagram/);
   assert.match(plain(component.render(64)), /Mermaid · diagram/);
   assert.match(plain(markdown(valid.slice(0, -4)).render(64)), /Mermaid · source/);
   assert.match(plain(markdown("````text\n" + valid + "\n````").render(64)), /flowchart LR/);
@@ -158,11 +154,12 @@ test("actual local thumbnails arrive asynchronously, resize safely, and leave so
   t.after(() => cache.dispose());
   const source = "![Local](assets/demo.png)";
   const box = card(source);
+  const caption = /Image ·[\s─╮│]+thumbnail/;
   for (const width of [80, 40, 24]) {
-    assert.doesNotMatch(plain(box.render(width)), /Image · thumbnail/);
+    assert.doesNotMatch(plain(box.render(width)), caption);
     for (let attempt = 0; attempt < 150 && !/[▀▄]/.test(plain(box.render(width))); attempt++) await pause(20);
     const lines = box.render(width);
-    assert.match(plain(lines), /Image · thumb/);
+    assert.match(plain(lines), caption);
     assert.match(plain(lines), /[▀▄]/);
     assert.ok(lines.every((line) => tui.visibleWidth(line) <= width));
     const rows = await renderedCells(lines, width);

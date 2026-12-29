@@ -1,10 +1,10 @@
 // Dashboard columns use different units and precision than the footer and elapsed-time labels.
 export function fmtTok(n: number | null | undefined): string {
   if (n === null || n === undefined || !Number.isFinite(n)) return "—";
-  const v = Math.max(0, n);
-  if (v < 1000) return String(Math.round(v));
+  const v = Math.max(0, Math.round(n));
+  if (v < 1000) return String(v);
   if (v < 10_000) return `${Number((v / 1000).toFixed(1))}k`;
-  if (v < 1_000_000) return `${Math.round(v / 1000)}k`;
+  if (v < 999_500) return `${Math.round(v / 1000)}k`;
   return `${Number((v / 1_000_000).toFixed(v < 10_000_000 ? 2 : 1))}M`;
 }
 
@@ -19,12 +19,12 @@ export function fmtUsd(n: number | null | undefined): string {
 
 export function fmtMs(ms: number | null | undefined): string {
   if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
-  const totalSec = Math.round(ms / 1000);
-  const m = Math.floor(totalSec / 60);
-  const s = totalSec % 60;
-  return s > 0 ? `${m}m${s}s` : `${m}m`;
+  if (Math.round(ms) < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 59_950) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
+  const seconds = Math.round(ms / 1000);
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return seconds % 60 ? `${minutes}m${seconds % 60}s` : `${minutes}m`;
+  return minutes % 60 ? `${Math.floor(minutes / 60)}h${minutes % 60}m` : `${minutes / 60}h`;
 }
 
 export function fmtRate(tps: number | null | undefined): string {

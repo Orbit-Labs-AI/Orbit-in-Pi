@@ -139,6 +139,16 @@ test("what the user said while the tool ran is never cut", (t) => {
   assert.match(textOf(fit(t, [], { steer: { text: "go on" } })), /go on/);
 });
 
+test("a long tool result is shortened before the system prompt change and the user's steer", (t) => {
+  const output = "log\n".repeat(40_000);
+  const changes = "a new tool: " + "Z".repeat(12_000);
+  const result = fit(t, [text(output)], { steer: { changes, text: "one more thing" } });
+  assertDelivered(result);
+  assert.ok(textOf(result).includes(changes));
+  assert.match(textOf(result), /PI SYSTEM PROMPT UPDATE[^]*USER STEERING MESSAGE[^]*one more thing/);
+  assert.equal(readFileSync(savedPath(result), "utf8"), output);
+});
+
 test("slicing by bytes never splits a character", () => {
   const mixed = "A中🚀B文🎉C";
   for (let bytes = 0; bytes <= Buffer.byteLength(mixed) + 2; bytes++)

@@ -20,6 +20,9 @@ const VIEWS = {
   mermaid: () => import("./mermaid-view.mjs"),
 };
 
+/** A document whose letters are smaller than this many pixels in this window opens with its words. */
+const READABLE = 9;
+
 const KEYS = { "+": 1, "=": 1, "-": -1, 0: 0 };
 
 const { reader, view: module, format, name, size } = document.body.dataset;
@@ -38,11 +41,15 @@ async function show() {
     size: Number(size),
     data: prepared && JSON.parse(prepared.textContent),
     source: new URL(`/.pi/source/${encodeURIComponent(name)}`, location.href).href,
-    changed: () => toolbar.update(),
+    changed() {
+      toolbar.update();
+      dispatchEvent(new Event("pi:moved"));
+    },
     activate(next) {
       view = next;
       toolbar.attach(next);
       takeKeys();
+      dispatchEvent(new Event("pi:moved"));
     },
     failed: (error) => ready.resolve(giveUp(error)),
     password: (wrong) => {
@@ -68,29 +75,62 @@ async function show() {
     notice.className = "reader-alert";
     notice.textContent = "Shown as text: " + reason.slice(0, 500);
     stage.before(notice);
-  } else if (written && module !== "lines") {
+  } else {
+    const second = written && module !== "lines" ? sourceOf : view.words && wordsOf;
+    if (second) await offer(second(view, options));
+  }
+
+  /** Puts another way to see the document behind a button and the key v, over the first one. */
+  async function offer({ isBetter, layer: name, names, open }) {
     const original = view;
     let layer;
-    toolbar.source(async () => {
+    let isChosen = false;
+    const turn = async (byUser) => {
+      isChosen ||= byUser;
+      const before = view;
+      const go = isBetter && distance(before);
       if (layer) {
-        view.dispose();
+        view.dispose?.();
         layer.remove();
         layer = undefined;
         options.activate(original);
-        return;
+      } else {
+        // A detached layer measures zero columns. Its first resize can move a line during a drag.
+        const overlay = stage.appendChild(document.createElement("section"));
+        overlay.className = "layer sheet-data waiting";
+        let text;
+        try {
+          text = await open(overlay);
+        } catch (error) {
+          overlay.remove();
+          throw error;
+        }
+        Object.assign(text, { layer: name, other: original.other });
+        layer = overlay;
+        layer.classList.remove("waiting");
+        options.activate(text);
       }
-      const overlay = document.createElement("section");
-      overlay.className = "layer sheet-data";
-      const text = await (await VIEWS.lines()).openView(overlay, { ...options, data: undefined });
-      layer = stage.appendChild(overlay);
-      options.activate(text);
-      text.root.focus();
-    });
+      go?.(view);
+    };
+    original.other = () => toolbar.toggleSource();
+    const show = toolbar.source(turn, names, !!isBetter);
+    if (!isBetter) return;
+    if (isBetter()) await show(false);
+    // It goes with the width of the window until the user decides.
+    let width = stage.clientWidth;
+    new ResizeObserver(async () => {
+      if (stage.clientWidth === width) return;
+      width = stage.clientWidth;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const isBusy = toolbar.busy || document.activeElement?.localName === "pi-replies" || !getSelection().isCollapsed;
+      if (!isChosen && !isBusy && isBetter() === !layer) await show(false);
+    }).observe(stage);
   }
   toolbar.attach(view);
   // Office sheets and slides use a canvas, which holds no text.
   globalThis.documentText = async () => (reason ? "Shown as text: " + reason + "\n" : "") + (await view.text());
-  // For answers to a passage: what is chosen, where it stands and where it is drawn, as far as the view can say.
+  // For answers to a passage: what is chosen, where it stands and where it is drawn, as far as the view can say. A view
+  // over the document says so with `layer`, and `other` leads from one of the two to the other.
   globalThis.documentView = () => view;
   addEventListener("pi:zoom", ({ detail }) => view.zoom(detail));
   addEventListener("keydown", (event) => {
@@ -102,6 +142,7 @@ async function show() {
     else if (event.key === "/" || (command && event.key === "f")) toolbar.startFind();
     else if (event.key === "g") toolbar.jump();
     else if (event.key === "o" && !command) toolbar.contents();
+    else if (event.key === "m" && !command) toolbar.more();
     else if (Object.hasOwn(KEYS, event.key)) view.zoom(KEYS[event.key]);
     else return;
     event.preventDefault();
@@ -112,8 +153,37 @@ async function show() {
   if (document.activeElement === document.body) takeKeys();
 }
 
-/** The arrow and page keys scroll whatever has the focus. */
+/** How far on a view is, to go about as far in another one of the same document. */
+function distance({ place: { at, of }, root }) {
+  const share = root ? root.scrollTop / root.scrollHeight : (at - 1) / of;
+  if (!share) return undefined;
+  return (view) => {
+    if (view.place.of === of) view.goTo(at);
+    else if (view.root) view.root.scrollTop = share * view.root.scrollHeight;
+    else view.goTo(1 + Math.floor(share * view.place.of));
+  };
+}
+
+const sourceOf = (_view, options) => ({
+  layer: "source",
+  names: ["Source", "Preview"],
+  open: async (stage) => (await VIEWS.lines()).openView(stage, { ...options, data: undefined }),
+});
+
+const wordsOf = (view, options) => ({
+  layer: "text",
+  names: ["Text", "Pages"],
+  isBetter: () => view.words.size() < READABLE,
+  async open(stage) {
+    const words = await view.words.open(stage, options);
+    const note = { text: "Words only", title: "Pictures and the layout are in Pages." };
+    return Object.assign(words, { note, text: () => view.text() });
+  },
+});
+
+/** The arrow and page keys scroll whatever has the focus. A comment that is being written keeps it. */
 function takeKeys() {
+  if (document.activeElement?.localName === "pi-replies") return;
   const scroller =
     stage.querySelector(".layer:last-child .scroller") ??
     stage.querySelector(".scroller") ??

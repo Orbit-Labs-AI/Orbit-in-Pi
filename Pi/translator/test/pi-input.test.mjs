@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { createInputHandler, ENTRY_TYPE } from "../pi/input.mjs";
-import { translationModel, translationReasoning } from "../pi/model.mjs";
+import { translationModel } from "../pi/model.mjs";
+import { LANGUAGE_INSTRUCTION } from "../shared/core.mjs";
 import { ENGLISH_ARTIFACT_PROMPT } from "./fixtures/language-gates.mjs";
 import { dir, harness } from "./fixtures/pi-input.mjs";
 
@@ -49,11 +50,9 @@ test("Pi replaces the prompt, preserves images, and appends its card only after 
   assert.equal(h.calls.length, 1);
   assert.equal(h.calls[0].context.tools, undefined);
   assert.equal(h.calls[0].options.reasoning, "medium", "Translation thinks at medium, not the session level");
-  assert.match(h.statuses[0][1], /Ctrl\+Alt\+C/);
-  assert.doesNotMatch(h.statuses[0][1], /translate-cancel/);
+  assert.deepEqual(h.statuses, [], "the prompt appears above the editor, not in the footer");
   assert.equal(h.entries[0][1].model, "test/translator");
   assert.equal(h.entries[0][1].thinkingLevel, "medium");
-  assert.deepEqual(h.statuses.at(-1), [ENTRY_TYPE, undefined]);
 });
 
 test("Pi input masks bare filenames and paths in one call without rechecking residual Chinese", async () => {
@@ -79,6 +78,110 @@ test("Pi input masks bare filenames and paths in one call without rechecking res
   assert.equal(h.calls.length, 1, "The finished reply is not sent for repair");
 });
 
+test("only the author's words and comments go for translation, with chip markers but no quotations or added paths", async () => {
+  const h = harness();
+  const quote = "[Reply #2] to “标题”:\n\n> 引文第一行\n> 引文第二行";
+  const tail = "[PDF #1: /文档/财报 2026.pdf]\n[Attached files stay as they are. Use /副本.]";
+  const body = "请检查 [PDF #1] 和[Reply #2]";
+  const event = { source: "interactive", text: `${body}\n\n${quote}\n\n为什么？\n\n${tail}` };
+  const typed = `${body}\n\n[Reply #2] 为什么？`;
+  let masked;
+  h.ctx.modelRegistry.streamSimple = (_model, context) => {
+    masked = context.messages[0].content[0].text;
+    return {
+      result: async () => ({
+        stopReason: "stop",
+        content: [
+          { type: "text", text: masked.replace("请检查", "Check").replace("和", "and ").replace("为什么？", "Why?") },
+        ],
+      }),
+    };
+  };
+  const result = await h.handler(event, h.ctx);
+  assert.equal(masked.replace(/__PT_[a-f\d]+_\d+__/gu, "•"), "请检查 • 和•\n\n•\n为什么？");
+  assert.equal(result.text, `Check [PDF #1] and [Reply #2]\n\n${quote}\n\nWhy?\n\n${tail}`);
+  h.deliver(result);
+  assert.equal(Object.hasOwn(result, "languageInstruction"), false);
+  assert.equal(h.entries[0][1].original, typed);
+  assert.equal(h.entries[0][1].translated, "Check [PDF #1] and [Reply #2]\n\n[Reply #2] Why?");
+  assert.doesNotMatch(JSON.stringify(h.entries), /引文|副本|财报/);
+  h.ctx.modelRegistry.streamSimple = () => assert.fail("same words, new attachments should reuse only the English");
+  writeFileSync(process.env.TRANSLATOR_CONFIG, JSON.stringify({ appendLanguageInstruction: true }));
+  try {
+    const other = event.text.replaceAll("引文", "新段落").replace("财报", "附录");
+    const cached = await h.handler({ ...event, text: other }, h.ctx);
+    assert.equal(
+      cached.text,
+      result.text
+        .replaceAll("引文", "新段落")
+        .replace("财报", "附录")
+        .replace("Why?", "Why?\n\n" + LANGUAGE_INSTRUCTION),
+    );
+    assert.equal(cached.languageInstruction, LANGUAGE_INSTRUCTION);
+    h.deliver(cached);
+    assert.equal(h.entries.at(-1)[1].languageInstruction, true, "only a flag belongs in the card");
+    assert.equal(h.entries.at(-1)[1].reused, true);
+  } finally {
+    rmSync(process.env.TRANSLATOR_CONFIG);
+  }
+  assert.deepEqual(await h.handler({ ...event, text: `Read [PDF #1]\n\n${quote}\n\nWhy?\n\n${tail}` }, h.ctx), {
+    action: "continue",
+  });
+});
+
+test("chips follow English word order, and an order about a passage does not swallow its quotation", async () => {
+  const h = harness();
+  const quote = "[Reply #3] to your answer:\n\n> The button is red.";
+  h.ctx.modelRegistry.streamSimple = (_model, context) => {
+    const text = context.messages[0].content[0].text
+      .replace(/参考 (\S+) 修改 (\S+)/u, "Change $2 to match $1")
+      .replace(/(\S+) 改成蓝色/u, "Turn $1 blue")
+      .replace("改成蓝色", "Turn it blue");
+    return { result: async () => ({ stopReason: "stop", content: [{ type: "text", text }] }) };
+  };
+  const text = `参考 [Image #1] 修改 [Image #2] [Reply #3]\n\n${quote}\n\n改成蓝色`;
+  const result = await h.handler({ text, source: "interactive" }, h.ctx);
+  assert.equal(result.text, `Change [Image #2] to match [Image #1] [Reply #3]\n\n${quote}\n\nTurn it blue`);
+});
+
+test("a missing chip blocks submission rather than losing a file or reply", async () => {
+  const h = harness();
+  const event = { source: "interactive", text: "解释 [PDF #1]\n\n[PDF #1: /tmp/report.pdf]" };
+  assert.deepEqual(await h.handler(event, h.ctx), { action: "handled" });
+  assert.equal(h.entries[0][1].original, "解释 [PDF #1]");
+  assert.match(h.entries[0][1].error, /protected literals/);
+});
+
+test("the disk determines where a path ends, also one with Chinese and blanks as macOS names a screenshot", async () => {
+  const h = harness();
+  h.ctx.cwd = dir;
+  const paths = ["文档/", '"会议 记录/"', "项目/前端"];
+  for (const path of paths) mkdirSync(join(dir, path.replaceAll('"', "")), { recursive: true });
+  const names = paths.join(" ");
+  assert.deepEqual(await h.handler({ text: `Read ${names}`, source: "interactive" }, h.ctx), { action: "continue" });
+  assert.equal(h.calls.length, 0);
+  let masked;
+  h.ctx.modelRegistry.streamSimple = (_model, context) => {
+    masked = context.messages[0].content[0].text;
+    return {
+      result: async () => ({ stopReason: "stop", content: [{ type: "text", text: masked.replace("检查", "Check") }] }),
+    };
+  };
+  const result = await h.handler({ text: `检查 ${names}`, source: "interactive" }, h.ctx);
+  assert.equal(result.text, `Check ${names}`);
+  assert.doesNotMatch(masked, /文档|会议|前端/);
+  // Pi pastes a file copied in Finder without quotes, a terminal escapes the blanks of a dragged one.
+  const shot = join(dir, "文档", "截屏2026-12-28 下午3.04.22.png");
+  writeFileSync(shot, "");
+  for (const path of [shot, shot.replaceAll(" ", "\\ "), `@${relative(dir, shot)}`]) {
+    const pasted = await h.handler({ text: `检查 ${path}，还有别的`, source: "interactive" }, h.ctx);
+    assert.equal(pasted.text, `Check ${path}，还有别的`);
+    assert.match(masked, /^检查 @?__PT_\w+，还有别的$/u, "one marker for the whole name");
+  }
+  await h.handler({ text: "针对 中文/英文", source: "interactive" }, h.ctx);
+  assert.match(masked, /中文\/英文/);
+});
+
 test("no model call or UI card for English, commands, or extension messages", async () => {
   const h = harness();
   for (const event of [
@@ -93,15 +196,20 @@ test("no model call or UI card for English, commands, or extension messages", as
   assert.equal(h.statuses.length, 0);
 });
 
-test("provider failures warn and BLOCK the prompt; original is only UI metadata", async () => {
+test("a failed prompt returns ahead of a draft with one warning card and no second notification", async () => {
   const h = harness({ failure: true });
+  let editor = "my next question";
+  h.ctx.ui.getEditorText = () => editor;
+  h.ctx.ui.setEditorText = (text) => {
+    editor = text;
+  };
   assert.deepEqual(await h.handler({ text: "请检查", source: "interactive" }, h.ctx), { action: "handled" });
   assert.equal(h.entries.length, 1);
   assert.equal(h.entries[0][1].original, "请检查");
   assert.equal(h.entries[0][1].translated, undefined);
-  assert.match(h.notifications[0][0], /NOT sent/);
-  assert.equal(h.notifications[0][1], "warning");
-  assert.deepEqual(h.statuses.at(-1), [ENTRY_TYPE, undefined]);
+  assert.match(h.entries[0][1].error, /NOT sent.*test failure.*back in the editor/);
+  assert.equal(editor, "请检查\n\nmy next question");
+  assert.deepEqual(h.notifications, []);
 });
 
 test("RPC users see both the original and translation without expanding anything", async () => {
@@ -191,20 +299,19 @@ test("after a refusal Pi asks the newest model of another family from the same p
   assert.throws(() => pick("claude-opus-5-5", ["claude-opus-4-1"]), /no sonnet model of p is available/);
 });
 
-test("thinking level is clamped to the model's supported levels like Pi's own", () => {
-  const model = (thinkingLevelMap) => ({ reasoning: true, thinkingLevelMap });
-  assert.equal(translationReasoning({ reasoning: false }, "medium"), undefined);
-  assert.equal(translationReasoning(model(undefined), "medium"), "medium");
-  assert.equal(translationReasoning(model(undefined), "max"), "high", "max/xhigh need an explicit mapping");
-  assert.equal(translationReasoning(model({ max: "max" }), "max"), "max");
-  assert.equal(translationReasoning(model({ xhigh: "xhigh" }), "max"), "xhigh");
-  assert.equal(translationReasoning(model({ medium: null }), "medium"), "high", "Nearest supported level above first");
-  assert.equal(translationReasoning(model({ medium: null, high: null }), "medium"), "low", "Then the nearest below");
-  assert.equal(
-    translationReasoning(model({ minimal: null, low: null, medium: null, high: null }), "low"),
-    undefined,
-    "Only off left: no reasoning option",
-  );
+test("a model gets the nearest thinking level it has, and none when it has none", async () => {
+  for (const [reasoning, thinkingLevelMap, sent, shown] of [
+    [true, undefined, "medium", "medium"],
+    [true, { medium: null }, "high", "high"],
+    [true, { medium: null, high: null }, "low", "low"],
+    [false, undefined, undefined, "off"],
+  ]) {
+    const h = harness();
+    h.ctx.model = { provider: "test", id: "translator", reasoning, thinkingLevelMap };
+    h.deliver(await h.handler({ text: "请检查", source: "interactive" }, h.ctx));
+    assert.equal(h.calls[0].options.reasoning, sent);
+    assert.equal(h.entries[0][1].thinkingLevel, shown);
+  }
 });
 
 test("an already-aborted host turn signal blocks input (not proof of SDK abort during preprocessing)", async () => {
@@ -279,8 +386,8 @@ test("owned cancellation blocks even a translator ignoring AbortSignal, without 
 });
 
 test("UI and runtime exceptions cannot trigger Pi's default fail-open behavior", async () => {
-  const h = harness();
-  h.ctx.ui.setStatus = () => {
+  const h = harness({ failure: true });
+  h.ctx.ui.setWidget = () => {
     throw new Error("UI failure");
   };
   h.ctx.ui.notify = () => {
@@ -292,11 +399,9 @@ test("UI and runtime exceptions cannot trigger Pi's default fail-open behavior",
 
 test("display persistence failure after delivery cannot undo submission or claim the prompt was not sent", async () => {
   const h = harness();
-  h.handler = createInputHandler({
-    appendEntry: () => {
-      throw new Error("Session closed");
-    },
-  });
+  h.pi.appendEntry = () => {
+    throw new Error("Session closed");
+  };
   const result = await h.handler({ text: "请检查", source: "interactive" }, h.ctx);
   assert.equal(result.action, "transform");
   h.deliver(result);
@@ -312,11 +417,7 @@ test("trace storage failure blocks before making a translation or main request",
   const result = await h.handler({ text: "请检查", source: "interactive" }, h.ctx);
   assert.equal(result.action, "handled");
   assert.equal(h.calls.length, 0);
-  assert.match(
-    h.notifications[0][0],
-    /^Prompt NOT sent: translation failed \(ENOTDIR: not a directory/,
-    "The failure names its cause",
-  );
+  assert.match(h.notifications[0][0], /^Prompt NOT sent: ENOTDIR: not a directory/, "The failure names its cause");
 });
 
 test("tree navigation invalidates pending input without late entries and leaves the handler reusable", async () => {

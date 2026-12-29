@@ -2,6 +2,31 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+### Accounts
+
+- **`/model` follows sign-ins in other Pi windows.** Sign in to or out of a saved account in one window, and its models appear or go in the others when you open `/model` again, also where `auth.json` is a link. A renewed token no longer rebuilds the whole list of accounts.
+- **Two windows that add an account at the same moment no longer lose a sign-in.** The second one tells you. Before, it replaced the first without a word.
+- A model list that Pi rejects no longer appears for the other accounts of that provider. Image models from an older saved OpenRouter list work offline as they do in Pi itself.
+
+### Credential guard
+
+- **Secrets stay masked after they change.** Tool results also hide keys and tokens that Pi Models has read between two calls, even if another Pi has replaced or removed them since. Addresses of public token services stay readable.
+- Keys and tokens are recognized in the spelling of URLs and JSON too, such as `1%2F%2F…`.
+- If `auth.json` cannot be read, the result that is held back names the file to repair.
+
+### Gemini Decision 1
+
+- **An impossible answer is an error, not a result.** This covers a probability, confidence or score out of range and a choice that is missing or unknown.
+- Requests at the same moment share one lookup of a key that a command supplies; two lookups at once could leave no usable key. If you remove a key and add it again, it starts without its old cooldown.
+
+### Shared by the Orbit plugins
+
+- **Updates.** The first new session after an update shows what changed since your last version, once, whether you used `pi update` or `pi install` with a version. `update.check` suggests `pi update` for Pi Models or its bundle, but `pi install` with the new version if the current one is pinned. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If Pi Models is installed on its own and in Orbit in Pi, uninstalling removes only the copy in use and leaves accounts, sign-ins and settings to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. An account you signed in to again meanwhile stays signed in. On a short screen you can read the question to its end before Enter agrees.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+
 ## 0.1.0 — 2026-12-24
 
 ### Changed

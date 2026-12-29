@@ -179,7 +179,7 @@ test("pending rasterization uses Unicode and updates when the image becomes read
   assert.ok(component.render(80).some(isImage));
 });
 
-test("non-placeholder backends keep nested and thinking math as text, but render closed streaming blocks", (t) => {
+test("non-placeholder backends keep nested and thinking math as text, but render closed streaming blocks", async (t) => {
   const { markdown, state } = fixture(t);
   tui.setCapabilities({ images: "kitty", trueColor: true, hyperlinks: false });
   for (const component of [
@@ -197,6 +197,7 @@ test("non-placeholder backends keep nested and thinking math as text, but render
   assert.ok(new tui.Markdown(String.raw`$$\frac{1}{2}$$`, 0, 0, plainTheme).render(80).some(isImage));
   state.requests.length = 0;
   state.images = false;
+  await Promise.resolve();
   assert.ok(
     !markdown(String.raw`$$\frac{1}{2}$$`)
       .render(80)

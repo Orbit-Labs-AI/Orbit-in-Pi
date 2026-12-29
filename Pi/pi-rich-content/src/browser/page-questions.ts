@@ -1,10 +1,8 @@
+import { plainLine, plainText } from "../kit/text.ts";
 import type { UserGestures } from "./gestures.ts";
-import { oneLine, type PageProblems } from "./page-problems.ts";
+import type { PageProblems } from "./page-problems.ts";
 import type { PageServer } from "./page-server.ts";
 import type { PageSession } from "./page-session.ts";
-
-/** An address in a question is shown this far; beyond it the question says how long it is. */
-const MAX_ADDRESS = 400;
 
 interface PageQuestionsOptions {
   readonly session: PageSession;
@@ -32,11 +30,10 @@ export class PageQuestions {
     this.#options = options;
   }
 
+  /** Never shortened: nobody can say yes to what they cannot see. */
   get text(): string | undefined {
     if (this.#asked !== undefined || !this.#leaving) return this.#asked;
-    const { address } = this.#leaving;
-    const long = address.length > MAX_ADDRESS ? ` of ${address.length} characters` : "";
-    return `Let the page open this address${long}? ${address.slice(0, MAX_ADDRESS)}`;
+    return `Let the page open this address?\n${this.#leaving.address}`;
   }
 
   /** Since when the user is asked about an address. A key that was meant for the page must not say yes to one. */
@@ -86,12 +83,12 @@ export class PageQuestions {
     const { events, gestures, problems, session } = this.#options;
     if (type === "confirm" && gestures.recent) {
       this.#leaving = undefined;
-      this.#asked = oneLine(message);
+      this.#asked = plainText(message).trim();
       session.wait();
       events.question();
       return;
     }
-    if (type === "alert") events.notice(oneLine(message));
+    if (type === "alert") events.notice(plainLine(message));
     if (type === "prompt") problems.add("prompt() cannot be answered here: ask with a field in the page.");
     if (type === "confirm") problems.add("confirm() is answered with no unless a click or key came before it.");
     const accept = type === "alert" || type === "beforeunload";

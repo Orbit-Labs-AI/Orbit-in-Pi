@@ -2,8 +2,8 @@ import { getCapabilities, hyperlink } from "@earendil-works/pi-tui";
 import { clickTarget } from "../files/open.ts";
 import { modifierHeld } from "../host/link-clicks.ts";
 import type { SessionScope } from "../host/scope.ts";
-import { chipText, replaceChips } from "../messages/chips.ts";
-import type { Quote } from "../replies/quote.ts";
+import { chipText, replaceChips, replaceParted } from "../messages/chips.ts";
+import type { Passage } from "../replies/reply.ts";
 import type { AttachmentItem, ChipTarget } from "./items.ts";
 
 /** What a click on a chip does. */
@@ -11,7 +11,8 @@ export interface ChipActions {
   /** Shows one of some attachments beside the chat; from there the others can be reached. */
   open(items: readonly AttachmentItem[], start: AttachmentItem): void;
   /** Shows a passage where it stands. */
-  show(quote: Quote): void;
+  show(quote: Passage): void;
+  edit(id: number): void;
 }
 
 /** Marks an address as one of ours; the system opens a file without looking at this part. */
@@ -35,9 +36,9 @@ export class ChipGroup {
   /** `items` makes what the viewer shows of the files among the targets, once somebody clicks. */
   set(targets: readonly ChipTarget[], items: () => readonly AttachmentItem[]): this {
     this.#items = items;
-    const same = ({ label, path, quote }: ChipTarget, index: number): boolean => {
+    const same = ({ label, path, quote, edit }: ChipTarget, index: number): boolean => {
       const last = this.#targets[index];
-      return label === last?.label && path === last.path && quote === last.quote;
+      return label === last?.label && path === last.path && quote === last.quote && edit === last.edit;
     };
     if (targets.length === this.#targets.length && targets.every(same)) return this;
     this.#targets = targets;
@@ -60,14 +61,19 @@ export class ChipGroup {
     if (!this.#targets.length) return rows;
     if (this.#last?.rows === rows) return this.#last.linked;
     const linked = rows.map((row) => replaceChips(row, (chip, shown) => this.link(shown, chipText(chip))));
+    for (let i = 1; i < linked.length; i++)
+      [linked[i - 1], linked[i]] = replaceParted(linked[i - 1]!, linked[i]!, (label, part) =>
+        this.link(part, label),
+      ) ?? [linked[i - 1]!, linked[i]!];
     this.#last = { rows, linked };
     return linked;
   }
 
   open(index: number, outside = modifierHeld()): void {
-    const { label, path, quote } = this.#targets[index] ?? {};
+    const { label, path, quote, edit } = this.#targets[index] ?? {};
     const { actions } = this.#links;
-    if (quote) actions.show(quote);
+    if (edit !== undefined) actions.edit(edit);
+    else if (quote) actions.show(quote);
     else if (outside && path) this.#links.openOutside(path);
     else {
       const items = this.#items();

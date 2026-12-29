@@ -65,6 +65,30 @@ test("a key that names a variable or a command is no secret; its local parts and
     assert.equal(hide(`see ${value}.`), `see ${marker(slot)}.`);
 });
 
+test("public token endpoints stay readable but token fields and URLs with credentials are still private", (t) => {
+  const endpoint = "https://example.invalid/oauth";
+  const privateValues = [
+    "https://example.invalid/?key=private",
+    "https://u:p@example.invalid/token",
+    "https://example.invalid/#private",
+    "https://example.invalid/actual-token",
+    "not-an-address-1234",
+  ];
+  const { hide } = setup(t, {
+    fixture: {
+      type: "oauth",
+      tokenEndpoint: endpoint,
+      env: { TOKEN_ENDPOINT: endpoint, TOKEN_URL: privateValues[0] },
+      token_uri: privateValues[1],
+      nested: { tokenEndpoint: privateValues[2] },
+      accessToken: privateValues[3],
+      other: { TOKEN_ENDPOINT: privateValues[4] },
+    },
+  });
+  assert.equal(hide(endpoint), endpoint);
+  for (const value of privateValues) assert.equal(hide(value), marker("fixture"));
+});
+
 test("placeholders of local servers stay readable; a short key is hidden only where it stands alone", (t) => {
   const placeholders = [
     "ollama",
@@ -149,6 +173,15 @@ test("names, maps, sets, bytes and objects that contain themselves cannot carry 
   assert.ok(details[ACCESS], "the tool's own object is left alone");
 });
 
+test("a secret is hidden as JSON and URLs write it", (t) => {
+  const { hide } = setup(t, {
+    google: { type: "oauth", refresh: REFRESH },
+    odd: key("synthetic-\ud800-half-a-character"),
+  });
+  for (const written of [encodeURIComponent(REFRESH), REFRESH.replaceAll("/", "\\/")])
+    assert.equal(hide(`refresh_token=${written}&x`), `refresh_token=${marker("google")}&x`);
+});
+
 test("a result that cannot be checked is withheld instead of passed on", (t) => {
   const { guard } = setup(t);
   const details = {
@@ -173,6 +206,25 @@ test("a refreshed token is hidden from the next result on, and the one it replac
   const reloaded = new CredentialGuard(new AuthFile(agentDir));
   assert.equal(reloaded.check({ content: [text(ACCESS)] }).content[0].text, ULTRA, "signed out, and Pi reloaded");
   assert.equal(setup(t, {}).hide(fresh), fresh, "another agent folder has secrets of its own");
+});
+
+test("account and decision reads protect intermediate credentials even after logout before the next result", (t) => {
+  const agentDir = tempDir(t);
+  const file = new AuthFile(agentDir);
+  const guard = new CredentialGuard(file);
+  writeFiles(agentDir, { "auth.json": { subscription: { type: "oauth", access: ACCESS, refresh: REFRESH } } });
+  file.signIns();
+  writeFiles(agentDir, { "auth.json": { decision: key(API_KEY) } });
+  file.read();
+  writeFiles(agentDir, { "auth.json": {} });
+  const reloaded = new CredentialGuard(new AuthFile(agentDir));
+  for (const instance of [reloaded, guard]) {
+    const result = instance.check({ content: [text(ACCESS)], details: [REFRESH, API_KEY] });
+    assert.deepEqual(result, {
+      content: [text(marker("subscription"))],
+      details: [marker("subscription"), marker("decision")],
+    });
+  }
 });
 
 test("an auth.json that is half written, deleted, or starts with a byte order mark hides what it should", (t) => {
@@ -310,7 +362,7 @@ test("a credential store that cannot be checked withholds results until it is re
   mkdirSync(file);
   const withheld = guard.check({ content: [text("unchecked")] });
   assert.equal(withheld?.isError, true);
-  assert.match(withheld.content[0].text, /withheld/);
+  assert.ok(withheld.content[0].text.includes(file), "it names the file to repair");
   rmSync(file, { recursive: true });
   writeFileSync(file, JSON.stringify(AUTH));
   assert.equal(guard.check({ content: [text(ACCESS)] }).content[0].text, ULTRA);

@@ -12,7 +12,7 @@ import { ASIDE_NOTE } from "../messages/chips.ts";
 import { lastAnswer } from "../messages/last-answer.ts";
 import { saidIn } from "./chat-passages.ts";
 import type { Mailbox } from "./mailbox.ts";
-import { gistOf, quoteFrom, type Quote } from "./quote.ts";
+import { gistOf, passageFrom, replyFrom, type Passage, type Reply } from "./reply.ts";
 
 /** The entry that makes a session a side conversation: it names the chat this one was asked from, and the passage. */
 const ENTRY = `${ID_PREFIX}.aside`;
@@ -27,7 +27,7 @@ const SHARE = 0.45;
 interface Origin {
   /** The chat it was asked from. */
   readonly session: string;
-  readonly quote: Quote | undefined;
+  readonly quote: Reply | undefined;
   /** What is older came along from the chat. */
   readonly since: string;
   /** Whether the user has said anything here. */
@@ -36,7 +36,7 @@ interface Origin {
 
 interface AsidesHost {
   /** Puts a passage at the prompt; false when the prompt cannot take one now. */
-  reply(quote: Quote): boolean;
+  reply(quote: Reply): boolean;
   /** Another program had the terminal: what was sent to it before is gone. */
   repaint(): void;
 }
@@ -49,6 +49,7 @@ export class Asides {
   readonly #scope: SessionScope;
   readonly #host: AsidesHost;
   readonly #mailbox: Mailbox;
+  #sending = false;
 
   constructor(scope: SessionScope, host: AsidesHost, mailbox: Mailbox) {
     this.#scope = scope;
@@ -78,7 +79,8 @@ export class Asides {
     if (origin.quote && !origin.asked && !reloaded) this.#host.reply(origin.quote);
   }
 
-  async open(quote: Quote): Promise<void> {
+  /** Whether one began. */
+  async open(quote: Reply): Promise<boolean> {
     const cli = piCli();
     const file = this.#scope.ctx.sessionManager.getSessionFile();
     const leaf = this.#scope.ctx.sessionManager.getLeafId();
@@ -87,7 +89,7 @@ export class Asides {
         ? "this one has not begun, or is not saved. Send a message in a saved session first."
         : "Pi runs inside another program. Start Pi directly in a terminal to use side conversations.";
       this.#scope.notify(`A side conversation is a copy of the chat, and ${why}`, "warning");
-      return;
+      return false;
     }
     try {
       this.#mailbox.listen(true);
@@ -99,40 +101,49 @@ export class Asides {
         ...parseArgs(process.argv.slice(2)).resumeFlags,
       ];
       if (!(await this.#beside(program))) await this.#over(program);
+      return true;
     } catch (error) {
       this.#scope.notify(`The side conversation did not start: ${errorMessage(error)}`, "warning");
+      return false;
     }
   }
 
   /** Hands a passage, or else the last answer, to the prompt of the main chat, and ends this one once it is there. */
-  async handBack(passage: Quote | undefined): Promise<void> {
+  async handBack(passages: Reply["passages"] | undefined): Promise<void> {
     const { ctx } = this.#scope;
     const origin = this.#origin;
     if (!ctx.isIdle()) {
       this.#scope.notify("Wait for this answer to finish before sending it back.", "warning");
       return;
     }
-    const quote = origin && this.#handed(passage, origin.since);
+    const quote = origin && this.#handed(passages?.[0], origin.since);
     if (!quote) {
       this.#scope.notify(
         "There is no answer to send back yet. Ask a question first, or select a passage to send back.",
       );
       return;
     }
-    const letter = this.#mailbox.send(origin.session, quote);
-    if (await this.#mailbox.arrived(letter)) {
-      if (this.#scope.live) ctx.shutdown();
-    } else
-      this.#scope.notify(
-        "The main chat is not open, or its prompt holds a command. The answer waits, and will be at its prompt then. Reopen the chat or finish the command.",
-        "warning",
-      );
+    if (this.#sending) return;
+    this.#sending = true;
+    try {
+      const rest = passages?.slice(1).map((part) => this.#handed(part, origin.since)!) ?? [];
+      const letter = this.#mailbox.send(origin.session, { passages: [quote, ...rest], comment: "" });
+      if (await this.#mailbox.arrived(letter)) {
+        if (this.#scope.live) ctx.shutdown();
+      } else
+        this.#scope.notify(
+          "The main chat is not open, or its prompt holds a command. The answer waits, and will be at its prompt then. Reopen the chat or finish the command.",
+          "warning",
+        );
+    } finally {
+      this.#sending = false;
+    }
   }
 
   /** What the main chat gets to know of a passage. What came along from there it knows already, and by the same name. */
-  #handed(passage: Quote | undefined, since: string): Quote | undefined {
+  #handed(passage: Passage | undefined, since: string): Passage | undefined {
     if (!passage)
-      return quoteFrom({ text: lastAnswer(this.#scope.ctx, since), source: { kind: "answer", title: ANSWERED } });
+      return passageFrom({ text: lastAnswer(this.#scope.ctx, since), source: { kind: "answer", title: ANSWERED } });
     if (saidIn(passage) < Date.parse(since)) return passage;
     const { title } = passage.source;
     const named = title.replace(/^(?:your answer|an earlier answer of yours)/, ANSWERED);
@@ -148,17 +159,17 @@ export class Asides {
     const entry = branch[at];
     if (entry?.type !== "custom" || !isRecord(entry.data) || typeof entry.data.session !== "string") return undefined;
     const asked = branch.slice(at).some((later) => later.type === "message" && later.message.role === "user");
-    return { session: entry.data.session, quote: quoteFrom(entry.data.quote), since: entry.timestamp, asked };
+    return { session: entry.data.session, quote: replyFrom(entry.data.quote), since: entry.timestamp, asked };
   }
 
   /** The chat as it is at this moment. It goes on meanwhile, and its later turns do not belong to the question. */
-  #fork(file: string, leaf: string, quote: Quote): string {
+  #fork(file: string, leaf: string, quote: Reply): string {
     const { sessionManager } = this.#scope.ctx;
     const copy = SessionManager.open(file, sessionManager.getSessionDir());
     const own = copy.createBranchedSession(leaf);
     if (!own) throw new Error("Pi did not save it.");
     copy.appendCustomEntry(ENTRY, { session: sessionManager.getSessionId(), quote });
-    copy.appendSessionInfo(`Aside: ${gistOf(quote.text).slice(0, MAX_NAME)}`);
+    copy.appendSessionInfo(`Aside: ${gistOf(quote.passages[0].text).slice(0, MAX_NAME)}`);
     return own;
   }
 

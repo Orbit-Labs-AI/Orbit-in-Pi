@@ -3,12 +3,12 @@ import { TemporaryFiles } from "../files/temporary.ts";
 import type { SessionScope } from "../host/scope.ts";
 import { command } from "../identity.ts";
 import { UsageError } from "../kit/command/hub.ts";
+import { confirmChange } from "../kit/lifecycle/interaction.ts";
 import { errorMessage, formatBytes, plural } from "../kit/text.ts";
 import { lastAnswer } from "../messages/last-answer.ts";
 import type { CopyTarget } from "./copy.ts";
 
 const MAX_BYTES = 256_000;
-const NAMED_HOSTS = 8;
 
 /** The subcommands that act on the latest completed answer: copy, source, preview and export. */
 export class AnswerCommands {
@@ -89,10 +89,10 @@ export class AnswerCommands {
 
   async #mayLoad(hosts: readonly string[], ctx: ExtensionCommandContext): Promise<boolean> {
     if (!hosts.length) return false;
-    const named = `${hosts.slice(0, NAMED_HOSTS).join(", ")}${hosts.length > NAMED_HOSTS ? ", …" : ""}`;
-    return ctx.ui.confirm(
+    return confirmChange(
+      ctx,
       "Load remote images for this preview?",
-      `Hosts: ${named}\n\nFetching contacts these hosts and any public HTTPS redirects. Requested URLs may contain query parameters. Decline to keep labeled image references.`,
+      `Hosts: ${hosts.join(", ")}\n\nFetching contacts these hosts and any public HTTPS redirects. Requested URLs may contain query parameters. Decline to keep labeled image references.`,
     );
   }
 }

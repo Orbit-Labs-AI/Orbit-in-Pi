@@ -1,8 +1,7 @@
 import { join } from "node:path";
 import type { AnyModel, ModelsStoreEntry, Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
 import { JsonFile } from "../host/json-file.ts";
-import { isRecord } from "../kit/json.ts";
-import { JobQueue } from "../kit/process-state.ts";
+import { isRecord, type JsonRecord } from "../kit/json.ts";
 import type { Alias } from "./alias.ts";
 import { SharedRequest } from "./shared-request.ts";
 
@@ -54,21 +53,22 @@ function storedCatalog(value: unknown, provider: string): ModelsStoreEntry | und
   };
 }
 
+function newestFirst(a: ModelsStoreEntry, b: ModelsStoreEntry): number {
+  return (b.lastModified ?? 0) - (a.lastModified ?? 0) || (b.checkedAt ?? 0) - (a.checkedAt ?? 0);
+}
+
 /**
  * The pi.dev catalog of a built-in provider. Pi keeps it fresh only while that provider is signed in, so its accounts do:
  * with one request for all of them, from the newest copy any slot of models-store.json holds.
  */
 class SharedCatalog implements Catalog {
   readonly #base: Provider;
-  readonly #stored: () => readonly unknown[];
-  readonly #request = new SharedRequest<void>();
-  readonly #writers = new JobQueue();
+  readonly #stored: (store?: Readonly<JsonRecord>) => readonly unknown[];
+  readonly #request = new SharedRequest();
   #models: readonly AnyModel[];
   #latest: ModelsStoreEntry | undefined;
-  #unsaved: ModelsStoreEntry | undefined;
-  #restored = "";
 
-  constructor(base: Provider, stored: () => readonly unknown[]) {
+  constructor(base: Provider, stored: (store?: Readonly<JsonRecord>) => readonly unknown[]) {
     this.#base = base;
     this.#stored = stored;
     this.#models = modelsOf(base);
@@ -78,54 +78,61 @@ class SharedCatalog implements Catalog {
     return this.#models;
   }
 
-  async restore(stored?: ModelsStoreEntry): Promise<void> {
-    const newest = this.#newest(stored);
-    const stamp = `${newest?.lastModified} ${newest?.checkedAt}`;
-    if (!newest || stamp === this.#restored) return;
-    this.#restored = stamp;
-    await this.#run({ stored: newest, allowNetwork: false, signal: new AbortController().signal });
-  }
-
-  async refresh({ stored, allowNetwork, force, signal, publish }: RefreshModelsContext): Promise<void> {
-    await this.restore(stored);
-    if (!allowNetwork || signal.aborted) return;
-    const first = !this.#request.running;
-    try {
-      const request = { stored: this.#newest(stored), allowNetwork, ...(force ? { force } : {}) };
-      await this.#request.join((shared) => this.#run({ ...request, signal: shared }), signal);
-    } catch (error) {
-      // One account reports for all of them.
-      if (first) throw error;
-    }
-    // A superseded publish returns false. The next waiting account then gets its turn.
-    await this.#writers.run(async () => {
-      const entry = this.#unsaved;
-      if (entry && !signal.aborted && (await publish({ persist: entry })) && this.#unsaved === entry)
-        this.#unsaved = undefined;
-    });
-  }
-
-  async #run(context: Omit<RefreshModelsContext, "publish">): Promise<void> {
-    await this.#base.refreshModels?.({
-      ...context,
-      publish: async ({ persist, update }) => {
-        if (context.signal.aborted) return false;
-        if (persist) this.#latest = this.#unsaved = persist;
-        if (update) {
-          update();
-          this.#models = modelsOf(this.#base);
-        }
+  async restore(store: Readonly<JsonRecord>): Promise<void> {
+    // No host refresh exists at registration time. Only already persisted data may be installed here.
+    await this.#run({
+      stored: this.#newest(undefined, store),
+      allowNetwork: false,
+      signal: new AbortController().signal,
+      publish: async ({ update }) => {
+        update?.();
         return true;
       },
     });
   }
 
-  /** A check of any copy counts for all. */
-  #newest(stored?: ModelsStoreEntry): ModelsStoreEntry | undefined {
-    const known = [...this.#stored(), stored, this.#latest].flatMap((copy) => storedCatalog(copy, this.#base.id) ?? []);
-    const [newest] = known.sort(
-      (a, b) => (b.lastModified ?? 0) - (a.lastModified ?? 0) || (b.checkedAt ?? 0) - (a.checkedAt ?? 0),
+  async refresh(context: RefreshModelsContext): Promise<void> {
+    if (context.signal.aborted) return;
+    if (!context.allowNetwork) return this.#run({ ...context, stored: this.#newest(context.stored) });
+    await this.#request.join(context, (shared) =>
+      this.#run({ ...shared, allowNetwork: true, stored: this.#newest(context.stored), force: context.force }),
     );
+  }
+
+  async #run(context: RefreshModelsContext): Promise<void> {
+    const { stored, signal, publish } = context;
+    if (signal.aborted || (!context.allowNetwork && !this.#needsRestore(stored))) return;
+    await this.#base.refreshModels?.({
+      ...context,
+      publish: async ({ persist, update }) => {
+        if (signal.aborted) return false;
+        // Pi's configured providers first offer the stored overlay, then the network publication.
+        if (!persist && !this.#needsRestore(stored)) return true;
+        return publish({
+          persist,
+          update: () => {
+            if (signal.aborted || (!persist && !this.#needsRestore(stored))) return;
+            if (update) {
+              update();
+              this.#models = modelsOf(this.#base);
+            }
+            this.#latest = persist ?? stored;
+          },
+        });
+      },
+    });
+  }
+
+  #needsRestore(stored?: ModelsStoreEntry): boolean {
+    return !!stored && (!this.#latest || newestFirst(stored, this.#latest) < 0);
+  }
+
+  /** A check of any copy counts for all. */
+  #newest(stored?: ModelsStoreEntry, store?: Readonly<JsonRecord>): ModelsStoreEntry | undefined {
+    const known = [...this.#stored(store), stored, this.#latest].flatMap(
+      (copy) => storedCatalog(copy, this.#base.id) ?? [],
+    );
+    const [newest] = known.sort(newestFirst);
     return newest && { ...newest, checkedAt: Math.max(...known.map(({ checkedAt = 0 }) => checkedAt)) };
   }
 }
@@ -150,7 +157,14 @@ class PersonalCatalog implements Catalog {
   async refresh(context: RefreshModelsContext): Promise<void> {
     const { stored, publish, allowNetwork, signal } = context;
     const restore = (): void => {
-      this.#own = storedCatalog(stored, this.#alias.id)?.models ?? [];
+      const models = storedCatalog(stored, this.#alias.id)?.models ?? [];
+      // Before Pi split the two OpenRouter image APIs, openrouter-images meant chat completions.
+      this.#own =
+        this.#base.id === "openrouter" && !models.some((model) => model.api === "openrouter-chat-images")
+          ? models.map((model) =>
+              model.api === "openrouter-images" ? { ...model, api: "openrouter-chat-images" } : model,
+            )
+          : models;
     };
     if (!(await publish({ update: restore })) || !allowNetwork || signal.aborted) return;
     await this.#base.refreshModels?.({
@@ -179,15 +193,24 @@ export class Catalogs {
     this.#siblings = siblings;
   }
 
-  async open(base: Provider, alias: Alias): Promise<Catalog> {
+  async restore(): Promise<void> {
+    if (!this.#shared.size) return;
+    const store = this.#store.read();
+    await Promise.all(
+      [...this.#shared].map(([base, catalog]) => this.#siblings(base).length && catalog.restore(store)),
+    );
+  }
+
+  open(base: Provider, alias: Alias): Catalog {
     // "configured" is Pi's mark of a catalog that is the same for every key.
     if (base.refreshModelsAuth !== "configured") return new PersonalCatalog(base, alias);
     let shared = this.#shared.get(base.id);
     if (!shared) {
-      shared = new SharedCatalog(base, () => [base.id, ...this.#siblings(base.id)].map((id) => this.#store.read()[id]));
+      shared = new SharedCatalog(base, (store = this.#store.read()) =>
+        [base.id, ...this.#siblings(base.id)].map((id) => store[id]),
+      );
       this.#shared.set(base.id, shared);
     }
-    await shared.restore();
     return shared;
   }
 }

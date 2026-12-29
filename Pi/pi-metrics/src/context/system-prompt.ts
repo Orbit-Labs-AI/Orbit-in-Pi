@@ -13,6 +13,7 @@ const PI_SECTIONS: ReadonlySet<string> = new Set([
   "addendum",
   "project_context",
   "skills",
+  "model",
   "cwd",
 ]);
 /** Sections that describe tools instead of declaring them. */

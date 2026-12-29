@@ -11,11 +11,11 @@ import { packageRoot } from "../../../../scripts/pi/runtime.mjs";
 import { readJson } from "../../../../scripts/pi/testkit/files.mjs";
 import { packedPackage } from "../../../../scripts/pi/testkit/packed.mjs";
 import { checkNotices } from "../../scripts/vendor-notices.mjs";
+import { documents } from "../support/documents.mjs";
 import { sdkPath } from "../support/host.mjs";
 import * as legacy from "../support/legacy-office.mjs";
 import * as office from "../support/office.mjs";
 import { word } from "../support/ooxml.mjs";
-import { fixture } from "../support/pages.mjs";
 import { toolDir } from "../support/pi.mjs";
 
 const { root, entry } = packedPackage(toolDir);
@@ -53,6 +53,7 @@ test("the packed plugin contains its kit, demos, readers and notices, not build 
     "src/kit/settings/store.ts",
     "src/kit/rex/client.ts",
     "src/pane/main.mjs",
+    "src/pane/pi-viewer.mjs",
     "assets/demo/overview.md",
     "assets/demo/math.md",
     "assets/demo/blocks.md",
@@ -75,8 +76,7 @@ test("the packed plugin contains its kit, demos, readers and notices, not build 
     assert.ok(!existsSync(join(root, name)), name);
   for (const field of ["scripts", "devDependencies", "orbit"]) assert.equal(manifest[field], undefined);
   assert.deepEqual(manifest.pi.extensions, ["./index.ts"]);
-  for (const name of ["pdfjs-dist", "@silurus/ooxml", "katex", "highlight.js"])
-    assert.equal(manifest.dependencies[name], undefined, `npm should not install a second copy of ${name}`);
+  assert.deepEqual(Object.keys(manifest.dependencies).sort(), ["@resvg/resvg-js", "@silvia-odwyer/photon-node"]);
   // Node does not strip types under node_modules. Use the very loader Pi uses there.
   const { createJiti } = createRequire(sdkPath)("jiti");
   const jiti = createJiti(import.meta.url, { moduleCache: false });
@@ -100,8 +100,10 @@ test("the packed plugin contains its kit, demos, readers and notices, not build 
 
 test("the installed Office reader opens all nine formats and a Word equation without development files", async (t) => {
   const { createJiti } = createRequire(sdkPath)("jiti");
-  const { PageBrowser } = await createJiti(import.meta.url).import(join(root, "src/browser/pages.ts"));
-  const reader = fixture(t, { scale: () => 1 }, PageBrowser);
+  const jiti = createJiti(import.meta.url);
+  const { PageBrowser: Browser } = await jiti.import(join(root, "src/browser/pages.ts"));
+  const { PageSession: Session } = await jiti.import(join(root, "src/browser/page-session.ts"));
+  const reader = documents(t, {}, { Browser, Session });
   const docx = word(
     '<w:p><w:r><w:t>OrbitText</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x+1</m:t></m:r></m:oMath></w:p>',
   );
@@ -109,6 +111,11 @@ test("the installed Office reader opens all nine formats and a Word equation wit
     const page = await reader.open("report." + format, data);
     assert.deepEqual(page.problems, [], format);
     assert.match(await reader.text(page), /OrbitText|Only a picture/, format);
+    if (format === "docx") {
+      await page.resize(320, 440);
+      await reader.waitFor(".layer .article", "e.textContent.includes('OrbitText')");
+      assert.deepEqual(page.problems, [], "the browser can load the text reader from the installed package");
+    }
   }
 });
 
@@ -130,6 +137,7 @@ test("the tarball includes notices for every bundled package and the upstream po
     notices("mermaid"),
     /github\.com\/kieler\/elkjs\/tree\/([\d.]+)[^]*npmjs\.com\/package\/elkjs\/v\/\1[^]*Eclipse Public License - v 2\.0/,
   );
+  assert.match(notices("marked-footnote"), /Copyright \(c\) 2023-2024 Stilearning/);
   assert.match(notices("pdfjs-dist"), /Copyright 2017 Google Inc\.[^]*Permission is hereby granted/);
   for (const path of notices("pdfjs-dist").match(/^[a-z_]+\/LICENSE\w*$/gm)) {
     assert.ok(existsSync(join(root, "vendor/pdfjs-dist", path)), path);

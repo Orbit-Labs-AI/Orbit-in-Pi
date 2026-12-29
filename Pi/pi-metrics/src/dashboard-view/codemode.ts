@@ -1,315 +1,342 @@
+import { cellWidth } from "../kit/layout/cells.ts";
+import { Line } from "../kit/layout/line.ts";
+import { List } from "../kit/layout/list.ts";
+import type { Look } from "../kit/layout/look.ts";
+import { pack } from "../kit/layout/pack.ts";
+import type { Reading } from "../kit/layout/reader.ts";
+import type { Action } from "../kit/layout/view.ts";
 import { plural } from "../kit/text.ts";
 import type { CodemodeInspection } from "../protocol/inspection.ts";
 import type { Question } from "../protocol/questions.ts";
-import type { CodemodeExecutionSummary, CodemodeSpanSummary, DashboardSnapshot } from "../protocol/snapshot.ts";
-import { field } from "./cells.ts";
-import type { DashboardHost, Frame, Hint, Tab, Update } from "./contract.ts";
-import { fmtMs, fmtTok, fmtUsd } from "./format.ts";
-import { Detail, History } from "./history.ts";
-import { page } from "./list.ts";
-import type { Palette } from "./palette.ts";
-import { chipBar, Selection, type Line, type Row } from "./rows.ts";
-import { group, tiles, type Group } from "./sheet.ts";
-import { callTable } from "./waterfall.ts";
+import type { CodemodeExecutionSummary, DashboardSnapshot } from "../protocol/snapshot.ts";
+import type { Preview, Surroundings, Tab, Update } from "./contract.ts";
+import { flow, tiles, type Remark } from "./figures.ts";
+import { fmtClock, fmtMs, fmtTok, fmtUsd } from "./format.ts";
+import { Detail, Glance, History, type Toward } from "./history.ts";
+import { belowFigures, indented, previewOf, type Block } from "./list-tab.ts";
+import { callColumns, callName, colorOf, extentOf, type Call, type Span } from "./waterfall.ts";
+
+/** From here on the scripts have a row of their own. */
+const SCRIPTED = 12;
+const AIRY = 16;
+const ZOOMS = [1, 2, 4, 8] as const;
 
 const STATUS_SIGNS = new Map([
   ["running", " ●"],
   ["error", " ✕"],
 ]);
-/** Scripts one can choose from at once. */
-const CHIPS = 8;
 
-/** What one script did, all its calls together. */
-function scriptGroup(
-  title: string,
-  run: CodemodeExecutionSummary,
-  costOfAll: number,
-  cols: number,
-  p: Palette,
-  names: number,
-): Group {
-  const tokens = run.modelUsageTokens ?? run.inclusiveUsageTokens;
-  return group(
-    title,
-    [
-      { name: "Work", value: fmtMs(run.totalWorkMs), remarks: ["of all calls together"] },
-      {
-        name: "Calls",
-        value: String(run.toolCount + run.modelCallCount),
-        remarks: [
-          run.toolCount > 0 && plural(run.toolCount, "tool"),
-          run.modelCallCount > 0 && plural(run.modelCallCount, "model"),
-        ],
-      },
-      Boolean(run.costUsd && run.costUsd !== costOfAll) && {
-        name: "Cost",
-        value: fmtUsd(run.costUsd),
-        remarks: [run.inclusiveUsageTokens && "with its tools"],
-      },
-      Boolean(tokens?.totalTokens) && {
-        name: "Tokens",
-        value: fmtTok(tokens?.totalTokens),
-        remarks: [
-          run.modelUsageTokens ? "of its models" : "with its tools",
-          `${fmtTok(tokens?.input)} input`,
-          `${fmtTok(tokens?.output)} output`,
-          Boolean(tokens?.cacheRead) && `${fmtTok(tokens?.cacheRead)} cached`,
-          Boolean(tokens?.cacheWrite) && `${fmtTok(tokens?.cacheWrite)} written`,
-        ],
-      },
-    ],
-    cols,
-    p,
-    {},
-    names,
-  );
-}
+const SCRIPT = "script";
+const SCRIPTS_TOWARD: Readonly<Record<string, Toward>> = { home: "oldest", "[": "older", "]": "newer", end: "latest" };
 
-/** One call, or the script itself when it called nothing. */
-function callGroup(
-  span: CodemodeSpanSummary | undefined,
-  details: CodemodeInspection | null,
-  cols: number,
-  p: Palette,
-  names: number,
-): Group {
-  const error = span?.error ?? details?.error;
-  return group(
-    span ? field(span, span.name) : "Script",
-    [
-      span !== undefined && {
-        name: "Time",
-        value: fmtMs(span.durationMs),
-        remarks: [
-          span.startOffsetMs === null
-            ? "began at an unknown time"
-            : `from ${fmtMs(span.startOffsetMs)} to ${fmtMs(span.endOffsetMs)}`,
-          span.status !== "ok" && p[span.status === "running" ? "accent" : "warn"](span.status),
-        ],
-      },
-      Boolean(span?.costUsd) && {
-        name: "Cost",
-        value: fmtUsd(span?.costUsd),
-        remarks: [Boolean(span?.tokens) && `${fmtTok(span?.tokens)} tokens`],
-      },
-      Boolean(error) && { name: "Error", remarks: [p.warn(`! ${field(span ?? details ?? {}, error ?? "")}`)] },
-      Boolean(details?.argsText) && {
-        name: "Arguments",
-        remarks: [p.fg2(field(details ?? {}, details?.argsText ?? ""))],
-      },
-      Boolean(details?.resultPreview) && {
-        name: "Result",
-        remarks: [p.fg2(field(details ?? {}, details?.resultPreview ?? ""))],
-      },
-      Boolean(details?.scriptCode) && { name: "Script", remarks: [field(details ?? {}, details?.scriptCode ?? "")] },
-    ],
-    cols,
-    p,
-    {},
-    names,
-  );
-}
-
+/** What a script or one of its calls did, on the time line of the script. */
 export class Codemode implements Tab {
   readonly label = "Codemode";
-  readonly short = "Cmd";
-  readonly hints: readonly Hint[] = [
-    ["[ ]", "script"],
-    ["End", "the latest"],
-    ["↑↓", "call"],
-    ["+ −", "zoom"],
-    ["Enter", "details"],
-    ["q", "close"],
-  ];
+  readonly about = "the calls of each script on one time line";
+  readonly beside = 200;
+  readonly #around: Surroundings;
   readonly #history: History<"codemode">;
   readonly #detail: Detail<Extract<Question, { kind: "codemode" }>>;
-  readonly #span = new Selection();
-  #selected = 0;
-  #zoom: 1 | 2 | 4 = 1;
-  #extent = 1;
+  readonly #glance = new Glance();
+  readonly #list: List<Call>;
+  readonly #laid = new WeakMap<CodemodeInspection, readonly Block[]>();
+  #snap: DashboardSnapshot | undefined;
+  /** The script on show; undefined goes on with the latest. */
+  #picked: string | undefined;
+  #calls: readonly Call[] = [];
+  #zoom: (typeof ZOOMS)[number] = 1;
 
-  constructor(host: DashboardHost) {
-    this.#history = new History(host, "codemode");
-    this.#detail = new Detail(host);
+  constructor(around: Surroundings) {
+    this.#around = around;
+    this.#history = new History(around, "codemode");
+    this.#detail = new Detail(around);
+    this.#list = new List<Call>(around, {
+      title: this.label,
+      items: () => this.#calls,
+      id: ({ id }) => id,
+      columns: callColumns(around.look, () => this.#shown),
+      empty: "",
+      detail: (call) => this.#read(call),
+    });
   }
 
-  badge({ codemode }: DashboardSnapshot) {
+  get actions(): readonly Action[] {
+    if (!this.#run) return [];
+    const key = (name: string, label: string, rank: number): Action => ({
+      key: name,
+      label,
+      rank,
+      run: () => void this.press(name, ""),
+    });
+    const { items } = this.#history;
+    return [
+      ...this.#list.actions,
+      ...(items.length > 1 || this.#history.first > 0
+        ? [key("[", "earlier script", 1), key("]", "later script", 1), key("s", "all scripts", 2)]
+        : []),
+      key("+", `${this.#zoom === 8 ? 8 : this.#zoom * 2}× zoom`, 3),
+      ...(this.#zoom > 1 ? [key("-", "less zoom", 3)] : []),
+    ];
+  }
+
+  badge({ codemode }: DashboardSnapshot): string {
     return codemode.activeCount ? ` ●${codemode.activeCount}` : "";
   }
-  get #current() {
-    return this.#history.items[this.#selected];
+
+  receive({ snapshot, delta }: Update): void {
+    if (delta.type === "snapshot") this.#detail.forget();
+    else if (snapshot.codemode === this.#snap?.codemode) return;
+    this.#snap = snapshot;
+    this.#history.update(snapshot.codemode.executions, snapshot.listTotals.codemode, delta.type === "snapshot");
+    this.#collect();
   }
 
-  receive({ snapshot }: Update) {
-    const previous = this.#current;
-    const { codemode } = snapshot;
-    this.#history.update(codemode.executions, snapshot.listTotals.codemode);
-    if (previous === this.#current) return;
-    if (previous && previous.callId !== this.#current?.callId) {
-      const followed = this.#history.items.findIndex((run) => run.callId === previous.callId);
-      if (followed >= 0) this.#selected = followed;
-      else {
-        this.#selected = Math.max(0, Math.min(this.#selected, this.#history.items.length - 1));
-        this.#span.index = 0;
-        this.#detail.clear();
-      }
+  press(key: string, text: string): boolean {
+    const zoom = ZOOMS.indexOf(this.#zoom);
+    const toward = SCRIPTS_TOWARD[key];
+    if (toward) this.#go(toward);
+    else if (key === "+" || key === "=") this.#zoom = ZOOMS[Math.min(zoom + 1, ZOOMS.length - 1)] ?? 1;
+    else if (key === "-") this.#zoom = ZOOMS[Math.max(zoom - 1, 0)] ?? 1;
+    else if (key === "s") this.#pick();
+    else return this.#list.press(key, text);
+    return true;
+  }
+
+  scroll(rows: number): void {
+    this.#list.scroll(rows);
+  }
+
+  draw(width: number, rows: number, look: Look): Line[] {
+    const run = this.#run;
+    if (!run)
+      return indented([
+        look.fg("text", look.bold("No script yet")),
+        ...flow(["Compare the calls of a codemode script on one time line."], width - 3, look),
+      ]);
+    const scripts = rows >= SCRIPTED && this.#history.items.length > 1 ? [this.#scripts(width, look)] : [];
+    const top = scripts.length && rows >= AIRY ? [...scripts, new Line()] : scripts;
+    const list = belowFigures((room) => this.#figures(run, room, look), this.#list, width, rows - top.length, look);
+    return [...top, ...list];
+  }
+
+  preview(): Preview | undefined {
+    if (!this.#run) return undefined;
+    return previewOf(
+      this.#list,
+      this.#glance,
+      ({ id, run }) => `${run.callId} ${id}`,
+      (call) => this.#read(call),
+    );
+  }
+
+  get #index(): number {
+    const { items } = this.#history;
+    const at = this.#picked === undefined ? -1 : items.findIndex(({ callId }) => callId === this.#picked);
+    return at < 0 ? items.length - 1 : at;
+  }
+
+  get #run(): CodemodeExecutionSummary | undefined {
+    return this.#history.items[this.#index];
+  }
+
+  /** The number of a script, counted from the first of the branch. */
+  #number(index: number): number {
+    return (this.#history.reading ? this.#history.first : (this.#snap?.codemode.firstRun ?? 0)) + index + 1;
+  }
+
+  /** Zoomed, the time line begins shortly before the selected call. */
+  get #shown(): Span {
+    const run = this.#run;
+    const extent = run ? extentOf(run) : 1;
+    const length = extent / this.#zoom;
+    const start = (this.#list.selected?.span?.startOffsetMs ?? 0) - length / 8;
+    const from = Math.max(0, Math.min(start, extent - length));
+    return { from, to: from + length };
+  }
+
+  #collect(): void {
+    const run = this.#run;
+    this.#calls = run
+      ? [
+          { id: SCRIPT, name: `Script ${this.#number(this.#index)}`, run },
+          ...run.spans.map((span) => ({ id: span.spanId, name: span.name, run, span })),
+        ]
+      : [];
+  }
+
+  #choose(index: number): void {
+    const { items, reading } = this.#history;
+    this.#picked = index === items.length - 1 && !reading ? undefined : items[index]?.callId;
+    this.#collect();
+    this.#list.select(SCRIPT);
+  }
+
+  #go(toward: Toward): void {
+    const last = this.#history.items.length - 1;
+    const at = this.#index;
+    const choose = (index: number): void => this.#choose(index);
+    if (this.#history.turn(toward, at === (toward === "older" ? 0 : last), choose)) return;
+    const next = { oldest: 0, older: at - 1, newer: at + 1, latest: last }[toward];
+    choose(Math.max(0, Math.min(next, last)));
+  }
+
+  /** The scripts around the one on show, and all of them behind "More". */
+  #scripts(width: number, look: Look): Line {
+    const at = this.#index;
+    const chips = this.#history.items.map(({ status }, index) => ({
+      index,
+      label: `${this.#number(index)}${STATUS_SIGNS.get(status) ?? ""}`,
+      ...(index === at ? {} : { rank: Math.abs(index - at) }),
+    }));
+    const more = (count: number): string => ` More ${count} `;
+    const name = "Script";
+    const { rows, hidden } = pack(chips, width - name.length - 3, {
+      width: ({ label }) => cellWidth(label) + 2,
+      more: (count) => cellWidth(more(count)),
+    });
+    const line = new Line(`  ${look.fg("muted", name)} `);
+    for (const { index, label } of rows[0] ?? []) {
+      const text = ` ${label} `;
+      const drawn = index === at ? look.bg("selectedBg", look.fg("accent", look.bold(text))) : look.fg("muted", text);
+      line.add(drawn, () => this.#choose(index));
     }
-    this.#measure();
+    if (hidden.length) line.add(look.fg("accent", more(hidden.length)), () => this.#pick());
+    return line;
   }
 
-  #measure() {
-    const run = this.#current;
-    this.#extent = Math.max(1, run?.wallMs ?? 0);
-    for (const span of run?.spans ?? [])
-      this.#extent = Math.max(this.#extent, span.endOffsetMs ?? (span.startOffsetMs ?? 0) + span.durationMs);
+  #pick(): void {
+    const { look, back } = this.#around;
+    const scripts = () => this.#history.items.map((run, index) => ({ run, index })).toReversed();
+    const list = new List<ReturnType<typeof scripts>[number]>(this.#around, {
+      title: "Scripts",
+      items: scripts,
+      id: ({ run }) => run.callId,
+      columns: [
+        {
+          head: "script",
+          min: 8,
+          cell: ({ run, index }) => `${this.#number(index)}${STATUS_SIGNS.get(run.status) ?? ""}`,
+        },
+        {
+          head: "began",
+          align: "right",
+          cell: ({ run }) => fmtClock(run.startedAtMs),
+          paint: (text) => look.fg("muted", text),
+        },
+        { head: "time", align: "right", cell: ({ run }) => fmtMs(run.wallMs) },
+        { head: "calls", align: "right", cell: ({ run }) => String(run.spans.length) },
+        { head: "cost", align: "right", rank: 1, cell: ({ run }) => (run.costUsd ? fmtUsd(run.costUsd) : "") },
+      ],
+      empty: "",
+      choose: {
+        label: "show",
+        run: ({ index }) => {
+          back();
+          this.#choose(index);
+        },
+      },
+    });
+    list.select(this.#run?.callId ?? "");
+    this.#around.open(list);
   }
 
-  #inspect() {
-    const run = this.#current;
-    if (!this.#detail.open || !run) return;
-    const spanId = run.spans[this.#span.index]?.spanId;
-    const last = this.#detail.target;
-    if (last?.callId === run.callId && last.spanId === spanId && this.#detail.value) return;
-    this.#detail.load({ kind: "codemode", callId: run.callId, spanId });
-  }
-
-  #select(index: number) {
-    this.#selected = index;
-    this.#span.index = 0;
-    this.#detail.clear();
-    this.#measure();
-    this.#inspect();
-  }
-
-  #switchRun(key: string) {
-    const history = this.#history;
-    const last = Math.max(0, history.items.length - 1);
-    if (history.first > 0 && (key === "home" || (key === "[" && this.#selected === 0))) {
-      history.go(key === "home" ? 0 : history.first - 1, "older", (index) => this.#select(index));
-    } else if (key === "end") {
-      history.resume();
-      this.#select(Math.max(0, history.items.length - 1));
-    } else if (history.reading && key === "]" && this.#selected >= last) {
-      history.go(history.last + 1, "newer", (index) => this.#select(index));
-    } else if (key === "home") this.#select(0);
-    else this.#select(Math.max(0, Math.min(last, this.#selected + (key === "[" ? -1 : 1))));
-  }
-
-  press(key: string) {
-    if (["[", "]", "home", "end"].includes(key)) return this.#switchRun(key);
-    if (key === "+" || key === "=") this.#zoom = this.#zoom === 1 ? 2 : 4;
-    if (key === "-") this.#zoom = this.#zoom === 4 ? 2 : 1;
-    if (key === "escape") this.#detail.open = false;
-    if (key === "enter") {
-      this.#detail.open = !this.#detail.open;
-      this.#inspect();
-    }
-    if (key === "up" || key === "down") {
-      this.#span.move(key, this.#current?.spans.length ?? 0);
-      this.#inspect();
-    }
-  }
-
-  /** The number of the script on display, counted from the first of the branch. */
-  #number({ codemode }: DashboardSnapshot, index: number): number {
-    return (this.#history.reading ? this.#history.first : codemode.firstRun) + index + 1;
-  }
-
-  #tiles(snap: DashboardSnapshot, run: CodemodeExecutionSummary, cols: number, p: Palette): string[] {
-    const { activeCount, liveToolConcurrency, liveModelCallConcurrency, totalExecutions } = snap.codemode;
-    const { peakConcurrency, totalModelCallCostUsd } = snap.codemode;
-    const atWork = [
-      liveToolConcurrency > 0 && plural(liveToolConcurrency, "tool"),
-      liveModelCallConcurrency > 0 && plural(liveModelCallConcurrency, "model"),
-    ].filter(Boolean);
+  #figures(run: CodemodeExecutionSummary, width: number, look: Look): string[] {
+    const { codemode } = this.#snap!;
+    const { activeCount, liveToolConcurrency: atTools, liveModelCallConcurrency: atModels } = codemode;
     const speedup = run.wallMs > 0 ? run.totalWorkMs / run.wallMs : 1;
-    const faster = `${speedup.toFixed(1)}× faster`;
     return tiles(
       [
         activeCount
           ? {
               name: "Scripts running",
               value: String(activeCount),
-              tone: "accent",
-              remarks: [atWork.length > 0 && `${atWork.join(" and ")} at work`, atWork.join(", ")],
+              color: "accent",
+              remarks: [atTools > 0 && plural(atTools, "tool"), atModels > 0 && plural(atModels, "model")],
             }
-          : { name: "Scripts", value: String(totalExecutions) },
+          : { name: "Scripts", value: String(codemode.totalExecutions) },
         {
-          name: `Script ${this.#number(snap, this.#selected)}`,
+          name: `Script ${this.#number(this.#index)}`,
           value: fmtMs(run.wallMs),
-          tone: run.status === "error" ? "warn" : undefined,
-          remarks: speedup > 1.05 ? [`${faster} than one by one`, faster] : [],
+          color: run.status === "error" ? "warning" : undefined,
+          remarks: [speedup > 1.05 && `${speedup.toFixed(1)}× faster than one by one`],
         },
         {
           name: "Calls at once",
           value: String(run.peakConcurrency),
-          remarks: [peakConcurrency > run.peakConcurrency && `${peakConcurrency} in another script`],
+          remarks: [codemode.peakConcurrency > run.peakConcurrency && `${codemode.peakConcurrency} in another script`],
         },
-        totalModelCallCostUsd > 0 && {
+        codemode.totalModelCallCostUsd > 0 && {
           name: "Cost of models",
-          value: fmtUsd(totalModelCallCostUsd),
-          remarks: [totalExecutions > 1 && "in all scripts"],
+          value: fmtUsd(codemode.totalModelCallCostUsd),
+          remarks: [codemode.totalExecutions > 1 && "in all scripts"],
         },
       ],
-      cols,
-      p,
+      width,
+      look,
+      true,
     );
   }
 
-  #chips({ cols, p, snap }: Frame): Line {
-    const executions = this.#history.items;
-    const shown = Math.min(executions.length, CHIPS);
-    const first = Math.max(0, Math.min(this.#selected - 2, executions.length - shown));
-    const chips = executions.slice(first, first + shown).map((run, k) => ({
-      label: `${this.#number(snap, first + k)}${STATUS_SIGNS.get(run.status) ?? ""}`,
-      on: first + k === this.#selected,
-      click: () => this.#select(first + k),
-    }));
-    const bar = chipBar("Script", chips, cols, p);
-    const { note } = this.#history;
-    return note ? bar.add(p.warn(`  ${note}`)) : bar;
-  }
-
-  draw(frame: Frame): Row[] {
-    const { snap, cols, p } = frame;
-    const run = this.#current;
-    if (!run)
-      return [p.fg(p.bold("No script yet")), p.muted("  The calls of a codemode script appear here on one time line.")];
-    const calls = callTable(cols, p, this.#extent / this.#zoom);
-    const span = run.spans[this.#span.at(run.spans.length)];
-    const { open, value, loading } = this.#detail;
-    const below = [
-      scriptGroup(
-        `Script ${this.#number(snap, this.#selected)}`,
-        run,
-        snap.codemode.totalModelCallCostUsd,
-        cols,
-        p,
-        calls.names,
-      ),
+  #read(call: Call): Reading {
+    const { run, span } = call;
+    const status = span?.status ?? run.status;
+    const question = { kind: "codemode" as const, callId: run.callId, ...(span ? { spanId: span.spanId } : {}) };
+    const answer = this.#detail.of(question, status);
+    const facts = [
+      status !== "ok" && ([colorOf(call), status] as const),
+      ...(span ? spanFacts(span) : scriptFacts(run)),
     ];
-    if (open) below.unshift(callGroup(span, loading ? null : value, cols, p, calls.names));
-    return page(
-      frame,
-      [
-        ...this.#tiles(snap, run, cols, p),
-        "",
-        ...(this.#history.items.length > 1 || this.#history.note ? [this.#chips(frame), ""] : []),
-      ],
-      {
-        head: calls.head(this.#zoom > 1 ? `Calls, ${this.#zoom}× zoom` : "Calls"),
-        items: run.spans,
-        selection: this.#span,
-        minimum: 4,
-        empty: "It called neither tools nor models.",
-        render: (item) => calls.row(item),
-        click: (index) => {
-          this.#span.index = index;
-          this.#detail.open = true;
-          this.#inspect();
-        },
-      },
-      below,
-    );
+    return {
+      title: callName(call),
+      head: [(width, look) => flow(facts, width, look)],
+      body: answer === undefined ? "Reading…" : answer ? this.#body(answer, call) : "Nothing more is known of it.",
+    };
   }
+
+  #body(answer: CodemodeInspection, { span }: Call): readonly Block[] {
+    const known = this.#laid.get(answer);
+    if (known) return known;
+    const part = (title: string, text: string | null): Block[] =>
+      text ? [(_width, look) => [look.fg("text", look.bold(title))], text, ""] : [];
+    const parts = [
+      ...part("Error", answer.error),
+      ...(span ? part("Arguments", answer.argsText) : part("Script", answer.scriptCode)),
+      ...part("Result", answer.resultPreview),
+    ];
+    const blocks = parts.length
+      ? parts
+      : [span ? "It was given nothing." : "Its text stands in the turn that called it."];
+    this.#laid.set(answer, blocks);
+    return blocks;
+  }
+}
+
+function spanFacts(span: NonNullable<Call["span"]>): Remark[] {
+  const { startOffsetMs, endOffsetMs, durationMs, costUsd, tokens, model } = span;
+  return [
+    ["text", fmtMs(durationMs)],
+    startOffsetMs === null
+      ? "began at an unknown time"
+      : endOffsetMs === null
+        ? `since ${fmtMs(startOffsetMs)}`
+        : `from ${fmtMs(startOffsetMs)} to ${fmtMs(endOffsetMs)}`,
+    model,
+    Boolean(costUsd) && ["text", fmtUsd(costUsd)],
+    Boolean(tokens) && `${fmtTok(tokens)} tokens`,
+  ];
+}
+
+function scriptFacts(run: CodemodeExecutionSummary): Remark[] {
+  const tokens = run.modelUsageTokens ?? run.inclusiveUsageTokens;
+  return [
+    ["text", fmtMs(run.wallMs)],
+    `${fmtMs(run.totalWorkMs)} of work`,
+    run.toolCount > 0 && plural(run.toolCount, "tool call"),
+    run.modelCallCount > 0 && plural(run.modelCallCount, "model call"),
+    `${run.peakConcurrency} at once`,
+    Boolean(run.costUsd) && ["text", fmtUsd(run.costUsd)],
+    Boolean(tokens?.totalTokens) &&
+      `${fmtTok(tokens?.totalTokens)} tokens${run.modelUsageTokens ? "" : " with its tools"}`,
+    Boolean(tokens?.cacheRead) && `${fmtTok(tokens?.cacheRead)} cached`,
+  ];
 }

@@ -195,6 +195,8 @@ export async function benchmarkViewer(plugin, name) {
   // --plugin can point to a checkout from before the gallery and display were separated.
   const display = "src/viewer/terminal-display.ts";
   const TerminalDisplay = existsSync(join(plugin, display)) ? (await load(display)).TerminalDisplay : undefined;
+  const panels = "src/pane/dock.ts";
+  const Panel = existsSync(join(plugin, panels)) ? (await load(panels)).Panel : undefined;
   const launches = mock.method(Chrome, "launch");
   const cleanups = [];
   sdk.initTheme("dark", false);
@@ -218,7 +220,9 @@ export async function benchmarkViewer(plugin, name) {
       if (name === "document-scroll" && extension === "html") continue;
       const viewer = new SessionViewer(
         scope,
-        TerminalDisplay ? (chat) => new TerminalDisplay(scope, chat, () => {}) : { measure() {} },
+        TerminalDisplay
+          ? (chat) => new TerminalDisplay(scope, chat, () => {}, Panel && new Panel(scope))
+          : { measure() {} },
       );
 
       try {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import fs, { writeFileSync } from "node:fs";
+import fs, { symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,6 +8,43 @@ import { cleanUp } from "../../../../scripts/pi/testkit/cleanup.mjs";
 import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { AuthWatcher } from "../../src/host/auth-watcher.ts";
+import { apiKey, oauth } from "../support/accounts.mjs";
+import { openAccounts } from "../support/registered.mjs";
+
+test("sibling accounts share one catalog read, and a token rotation needs no catalog or selector refresh", async (t) => {
+  const channels = Array.from({ length: 12 }, (_, index) => ({
+    id: "deepseek-api-" + (index + 2),
+    base: "deepseek",
+    account: "Team " + index,
+    auth: "api_key",
+  }));
+  const stat = t.mock.method(fs, "statSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const reads = () =>
+    stat.mock.calls.filter(({ arguments: [path] }) => String(path).endsWith("/models-store.json")).length;
+  const [first, second] = channels;
+  const auth = { [first.id]: apiKey("old"), [second.id]: apiKey("other") };
+  const { accounts, signIn } = await openAccounts(t, { channels, auth });
+  assert.equal(reads(), 1);
+  const refreshed = [];
+  await accounts.start({
+    refresh: async ({ providers, allowNetwork }) => {
+      refreshed.push([providers, allowNetwork]);
+      return { aborted: false, errors: new Map() };
+    },
+  });
+  signIn({ ...auth, [first.id]: apiKey("rotated") });
+  await accounts.apply();
+  assert.equal(reads(), 1);
+  assert.deepEqual(refreshed, []);
+  signIn({ [first.id]: oauth("changed kind") });
+  await accounts.apply();
+  assert.deepEqual(refreshed, [[[first.id, second.id], false]]);
+});
 
 /** A watcher on auth.json in a folder, and how often it reported a change. */
 function watching(t, folder) {
@@ -66,6 +103,17 @@ test(
     await until(() => sessions.every(({ seen }) => seen.count), "every change");
   },
 );
+
+test("a sign-in in another Pi is seen where auth.json is a link to a file elsewhere", { timeout: 8000 }, async (t) => {
+  const [folder, elsewhere] = [tempDir(t), tempDir(t)];
+  writeFileSync(join(elsewhere, "credentials.json"), "{}");
+  symlinkSync(join(elsewhere, "credentials.json"), join(folder, "auth.json"));
+  const { watcher, seen } = watching(t, folder);
+  watcher.start();
+  await until(() => seen.count === 1, "the look after the start");
+  writeFileSync(join(folder, "auth.json"), '{"deepseek": {}}');
+  await until(() => seen.count > 1, "the change");
+});
 
 test("after a sign-in the file is looked at even where nothing can be watched, but not once the session ended", (t) => {
   const { watcher, seen } = watching(t, join(tempDir(t), "no-such-folder"));

@@ -1,4 +1,4 @@
-import { DOMParser, type Document, type Element, type Node } from "@xmldom/xmldom";
+import xmldom, { type Document, type Element, type Node } from "@xmldom/xmldom";
 import katex from "katex";
 import { MathLayout, URL_TEXT, fail, type Box, type TextMathLayout } from "./math-layout.ts";
 
@@ -94,7 +94,7 @@ function text(node: Element): string {
 function parseMarkup(markup: string): Document {
   if (markup.length > MAX_MARKUP || /<!|<\?/u.test(markup)) fail();
   // Throw even on warnings: xmldom must neither repair a partial tree nor log.
-  const document = new DOMParser({ onError: fail }).parseFromString(markup, "application/xml");
+  const document = new xmldom.DOMParser({ onError: fail }).parseFromString(markup, "application/xml");
   let count = 0;
   const visit = (node: Node, depth: number): void => {
     if (++count > MAX_NODES || depth > MAX_DEPTH) fail();

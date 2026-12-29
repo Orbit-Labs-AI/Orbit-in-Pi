@@ -56,9 +56,15 @@ test("a live tick moves the figures of the running request and its scripts, and 
   const live = { activeCount: 1, executions: [last, "new"].map((callId) => ({ callId, status: "running" })) };
   const next = applyDashboardDelta(
     snapshot({ codemode: { activeCount: 0, executions } }),
-    tick({ activeTtftMs: 550, liveObsTps: 95, effTps: null, codemodeLive: live }),
+    tick({ waitingMs: null, activeTtftMs: 550, liveObsTps: 95, effTps: null, codemodeLive: live }),
   );
-  assert.deepEqual(next.telemetry.latency, { meanTtftMs: 5, activeTtftMs: 550, liveObsTps: 95, effTps: null });
+  assert.deepEqual(next.telemetry.latency, {
+    meanTtftMs: 5,
+    waitingMs: null,
+    activeTtftMs: 550,
+    liveObsTps: 95,
+    effTps: null,
+  });
   assert.deepEqual([next.version, next.session.status, next.codemode.activeCount], [9, "working", 1]);
   const { executions: shown } = next.codemode;
   assert.deepEqual([shown.length, shown[0].callId, shown.at(-1).callId], [CODEMODE_HISTORY, "c1", "new"]);

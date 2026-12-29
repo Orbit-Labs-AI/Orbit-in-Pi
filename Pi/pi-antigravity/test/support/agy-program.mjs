@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { runCommand } from "./agy-commands.mjs";
 import { answer, AgyData, prompt as promptStep, RUNNING, toolCall } from "./agy-data.mjs";
 
-// `agy` for tests: it speaks ACP as AGY 1.6.1 does and plays the scenario in the file it is given.
+// `agy` for tests: it speaks ACP as AGY 1.6.4 does and plays the scenario in the file it is given.
 
 const [, , scenarioFile, ...argv] = process.argv;
 const scenario = JSON.parse(readFileSync(scenarioFile, "utf8"));
@@ -37,14 +37,18 @@ if (scenario.failStrict && profile === "strict") {
   process.exit(2);
 }
 
-const commands =
-  scenario.commands?.[profile] ??
-  (profile === "strict" ? ["plan", "learn"] : ["swarm", "boost", "teamwork", "goal", "compact", "plan"]);
+const WORKFLOWS = ["swarm", "boost", "teamwork", "goal", "schedule", "browser", "grill-me"];
+const OFFERED = { strict: ["compact", "plan", "learn", "usage"] };
+OFFERED.orchestration = [...WORKFLOWS, ...OFFERED.strict];
+/** What AGY lists; a command is a name, or all AGY says of one. Null in a scenario: it lists nothing. */
+const commands = scenario.commands?.[profile] === undefined ? OFFERED[profile] : scenario.commands[profile];
 const sessions = new Map();
 /** Sessions AGY closed by itself: only opening one again brings it back. */
 const closed = new Set();
 const running = new Map();
+const pendingForks = new Map();
 let sessionCount = 0;
+let hung = false;
 /** Answers to what this agy has asked Pi. */
 const waiting = new Map();
 /** How many times opening a conversation fails because its database is busy. */
@@ -111,10 +115,13 @@ function open(id, sessionId) {
     id,
     result: { sessionId, configOptions: configOptions(stateOf(sessionId)), _meta: { antigravity: { tier } } },
   });
-  update(sessionId, {
-    sessionUpdate: "available_commands_update",
-    availableCommands: commands.map((name) => ({ name })),
-  });
+  const list = () =>
+    update(sessionId, {
+      sessionUpdate: "available_commands_update",
+      availableCommands: commands.map((command) => (typeof command === "string" ? { name: command } : command)),
+    });
+  // AGY lists them just after it has answered.
+  if (commands) setTimeout(list, scenario.listDelayMs ?? 5);
 }
 
 /** What AGY 1.6.1 says of a conversation it does not have (`gone`), or whose database another process holds (`locked`). */
@@ -173,13 +180,14 @@ async function callTool(sessionId, name, args, signal) {
   return (result?.content ?? []).map((block) => block.text ?? "").join("");
 }
 
-/** Asks Pi for permission; resolves with the option it chose, or `cancelled`. */
-function askPermission(sessionId, request) {
-  const id = `ask-${waiting.size + 1}`;
-  send({ id, method: "session/request_permission", params: { sessionId, ...request } });
-  return new Promise((resolve) => {
-    waiting.set(id, ({ outcome }) => resolve(outcome.optionId ?? outcome.outcome));
-  });
+let nextRequest = 0;
+
+function askClient(sessionId, { id = `ask-${++nextRequest}`, method, params, cancel, repeat }) {
+  const request = { id, method, params: { sessionId, ...params } };
+  if (repeat) process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...request })}\n`.repeat(2));
+  else send(request);
+  if (cancel) setTimeout(() => send({ method: "$/cancel_request", params: { requestId: id } }), 50);
+  return new Promise((resolve) => waiting.set(id, resolve));
 }
 
 /** The first script for this prompt that no process has played yet. */
@@ -201,8 +209,18 @@ async function answerPrompt(id, { sessionId, prompt }) {
   running.get(sessionId)?.finish("end_turn");
   const script = nextScript(asked);
   messageCount++;
-  if (!script.unstored) store(sessionId, promptStep());
+  const parent = pendingForks.get(sessionId);
+  if (parent) {
+    pendingForks.delete(sessionId);
+    data.copy(parent, sessionId);
+    data.truncate(sessionId, scenario.lazyForkThrough);
+  }
+  if (!script.unstored) store(sessionId, promptStep(undefined, asked));
   if (script.dies) process.exit(1);
+  if (script.hangs) {
+    hung = true;
+    return;
+  }
   const turn = {
     finish(stopReason) {
       if (running.get(sessionId) !== turn) return;
@@ -223,14 +241,27 @@ async function answerPrompt(id, { sessionId, prompt }) {
     const signal = hangUpMs ? AbortSignal.timeout(hangUpMs) : undefined;
     const text = await callTool(sessionId, name, args, signal).catch((error) => `BRIDGE-ERROR:${error.message}`);
     store(sessionId, { ...toolCall(), idx });
+    if (running.get(sessionId) !== turn) return;
     say(sessionId, `TOOL:${name}:${text}\n`);
   };
-  if (script.swarm) data.swarm(sessionId, script.swarm);
+  if (script.swarm) data.swarm(sessionId, script.swarm, { title: script.swarmTitle });
   await play(sessionId, script.first ?? []);
-  for (const request of script.permissions ?? [])
-    say(sessionId, `PERMISSION:${await askPermission(sessionId, request)}\n`);
+  for (const params of script.permissions ?? []) {
+    const { result } = await askClient(sessionId, { method: "session/request_permission", params });
+    if (running.get(sessionId) !== turn) return;
+    say(sessionId, `PERMISSION:${result.outcome.optionId ?? result.outcome.outcome}\n`);
+  }
+  for (const group of script.requests ?? []) {
+    const answers = [group].flat().map((request) => askClient(sessionId, request));
+    if (script.finishPending) return turn.finish(script.finishPending);
+    await Promise.all(answers);
+    if (running.get(sessionId) !== turn) return;
+  }
   // Calls in a list of their own are made at the same time.
-  for (const calls of script.callTools ?? []) await Promise.all([calls].flat().map(callAndSay));
+  for (const calls of script.callTools ?? []) {
+    await Promise.all([calls].flat().map(callAndSay));
+    if (running.get(sessionId) !== turn) return;
+  }
   await play(sessionId, script.updates ?? []);
   if (script.hold) return;
   const steps = script.tokens === null ? [] : [script.tokens ?? {}].flat();
@@ -279,7 +310,8 @@ const HANDLERS = {
   },
   "session/fork": (id, { sessionId }) => {
     const forked = `${sessionId}-fork-${++sessionCount}`;
-    data.copy(sessionId, forked);
+    if (scenario.lazyForkThrough !== undefined) pendingForks.set(forked, sessionId);
+    else data.copy(sessionId, forked);
     open(id, forked);
   },
   "session/close": (id, { sessionId }) => {
@@ -309,9 +341,12 @@ function diesAt(method) {
   process.exit(1);
 }
 
-function receive({ id, method, params = {}, result }) {
+function receive({ id, method, params = {}, result, error }) {
+  if (hung) return;
   if (!method) {
-    waiting.get(id)?.(result);
+    log("response", { id, result, error });
+    waiting.get(id)?.({ result, error });
+    waiting.delete(id);
     return;
   }
   log(method, params);

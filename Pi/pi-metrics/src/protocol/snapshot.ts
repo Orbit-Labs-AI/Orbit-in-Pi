@@ -1,4 +1,5 @@
-import type { AgentMode } from "../contract/observation.ts";
+import type { AgentMode } from "../kit/metrics/contract.ts";
+import type { BillingKind } from "../usage/billing.ts";
 import type { CacheMiss, CacheStatus } from "../usage/cache-health.ts";
 import type { CostSource } from "../usage/cost.ts";
 import type { Totals } from "../usage/totals.ts";
@@ -13,6 +14,7 @@ export interface DashboardSnapshot {
   telemetry: DashboardTelemetry;
   agents: DashboardAgents;
   context: DashboardContext;
+  contents: ContextContents;
   turns: TurnSummary[];
   trajectory: { points: TrajectoryPoint[]; events: TrajectoryEvent[] };
   codemode: DashboardCodemode;
@@ -21,52 +23,41 @@ export interface DashboardSnapshot {
 export type Appearance = "dark" | "light";
 
 export interface DashboardSessionMeta {
-  sessionId: string;
   sessionName: string | null;
   cwd: string;
   gitBranch: string | null;
   status: "idle" | "working" | "error";
-  activeMode: string;
   /** What Pi's theme is made for. */
   appearance: Appearance;
-  updatedAtMs: number;
   recordingError: boolean;
 }
 
-interface TokenRates {
+export interface DashboardModelRates {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
-}
-
-export interface DashboardModelRates extends TokenRates {
   cacheWrite1h: number | null;
   imageOutput: number | null;
   activeTierAbove: number | null;
-  tiers: (TokenRates & { inputTokensAbove: number; active: boolean })[];
 }
 
 /** The model in use; null where the model or Pi does not say. */
 export interface DashboardModelParams {
   provider: string | null;
   id: string | null;
-  name: string | null;
   responseModel: string | null;
-  api: string | null;
+  /** The level the user asked for, and the one the provider was sent. */
   thinkingLevel: string | null;
   providerThinkingLevel: string | null;
-  thinkingBudget: number | null;
   contextWindow: number | null;
   maxTokens: number | null;
   reserveTokens: number | null;
-  isSubscription: boolean;
+  billing: BillingKind;
   costSource: CostSource;
   rates: DashboardModelRates | null;
   promptCache: { shortTtlMs: number | null; longTtlMs: number | null } | null;
   inputModalities: string[] | null;
-  /** The levels Pi offers for the model. */
-  thinkingLevels: string[] | null;
   inputLimits: {
     maxRequestBytes: number | null;
     imagesPerMessage: number | null;
@@ -85,27 +76,15 @@ export interface ModelBreakdownRow {
   requests: number;
   input: number;
   output: number;
-  reasoning: number;
   cacheRead: number;
   cacheWrite: number;
   costUsd: number;
   equivalentCost?: number;
-  cacheMissExtraUsd: number;
-  rates: TokenRates | null;
-}
-
-export interface TranslatorBucketSummary {
-  attempts: number;
-  reported: number;
-  unreported: number;
-  totals: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number } | null;
-  invalid: number;
-  duplicates: number;
-  conflicts: number;
 }
 
 /** What moves while a request runs. */
 export interface LiveFigures {
+  waitingMs: number | null;
   activeTtftMs: number | null;
   liveObsTps: number | null;
   effTps: number | null;
@@ -140,8 +119,6 @@ export interface DashboardCacheHealth {
   misses: Record<CacheMiss, number>;
   hitSteps: number;
   eligibleSteps: number;
-  lastCallAtMs: number | null;
-  cacheTtlMs: number;
 }
 
 export interface DashboardTelemetry {
@@ -150,7 +127,6 @@ export interface DashboardTelemetry {
   nativeTotals: Totals;
   unattributedChildTotals: Totals;
   grandTotals: Totals;
-  translator: TranslatorBucketSummary;
   latency: DashboardLatency;
   cacheHealth: DashboardCacheHealth;
   perModel: ModelBreakdownRow[];
@@ -163,12 +139,10 @@ export interface ModeSummaryRow {
   label: string;
   agents: number;
   active: number;
-  completed: number;
   failed: number;
   turns: number;
-  tokens: Totals;
-  cacheHitPct: number | null;
   costUsd: number;
+  equivalentCost?: number;
   nativeIncluded: boolean;
 }
 
@@ -228,40 +202,44 @@ export interface ContextCategoryItem {
   blockId: string;
   name: string;
   badge: string;
-  tokens: number;
   rawChars: number;
   isHarness: boolean;
   isEphemeral: boolean;
-  cacheStatus: CacheStatus;
+  /** The request before this one had it too, so that it can come from the cache. */
+  isShared: boolean;
 }
 
 export interface ContextCategoryRow {
   key: string;
   label: string;
-  tokens: number;
   rawChars: number;
-  pct: number;
-  cacheStatus: CacheStatus;
+  /** How many of its texts the request before this one had. */
+  shared: number;
   items: ContextCategoryItem[];
 }
 
+/** What the model could get but has not. */
 export interface ContextDeferredRow {
   key: string;
   label: string;
-  tokens: number;
-  count: number;
-  items: { name: string; badge: string; tokens: number }[];
+  rawChars: number;
+  items: { name: string; badge: string; rawChars: number }[];
 }
 
+/** How full the context is: a few numbers, which change with every message and while a reply streams. */
 export interface DashboardContext {
   usedTokens: number | null;
   contextWindow: number | null;
-  compactionLimit: number | null;
   remainingTokens: number | null;
   toCompactionTokens: number | null;
   percent: number | null;
-  calibrated: boolean;
+  /** No reply has counted it yet, so that Pi estimates it by the length of the texts. */
+  isEstimated: boolean;
   cacheBoundaryTokens: number | null;
+}
+
+/** What it consists of, by the length of each text. Only a request, a compaction or an edit changes that. */
+export interface ContextContents {
   categories: ContextCategoryRow[];
   deferred: ContextDeferredRow[];
 }
@@ -316,7 +294,6 @@ export interface TrajectoryPoint extends TurnTiming {
   cacheWrite: number;
   output: number;
   reasoning: number;
-  contextUsed: number;
   costUsd: number;
   equivalentCost?: number | undefined;
   cacheStatus: CacheStatus;
@@ -341,7 +318,6 @@ export interface TrajectoryEvent {
   kind: TrajectoryEventKind;
   label: string;
   detail: string;
-  severity: "info" | "warn" | "error";
 }
 
 export interface CodemodeSpanSummary {
@@ -368,9 +344,7 @@ export interface CodemodeModelUsageTokens {
 
 export interface CodemodeExecutionSummary {
   callId: string;
-  turnIndex: number | null;
   startedAtMs: number;
-  endedAtMs: number | null;
   wallMs: number;
   totalWorkMs: number;
   peakConcurrency: number;

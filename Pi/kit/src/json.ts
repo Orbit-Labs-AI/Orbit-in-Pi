@@ -17,6 +17,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { readdir, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 export type JsonRecord = Record<string, unknown>;
@@ -93,6 +94,19 @@ export function writeJsonAtomic(file: string, value: unknown): void {
   writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Pi keeps a session for as long as the user does. What was kept beside one that nobody has opened for so long is not missed. */
+const SWEEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Removes the records of old sessions from a folder that has one for each. */
+export async function sweepRecords(folder: string): Promise<void> {
+  for (const name of await readdir(folder).catch(() => [])) {
+    if (!/^[\w-]+\.json$/.test(name)) continue;
+    const file = join(folder, name);
+    const { mtimeMs = Date.now() } = (await stat(file).catch(() => undefined)) ?? {};
+    if (Date.now() - mtimeMs > SWEEP_MS) await rm(file, { force: true });
+  }
+}
+
 function release(lock: string, owner: string): void {
   // Only the unique ticket we inspected may go. Another owner makes rmdir fail.
   try {
@@ -157,6 +171,7 @@ export function editJsonFile(
   file: string,
   edit: (current: JsonRecord | undefined) => JsonRecord | undefined,
   maxBytes = MAX_BYTES,
+  afterWrite?: () => void,
 ): void {
   const target = writeTarget(file);
   const lock = target + ".orbit-lock";
@@ -171,6 +186,8 @@ export function editJsonFile(
     const text = `${JSON.stringify(next, null, 2)}\n`;
     if (Buffer.byteLength(text) > maxBytes) throw new Error(`${file} would exceed ${maxBytes} bytes.`);
     writeFileAtomic(target, text);
+    // Observe the new file before another writer can replace it. The edit is already committed.
+    synchronous(afterWrite?.());
   } finally {
     release(lock, owner);
   }

@@ -4,14 +4,17 @@ import { join } from "node:path";
 import test from "node:test";
 import { setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { FakeRex } from "../../../../scripts/pi/testkit/rex.mjs";
+import { Terminal } from "../../../../scripts/pi/testkit/terminal.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Account } from "../../src/accounts/account.ts";
+import { IDENTITY } from "../../src/identity.ts";
 import { registry } from "../../src/kit/rex/registry.ts";
+import { SavedPanes } from "../../src/kit/rex/saved.ts";
 import { AgyPanes } from "../../src/panes/panes.ts";
 import { showView, VIEWS } from "../../src/panes/views.ts";
 
 const PROMPT = "? for shortcuts";
-const TIMING = { pollMs: 1, readyMs: 200, enterMs: 1, settleMs: 1 };
+const TIMING = { pollMs: 1, readyMs: 200, setupMs: 20, setupPollMs: 1, enterMs: 1, settleMs: 1 };
 const CONVERSATION = { id: "agy-1", accountId: "antigravity-1" };
 
 /** A tmux that keeps its sessions; the views in them show what they were asked for at once. */
@@ -26,6 +29,8 @@ class FakeTmux {
     if (verb === "new-session") this.sessions.set(name, { command: rest.slice(rest.indexOf("-c") + 2), shown: PROMPT });
     const session = this.sessions.get(name);
     if (!session) return { code: 1, stderr: "can't find session" };
+    if (verb === "list-clients") return { stdout: `/dev/test ${session.writable ? 0 : 1}` };
+    if (verb === "switch-client") session.writable = !session.writable;
     if (verb === "kill-session") this.sessions.delete(name);
     if (verb === "send-keys" && rest.includes("Enter")) session.shown = "swarm board · esc to close";
     return { stdout: session.shown };
@@ -47,17 +52,19 @@ function setUp(t, { size, tmux = new FakeTmux(), others = {}, env = {}, now = {}
   t.after(() => registry().blocks.clear());
   const rex = new FakeRex(size ? { size } : {});
   const account = new Account({ id: "antigravity-1", label: "One" }, 0, home);
-  const panes = new AgyPanes({
-    cli: { absoluteBinary: "/bin/agy" },
-    accounts: { active: () => account },
-    exec: rex.exec({ ...(tmux ? { tmux: tmux.exec } : {}), ...others }),
-    timing: TIMING,
-  });
+  const makePanes = () =>
+    new AgyPanes({
+      cli: { absoluteBinary: "/bin/agy" },
+      accounts: { active: () => account },
+      exec: rex.exec({ ...(tmux ? { tmux: tmux.exec } : {}), ...others }),
+      timing: TIMING,
+    });
+  const panes = makePanes();
   t.after(() => panes.closeAll());
   const ctx = { cwd: home, mode: "tui", ...now };
   const board = (conversation = CONVERSATION, focus) => panes.view(VIEWS.board, conversation, ctx, focus);
   const programs = () => Object.values(rex.state.programs).map(({ command }) => command.join(" "));
-  return { rex, panes, ctx, board, tmux, programs, account, home };
+  return { rex, panes, ctx, board, tmux, programs, account, home, makePanes };
 }
 
 for (const [where, options] of [
@@ -73,7 +80,11 @@ for (const [where, options] of [
   });
 
 test("the board opens beside Pi without taking the focus, to look at only, and ends with its last pane", async (t) => {
-  const { rex, board, tmux, programs, account } = setUp(t);
+  const bin = tempDir(t);
+  writeFiles(bin, { tmux: "" });
+  chmodSync(join(bin, "tmux"), 0o755);
+  // Rex starts the pane with neither of them.
+  const { rex, board, tmux, account } = setUp(t, { env: { PATH: bin, TMUX_TMPDIR: "/my/sockets" } });
   assert.equal(await board(CONVERSATION, false), true);
   assert.equal(rex.picture, "pi | agy: swarm");
   assert.equal(rex.state.focused, FakeRex.PI);
@@ -83,10 +94,70 @@ test("the board opens beside Pi without taking the focus, to look at only, and e
     session.command.join(" "),
     new RegExp(`^env -u AGY_GEMINI_DIR .*HOME=${account.home} .*/bin/agy --conversation agy-1$`),
   );
-  assert.deepEqual(programs(), [`tmux attach-session -r -t =${name} ; set-option destroy-unattached on`]);
+  const [{ command, env }] = Object.values(rex.state.programs);
+  assert.equal(
+    command.join(" "),
+    `${join(bin, "tmux")} attach-session -r -t =${name} ; set-option destroy-unattached on`,
+  );
+  assert.equal(env.TMUX_TMPDIR, "/my/sockets");
   await until(() => session.shown.includes("swarm board"), "the view");
   const typed = tmux.calls.filter(([verb]) => verb === "send-keys").map((args) => args.slice(3).join(" "));
   assert.deepEqual(typed, ["-l /swarm board", "Enter"]);
+});
+
+async function restartedBoard(t) {
+  const { rex, board, panes, ctx, home, makePanes, tmux } = setUp(t, {
+    now: { sessionManager: { getSessionId: () => "mine" } },
+  });
+  setEnv(t, { PI_CODING_AGENT_DIR: home });
+  const saved = SavedPanes.for(IDENTITY, ctx);
+  await panes.restore(ctx, saved);
+  await board(CONVERSATION, false);
+  const [old] = rex.panes;
+  const terminal = Terminal.start(t, { command: ["/bin/sh"], cwd: home, env: process.env });
+  const pid = Number(terminal.tmux("display-message", "-p", "#{pane_pid}"));
+  delete globalThis[Symbol.for("orbit.rex.side-strip.v1")];
+  tmux.sessions.clear();
+  rex.restart({ [old]: { foreground: { name: "sh", pid }, ancestors: [] } });
+  const returned = makePanes();
+  t.after(() => returned.closeAll());
+  return { rex, ctx, saved, returned, old, tmux };
+}
+
+test("a board resumes in its old place for the same account and a simultaneous command takes that board", async (t) => {
+  const { rex, ctx, saved, returned, old } = await restartedBoard(t);
+  await Promise.all([returned.restore(ctx, saved), returned.view(VIEWS.board, CONVERSATION, ctx, false)]);
+  assert.equal(rex.panes.length, 1);
+  assert.notEqual(rex.panes[0], old);
+  assert.equal(rex.state.focused, FakeRex.PI);
+  assert.ok(returned.shows("swarm-board", CONVERSATION.id));
+  await returned.closeAll();
+  assert.equal(saved.pending, false);
+});
+
+test("a board asked for while its return fails opens all the same", async (t) => {
+  const { rex, ctx, saved, returned } = await restartedBoard(t);
+  const answer = rex.answer.bind(rex);
+  let splits = 0;
+  rex.answer = (args) => {
+    if (args.includes("session.new_split") && !splits++) throw new Error("no room");
+    return answer(args);
+  };
+  const restoring = returned.restore(ctx, saved);
+  const [, shown] = await Promise.all([
+    assert.rejects(restoring, /no room/),
+    returned.view(VIEWS.board, CONVERSATION, ctx, false),
+  ]);
+  assert.deepEqual([shown, rex.picture], [true, "pi | agy: swarm"]);
+});
+
+test("a missing account leaves no empty board and never opens the conversation on the default account", async (t) => {
+  const { rex, ctx, saved, returned, old, tmux } = await restartedBoard(t);
+  saved.mark({ key: VIEWS.board.key, target: "agy-1::antigravity-missing" }).save(old);
+  await returned.restore(ctx, saved);
+  assert.equal(rex.picture, "pi");
+  assert.equal(tmux.sessions.size, 0);
+  assert.equal(saved.pending, false);
 });
 
 test("asked for again a pane comes up, for another conversation it is replaced, and one the user closed opens anew", async (t) => {
@@ -251,13 +322,56 @@ test("a view is asked for only at agy's own prompt, never in a question about tr
   const stuck = screen("Do you trust the contents of this folder?");
   await showView(stuck, VIEWS.board, { ...TIMING, readyMs: 20 });
   assert.deepEqual(stuck.typed, []);
+  const late = screen(PROMPT, "Do you trust the contents of this folder? ? for shortcuts");
+  await showView(late, VIEWS.board, TIMING);
+  assert.deepEqual(late.typed, ["/swarm board"], "never press Enter on a late question");
+});
+
+test("all views wait past startup for AGY's questions, checking only occasionally and stopping with the pane", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const first = "Welcome to Antigravity CLI!\nChoose your color scheme:";
+  const trust = "Do you trust the contents of this folder? ? for shortcuts";
+  const views = Object.values(VIEWS);
+  const waiting = views.map(() => ({ ...screen(), looks: 0 }));
+  const ready = () => Date.now() >= 60_000;
+  for (const [i, pane] of waiting.entries()) {
+    pane.read = async () => {
+      pane.looks++;
+      if (!ready()) return i % 2 ? trust : first;
+      return pane.typed.includes("⏎") ? "esc to close" : PROMPT;
+    };
+  }
+  const notices = [];
+  const opened = waiting.map((pane, i) => showView(pane, views[i], undefined, (message) => notices.push(message)));
+  const tick = async () => {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(250);
+  };
+  for (let i = 0; i < 240; i++) await tick();
+  for (const pane of waiting) {
+    assert.deepEqual(pane.typed, []);
+    assert.ok(pane.looks < 45, "not four times a second while the user reads");
+  }
+  for (let i = 0; i < 20; i++) await tick();
+  await Promise.all(opened);
+  assert.equal(notices.length, views.length, "one notice per opening, not per look");
+  assert.deepEqual(
+    waiting.map(({ typed }) => typed),
+    views.map(({ command }) => [command, "⏎"]),
+  );
+
+  const gone = screen(first, undefined, PROMPT);
+  const closed = showView(gone, VIEWS.board);
+  for (let i = 0; i < 20; i++) await tick();
+  await closed;
+  assert.deepEqual(gone.typed, []);
 });
 
 test("a command agy has dropped is given once more, and only its Enter when it still stands there", async () => {
-  const dropped = screen(PROMPT, PROMPT, "swarm board");
+  const dropped = screen(PROMPT, PROMPT, PROMPT, "swarm board");
   await showView(dropped, VIEWS.board, TIMING);
   assert.deepEqual(dropped.typed, ["/swarm board", "⏎", "/swarm board", "⏎"]);
-  const standing = screen(PROMPT, `> /swarm board  ${PROMPT}`, "message board");
+  const standing = screen(PROMPT, PROMPT, `> /swarm board  ${PROMPT}`, "message board");
   await showView(standing, VIEWS.board, TIMING);
   assert.deepEqual(standing.typed, ["/swarm board", "⏎", "⏎"]);
   const never = screen(PROMPT);

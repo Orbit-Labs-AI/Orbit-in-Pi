@@ -11,12 +11,14 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { buildSync } from "esbuild";
 import { ResolverFactory } from "oxc-resolver";
 import { isMain, print, runMain, toolArgument } from "./cli.mjs";
 import { isFile, ModuleGraph, walk } from "./imports.mjs";
+import { bundleExtensions } from "./pack-extension.mjs";
 import { BUNDLE, bundle } from "./rules/bundle.mjs";
 import { runtime, listedFiles, packageName, packageRoot } from "./runtime.mjs";
 
@@ -39,12 +41,15 @@ export function stageVendor(toolDir, target, vendor = {}) {
 }
 
 /** Assets keep their bytes. JavaScript keeps its package-relative directory so it still resolves beside them. */
-function bundleEntries(toolDir, target) {
+function bundleEntries(toolDir, target, bundle) {
   const resolver = new ResolverFactory({ conditionNames: ["node", "import", "node-addons", "module-sync"] });
   const engines = new Map();
+  for (const name of Object.keys(bundle))
+    engines.set(name, { root: realpathSync(packageRoot(toolDir, name)), points: new Map(), used: false });
   function entry(name, { specifier, resolveOnly }) {
-    if (!engines.has(name)) engines.set(name, { root: realpathSync(packageRoot(toolDir, name)), points: new Map() });
-    const { root, points } = engines.get(name);
+    const engine = engines.get(name);
+    engine.used = true;
+    const { root, points } = engine;
     const { path, error } = resolver.sync(toolDir, specifier);
     if (error || !path.startsWith(root + sep))
       throw new Error(`Cannot bundle ${specifier}: ${error ?? "outside package"}`);
@@ -63,7 +68,8 @@ function bundleEntries(toolDir, target) {
 
 /** Keep a package's ESM entry points separate so a worker or a lazy import loads only its own code. */
 function stageModules(toolDir, target, modules, graph, bundle) {
-  const { engines, entry } = bundleEntries(toolDir, target);
+  const { engines, entry } = bundleEntries(toolDir, target, bundle);
+  const built = new Map();
   for (const [source, file] of modules) {
     const edits = new Map();
     for (const edge of graph.read(source).edges) {
@@ -82,12 +88,18 @@ function stageModules(toolDir, target, modules, graph, bundle) {
     writeFileSync(join(target, file), text);
   }
 
-  for (const name of Object.keys(bundle)) {
-    if (!engines.has(name)) throw new Error(`No runtime import of orbit.bundle package: ${name}`);
-    const { root, points } = engines.get(name);
+  const allowed = [...engines.values()];
+  for (const [name, { root, points }] of engines) {
+    if (
+      !walk(join(target, "vendor", name)).some((path) =>
+        /^(?:licen[cs]e|third_party_notices)(?:\.\w+)?$/i.test(basename(path)),
+      )
+    )
+      throw new Error(`Missing license or third-party notices for ${name}.`);
     if (!points.size) continue;
     const { metafile, outputFiles } = buildSync({
-      absWorkingDir: toolDir,
+      // The names of chunks depend on the paths from here, which must not say where this checkout lies.
+      absWorkingDir: root,
       entryPoints: Object.fromEntries(points),
       outdir: join(target, "vendor", name),
       outExtension: { ".js": ".mjs" },
@@ -99,22 +111,36 @@ function stageModules(toolDir, target, modules, graph, bundle) {
       splitting: true,
       minify: true,
       legalComments: "inline",
-      banner: { js: "/*! Bundled and minified for Orbit in Pi. See the accompanying LICENSE. */" },
+      banner: { js: "/*! Bundled and minified for Orbit in Pi. See the accompanying license or notices. */" },
       metafile: true,
       write: false,
     });
-    // A new dependency of an engine needs its own license and notices before it can be shipped.
+    // The license covers this installation, never another version nested below it.
     for (const input of Object.keys(metafile.inputs)) {
-      const path = realpathSync(resolve(toolDir, input));
-      if (!path.startsWith(root + sep) || relative(root, path).split(sep).includes("node_modules"))
-        throw new Error(`Unlisted bundled dependency: ${input}. Review its license and notices.`);
+      const path = realpathSync(resolve(root, input));
+      const owner = allowed.find(
+        ({ root }) => path.startsWith(root + sep) && !relative(root, path).split(sep).includes("node_modules"),
+      );
+      if (!owner) throw new Error(`Unlisted bundled dependency: ${input}. Review its license and notices.`);
+      owner.used = true;
     }
-    for (const { path, contents } of outputFiles) {
+    for (const { path, text } of outputFiles) {
+      const { imports, entryPoint } = metafile.outputs[relative(root, path).split(sep).join("/")];
+      built.set(relative(target, path), Boolean(entryPoint));
+      for (const item of imports)
+        if (item.external && !isBuiltin(item.path)) throw new Error(`Unlisted bundled dependency: ${item.path}.`);
+      // A CommonJS engine may still require Node builtins when an ESM worker runs it.
+      const prelude = imports.some(({ kind }) => kind === "require-call")
+        ? 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);\n'
+        : "";
       if (existsSync(path)) throw new Error(`Bundled module would overwrite ${relative(target, path)}.`);
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, contents);
+      writeFileSync(path, prelude + text);
     }
   }
+  for (const [name, { used }] of engines)
+    if (!used) throw new Error(`No runtime import of orbit.bundle package: ${name}`);
+  return built;
 }
 
 /** npm shows a README outside the repository, where a relative picture leads nowhere. */
@@ -167,15 +193,20 @@ export function stage(toolDir, target, required = new Set()) {
     for (const [source, file] of modules) {
       if (file.startsWith(KIT + sep)) copy(source, join(target, file));
       if (!existsSync(join(target, file))) throw new Error(`Missing runtime file from files: ${file}`);
-      required.add(file.split(sep).join("/"));
     }
+    const built = engines ? stageModules(toolDir, target, modules, graph, engines) : new Map();
     if (engines) {
-      stageModules(toolDir, target, modules, graph, engines);
       for (const name of Object.keys(engines))
         for (const field of ["dependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta"])
           delete published[field]?.[name];
     }
-    for (const path of walk(join(target, "vendor"))) required.add(relative(target, path).split(sep).join("/"));
+    if (manifest.pi?.extensions?.length) {
+      bundleExtensions(target, { graph, modules, manifest, published, built });
+      published.files = [...new Set([...published.files, "dist"])];
+    }
+    for (const file of modules.values()) required.add(file.split(sep).join("/"));
+    for (const folder of ["vendor", "dist"])
+      for (const path of walk(join(target, folder))) required.add(relative(target, path).split(sep).join("/"));
   }
   writeFileSync(join(target, "package.json"), `${JSON.stringify(published, null, 2)}\n`);
   for (const name of listed.filter((entry) => /^README[^/]*\.md$/.test(entry))) {

@@ -12,6 +12,7 @@ import { sessionHistory } from "../pi/history.mjs";
 import { createOutputHandler } from "../pi/output.mjs";
 import { DEFAULTS, LANGUAGE_INSTRUCTION, submittedPrompt, translateOutput, translatePrompt } from "../shared/core.mjs";
 import { appendRecord, CONTRACT, createHistory, readRecords } from "../shared/history.mjs";
+import { modelCalls } from "./fixtures/model-calls.mjs";
 const defaultsDir = mkdtempSync(join(tmpdir(), "translation-feature-defaults-"));
 const testEnv = {
   TRANSLATOR_CONFIG: join(defaultsDir, "missing.json"),
@@ -224,7 +225,10 @@ test("output hook ignores tool turns, thinking, aborts and duplicate delivery; n
       },
     },
   };
-  const handle = createOutputHandler(pi, { getConfig: () => ({ ...config, outputEnabled: true }) });
+  const handle = createOutputHandler(pi, {
+    getConfig: () => ({ ...config, outputEnabled: true }),
+    calls: modelCalls(pi),
+  });
   const message = {
     role: "assistant",
     stopReason: "stop",
@@ -248,11 +252,12 @@ test("output hook ignores tool turns, thinking, aborts and duplicate delivery; n
 test("commands and keyboard shortcuts persist independent, branch-relative modes without editing history", async () => {
   const entries = [],
     commands = new Map(),
-    shortcuts = new Map();
+    shortcuts = new Map(),
+    events = new Map();
   const pi = {
     registerCommand: (n, h) => commands.set(n, h),
     registerShortcut: (n, h) => shortcuts.set(n, h),
-    on() {},
+    on: (name, handler) => events.set(name, handler),
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
   };
   const ctx = {
@@ -266,8 +271,8 @@ test("commands and keyboard shortcuts persist independent, branch-relative modes
     },
     sessionManager: { getBranch: () => entries },
   };
-  const modes = createControls(pi);
-  await shortcuts.get("ctrl+alt+t").handler(ctx);
+  const modes = createControls(pi, { calls: modelCalls(pi) });
+  await shortcuts.get(process.platform === "darwin" ? "ctrl+shift+n" : "ctrl+alt+t").handler(ctx);
   assert.equal(modes.getConfig(ctx).enabled, false);
   assert.deepEqual([...commands.keys()], ["translator"]);
   await commands.get("translator").handler("output on", ctx);
@@ -276,6 +281,7 @@ test("commands and keyboard shortcuts persist independent, branch-relative modes
   assert.equal(modes.getConfig(ctx).outputEnabled, true);
   assert.equal(modes.getConfig(ctx).appendLanguageInstruction, true);
   ctx.sessionManager.getBranch = () => [];
+  events.get("session_tree")({}, ctx);
   assert.equal(modes.getConfig(ctx).enabled, true, "Do not carry abandoned branch settings across branches");
 });
 

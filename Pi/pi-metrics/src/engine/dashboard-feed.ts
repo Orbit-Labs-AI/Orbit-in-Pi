@@ -6,11 +6,10 @@ import {
   type DashboardSnapshot,
   type DashboardTelemetry,
 } from "../protocol/snapshot.ts";
-import { cacheTtlMs } from "../usage/cache-health.ts";
 import type { EngineListener, MetricsEngine } from "./engine.ts";
 import { Inspector, listTotals } from "./inspector.ts";
 import { modelParams } from "./model-params.ts";
-import { DashboardPublisher, type Additions } from "./publisher.ts";
+import { DashboardPublisher, type Additions, type ChangedPart } from "./publisher.ts";
 
 /** The metrics as dashboards see them. It listens to the engine as long as a dashboard listens to it. */
 export class DashboardFeed implements DashboardSource, EngineListener {
@@ -20,16 +19,18 @@ export class DashboardFeed implements DashboardSource, EngineListener {
     section: (name) => this.#sections[name](),
     version: () => this.#engine.version,
     listTotals: () => listTotals(this.#engine.session),
+    scripts: () => this.#engine.session.codemode.view("changed"),
   });
   readonly #sections: { readonly [S in SnapshotSection]: () => DashboardSnapshot[S] } = {
     session: () => this.#session(),
     model: () => {
-      const { pi, session, catalog } = this.#engine;
-      return modelParams(pi, session.usage, catalog, session.meter.usage);
+      const { pi, session, catalog, billing } = this.#engine;
+      return { ...modelParams(pi, session.usage, catalog, session.meter.usage), billing };
     },
     telemetry: () => this.#telemetry(),
     agents: () => this.#engine.session.agents.overview(this.#engine.mainAgent),
-    context: () => this.#engine.session.context.view,
+    context: () => this.#engine.session.context.counts,
+    contents: () => this.#engine.session.context.contents,
     codemode: () => this.#engine.session.codemode.view(),
   };
 
@@ -62,6 +63,7 @@ export class DashboardFeed implements DashboardSource, EngineListener {
       telemetry: this.#sections.telemetry(),
       agents: this.#sections.agents(),
       context: this.#sections.context(),
+      contents: this.#sections.contents(),
       turns: windowed(turns),
       trajectory: { points: windowed(points), events: windowed(events) },
       codemode: this.#sections.codemode(),
@@ -72,8 +74,8 @@ export class DashboardFeed implements DashboardSource, EngineListener {
     return this.#inspector.answer(question);
   }
 
-  changed(sections: readonly SnapshotSection[], added?: Additions): void {
-    this.#publisher.schedule(sections, added);
+  changed(parts: readonly ChangedPart[], added?: Additions): void {
+    this.#publisher.schedule(parts, added);
   }
 
   restored(): void {
@@ -81,15 +83,16 @@ export class DashboardFeed implements DashboardSource, EngineListener {
   }
 
   ticked(): void {
+    // Otherwise a running script could reach the pane before a finished one in a pending patch.
+    this.#publisher.flush();
     const { version, session, live } = this.#engine;
     const { codemode, requests } = session;
     this.#publisher.send({
       type: "live_tick",
       version,
-      updatedAtMs: Date.now(),
       status: this.#status,
       ...requests.live(live.request, live.run),
-      ...(codemode.activeCount ? { codemodeLive: codemode.view(true) } : {}),
+      ...(codemode.activeCount ? { codemodeLive: codemode.view("running") } : {}),
     });
   }
 
@@ -100,31 +103,27 @@ export class DashboardFeed implements DashboardSource, EngineListener {
   }
 
   #session(): DashboardSessionMeta {
-    const { session, sessionName, gitBranch, recordingFailed, pi } = this.#engine;
+    const { sessionName, gitBranch, recordingFailed, pi } = this.#engine;
     return {
-      sessionId: session.cursor.sessionId,
       sessionName: sessionName ?? null,
       cwd: pi.context?.cwd ?? "",
       gitBranch,
       status: this.#status,
-      activeMode: pi.context?.mode ?? "tui",
       appearance: pi.appearance,
-      updatedAtMs: Date.now(),
       recordingError: recordingFailed,
     };
   }
 
   #telemetry(): DashboardTelemetry {
-    const { session, live, grandTotals, pi } = this.#engine;
-    const { usage, requests, agents, translator } = session;
+    const { session, live, grandTotals } = this.#engine;
+    const { usage, requests, agents } = session;
     return {
       unresolvedOverlap: agents.unresolvedOverlap,
       nativeTotals: { ...usage.native },
       unattributedChildTotals: { ...agents.unattributed },
       grandTotals,
-      translator: translator.summary,
       latency: requests.latency(live.request, live.run),
-      cacheHealth: requests.cacheHealth(cacheTtlMs(pi.model)),
+      cacheHealth: requests.cacheHealth,
       perModel: usage.rows,
       httpErrors: [...requests.errors]
         .map(([status, count]) => ({ status, count }))

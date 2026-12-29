@@ -18,6 +18,18 @@ test("atomic file and JSON writers follow a dangling link, preserving the link a
   assert.deepEqual(readdirSync(join(dir, "repo")), ["config"]);
 });
 
+test("a writer can observe its own replacement under the lock, but no skipped or failed write", (t) => {
+  const folder = tempDir(t);
+  const file = join(folder, "state.json");
+  const seen = [];
+  const observe = () => seen.push([readJsonRecord(file), readdirSync(folder).includes("state.json.orbit-lock")]);
+  editJsonFile(file, () => ({ version: 1 }), 100, observe);
+  editJsonFile(file, () => undefined, 100, observe);
+  assert.throws(() => editJsonFile(file, () => ({ value: "x".repeat(200) }), 100, observe), /would exceed/);
+  assert.deepEqual(seen, [[{ version: 1 }, true]]);
+  assert.deepEqual(readdirSync(folder), ["state.json"]);
+});
+
 test("editing a larger host file uses its explicit budget for reading and writing", (t) => {
   const file = join(tempDir(t), "models.json");
   writeJsonAtomic(file, { other: "x".repeat(300 * 1024) });

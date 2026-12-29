@@ -77,6 +77,28 @@ test("a sign-out takes the extra /login entry back, and a change that is no sign
   assert.match(nameOf(pi, "deepseek-api-2"), /· Team$/, "the account stays, ready to sign in again");
 });
 
+test("another Pi signing in and out updates the selector for a saved account without rebuilding providers", async (t) => {
+  const team = { id: "deepseek-api-2", base: "deepseek", auth: "api_key", account: "Team" };
+  const pi = await startSession(t, { ...config([team]), "auth.json": {} });
+  await pi.runtime.refresh({ allowNetwork: false });
+  const available = () => pi.runtime.getAvailableSnapshot().some((model) => model.provider === team.id);
+  assert.equal(available(), false);
+  const seen = registrations(pi.runtime);
+  const refresh = t.mock.method(pi.runtime, "refresh");
+  pi.write({ "auth.json": { [team.id]: apiKey("fixture") } });
+  await until(available, "the saved account to appear in /model", { timeoutMs: 3000 });
+  pi.write({ "auth.json": {} });
+  await until(() => !available(), "the signed out account to leave /model", { timeoutMs: 3000 });
+  assert.deepEqual(seen, []);
+  assert.deepEqual(
+    refresh.mock.calls.map(({ arguments: [options] }) => [options.providers, options.allowNetwork]),
+    [
+      [[team.id], false],
+      [[team.id], false],
+    ],
+  );
+});
+
 test("OpenAI and Codex subscriptions keep the sign-in they were made with, also after a reload", async (t) => {
   const codex = { id: "openai-sub-2", base: "openai-codex", auth: "oauth", account: "Codex 2" };
   const auth = { openai: oauth("a"), "openai-codex": oauth("b"), "openai-sub-2": oauth("c") };

@@ -1,7 +1,7 @@
 import { average } from "../numbers.ts";
 import type { DashboardCacheHealth, DashboardLatency, LiveFigures } from "../protocol/snapshot.ts";
 import { CacheHealth } from "../usage/cache-health.ts";
-import type { StoredRequest } from "./record.ts";
+import type { RequestRecord } from "./record.ts";
 import type { Measurement } from "./request-meter.ts";
 import type { RunRecord } from "./run-record.ts";
 import type { StoredRequests } from "./stored-requests.ts";
@@ -69,7 +69,7 @@ export class RequestLedger {
   readonly runTtft = new Mean();
   count = 0;
   runCount = 0;
-  latest: StoredRequest | undefined;
+  latest: RequestRecord | undefined;
   latestRun: RunRecord | undefined;
   /** The last rate that was certain, shown while that of a running activity is not. */
   retainedRate: number | null = null;
@@ -81,28 +81,25 @@ export class RequestLedger {
     const { records, runs } = stored;
     for (const record of records) this.add(record);
     for (const run of runs) this.addRun(run);
-    this.retainedRate = stored.lastRate;
-    // Its session ended before it did.
-    if (this.latestRun?.state === "running")
-      this.latestRun = { ...this.latestRun, state: "interrupted", effectiveTps: null, recordingComplete: false };
   }
 
-  add(record: StoredRequest): void {
-    const { messageEntryId, ttftMs, streamMs, usage } = record;
+  add(record: RequestRecord): void {
+    const { reply, ttftMs, streamMs, cached, decoded } = record;
     this.latest = record;
-    this.recorded.add(messageEntryId);
+    this.recorded.add(reply);
     this.count++;
-    this.covered.add(record);
+    this.covered.add(decoded);
     this.#wall.streamMs += streamMs ?? 0;
     if (ttftMs === null) return;
     this.ttft.add(ttftMs);
-    (usage.cacheRead > 0 ? this.#cachedTtft : this.#uncachedTtft).add(ttftMs);
+    (cached ? this.#cachedTtft : this.#uncachedTtft).add(ttftMs);
   }
 
   addRun(run: RunRecord): void {
     this.latestRun = run;
     this.runCount++;
-    this.#wall.toolMs += run.toolWallMs;
+    this.retainedRate = run.effectiveTps ?? this.retainedRate;
+    this.#wall.toolMs += run.toolMs;
     if (run.ttftMs !== null) this.runTtft.add(run.ttftMs);
   }
 
@@ -117,22 +114,22 @@ export class RequestLedger {
   /** What moves while a request runs. The rate of an activity is unknown until its first request ended. */
   live(request: Measurement | undefined, activity: RunRecord | undefined): LiveFigures {
     const run = activity ?? this.latestRun;
-    const running = run?.state === "running" ? run : undefined;
     return {
-      activeTtftMs: request?.ttftMs ?? running?.ttftMs ?? null,
+      waitingMs: request?.ttftMs === null ? request.responseMs : null,
+      activeTtftMs: request?.ttftMs ?? null,
       liveObsTps: request?.liveTps ?? null,
-      effTps: running ? running.effectiveTps : (run?.effectiveTps ?? this.covered.rate),
+      effTps: run ? run.effectiveTps : this.covered.rate,
     };
   }
 
   latency(request: Measurement | undefined, activity: RunRecord | undefined): DashboardLatency {
     const run = activity ?? this.latestRun;
-    const running = run?.state === "running" ? run.toolWallMs : 0;
+    const running = run?.state === "running" ? run.toolMs : 0;
     const { covered, ttft } = this;
     const [p50TtftMs, p95TtftMs] = ttft.percentiles(50, 95);
     return {
       ...this.live(request, activity),
-      latestTtftMs: run?.ttftMs ?? this.latest?.ttftMs ?? null,
+      latestTtftMs: this.latest?.ttftMs ?? null,
       meanTtftMs: ttft.value,
       p50TtftMs,
       p95TtftMs,
@@ -148,7 +145,7 @@ export class RequestLedger {
     };
   }
 
-  cacheHealth(cacheTtlMs: number): DashboardCacheHealth {
+  get cacheHealth(): DashboardCacheHealth {
     const { cache } = this;
     return {
       latestHitPct: cache.latestHit,
@@ -161,8 +158,6 @@ export class RequestLedger {
       misses: { ...cache.misses },
       hitSteps: cache.hits,
       eligibleSteps: cache.compared,
-      lastCallAtMs: cache.lastCallAt,
-      cacheTtlMs,
     };
   }
 }

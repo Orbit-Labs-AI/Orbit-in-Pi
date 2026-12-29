@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withReplies, takeApart } from "../../src/kit/prompt.ts";
 import { PageQuotes } from "../../src/replies/page-quotes.ts";
-import { describeQuote, quoteFrom, withPassages } from "../../src/replies/quote.ts";
 import { repliedIn, saved, withoutPassages } from "../../src/replies/replied.ts";
+import { describePassage, passageFrom, replyFrom } from "../../src/replies/reply.ts";
 
 const answer = (text) => ({ text, source: { kind: "answer", title: "your answer" } });
 const QUOTES = new Map([
@@ -29,57 +30,57 @@ const THREE = "[Reply #3] to “report.pdf”, page 4 (/r/report.pdf):\n\n> > qu
 const FOUR = "[Reply #4] to “the clipboard”:\n\n> loose";
 
 /** The note in front of a message, as a session file gives it back. */
-const noted = (prompt, quotes = QUOTES) => {
-  const data = JSON.parse(JSON.stringify(saved({ prompt, quotes })));
+const noted = (data) => {
   const entries = {
     other: { type: "custom", customType: "other", parentId: "note" },
-    note: { type: "custom", customType: "orbit.rich-content.replies", data, parentId: "before" },
+    note: {
+      type: "custom",
+      customType: "orbit.rich-content.replies",
+      data: JSON.parse(JSON.stringify(data)),
+      parentId: "before",
+    },
   };
   return repliedIn({ getEntry: (id) => entries[id] }, { parentId: "other" });
 };
 
-const PROMPTS = [
-  ["a comment behind its chip stands below the passage", "[Reply #1] Why zero?", `${ONE}\n\nWhy zero?`],
-  ["a chip without a comment", "[Reply #4]", FOUR],
-  [
-    "several, and words for all of them",
-    "[Reply #1] Why?\n\n[Reply #2] A chart.\n\nThen update the summary.",
-    `${ONE}\n\nWhy?\n\n${TWO}\n\nA chart.\n\nThen update the summary.`,
-  ],
-  ["a comment of several lines", "Hello\n\n[Reply #3] First\nsecond", `Hello\n\n${THREE}\n\nFirst\nsecond`],
-  [
-    "chips in the middle of a sentence stay there as names",
-    "I think [Reply #1] denies [Reply #2].",
-    `${ONE}\n\n${TWO}\n\nI think [Reply #1] denies [Reply #2].`,
-  ],
-  ["a chip in a list stays in it", "- [Reply #4] no\n- yes", `${FOUR}\n\n- [Reply #4] no\n- yes`],
-  [
-    "one named again at the beginning of a line stays there as a name",
-    "[Reply #4] no\n[Reply #4] is it",
-    `${FOUR}\n\nno\n[Reply #4] is it`,
-  ],
-  ["one named twice is quoted once", "[Reply #4] and [Reply #4]", `${FOUR}\n\n[Reply #4] and [Reply #4]`],
-  ["a comment that quotes something itself", "[Reply #4] > said I", `${FOUR}\n\n> said I`],
-  [
-    "chips under each other, answered together",
-    "[Reply #1]\n[Reply #4]\nBoth are wrong.",
-    `${ONE}\n\n\n${FOUR}\n\n\nBoth are wrong.`,
-  ],
-  ["a chip nobody knows is text", "[Reply #9] what?", "[Reply #9] what?"],
-  ["no chip at all", "Just words.", "Just words."],
-];
-
-for (const [what, prompt, sent] of PROMPTS)
-  test(`the model gets the passage above the comment, and the prompt comes back as it was: ${what}`, () => {
-    assert.equal(withPassages(prompt, QUOTES), sent);
-    const replied = noted(prompt);
-    assert.deepEqual(replied.quotes, QUOTES);
-    assert.equal(withoutPassages(sent, replied), prompt);
-    assert.equal(withoutPassages(`${sent}\n\n[PDF #5: /a.pdf]`, replied), `${prompt}\n\n[PDF #5: /a.pdf]`);
+for (const [prompt, comment, sent] of [
+  ["[Reply #1]", "Why zero?", ONE + "\n\nWhy zero?"],
+  ["[Reply #4]", "", FOUR],
+  ["[Reply #1] [Reply #2]", "Why?", ONE + "\n\nWhy?\n\n" + TWO + "\n\nWhy?"],
+  ["Check [Reply #3].", "First\nsecond", "Check [Reply #3].\n\n" + THREE + "\n\nFirst\nsecond"],
+  ["- [Reply #4] no\n- yes", "> said I", "- [Reply #4] no\n- yes\n\n" + FOUR + "\n\n> said I"],
+  ["[Reply #4] and [Reply #4]", "", "[Reply #4] and [Reply #4]\n\n" + FOUR],
+])
+  test("the message is read with the same comment and passage: " + prompt, () => {
+    const replies = new Map(
+      [...QUOTES]
+        .filter(([id]) => prompt.includes("[Reply #" + id + "]"))
+        .map(([id, passage]) => [id, { passages: [passage], comment }]),
+    );
+    assert.equal(withReplies(prompt, replies), sent);
+    const data = saved({ replies });
+    const read = noted(data);
+    assert.deepEqual(takeApart(sent, read.replies), { prompt, replies });
+    assert.equal(withoutPassages(sent, read), prompt);
   });
 
+test("messages saved before comments moved into chips are still editable", () => {
+  const quotes = [
+    [1, QUOTES.get(1)],
+    [2, QUOTES.get(2)],
+  ];
+  const legacy = noted({ prompt: "[Reply #1] Why?\n[Reply #2] Chart.", quotes });
+  const { prompt, replies } = takeApart(ONE + "\n\nWhy?\n\n" + TWO + "\n\nChart.", legacy.replies);
+  assert.equal(prompt, "[Reply #1] [Reply #2]");
+  assert.deepEqual(
+    [...replies.values()].map((reply) => reply.comment),
+    ["Why?", "Chart."],
+  );
+});
+
 test("a message that is not what was sent stays as it is, and so does one without a note", () => {
-  const [, prompt, sent] = PROMPTS[0];
+  const sent = ONE;
+  const prompt = { prompt: "[Reply #1]", quotes: [[1, QUOTES.get(1)]] };
   assert.equal(withoutPassages(`Translated: ${sent}`, noted(prompt)), `Translated: ${sent}`);
   assert.equal(withoutPassages(sent, undefined), sent, "a passage that somebody typed is their text");
   assert.equal(repliedIn({ getEntry: () => ({ type: "message", parentId: null }) }, { parentId: "before" }), undefined);
@@ -93,12 +94,12 @@ test("a message that is not what was sent stays as it is, and so does one withou
     [2, "b"],
     [3, answer("c")],
   ];
-  assert.deepEqual(read({ prompt: "x", quotes }), { prompt: "x", quotes: new Map([[3, answer("c")]]) });
+  assert.deepEqual(read({ prompt: "x", quotes }), { replies: new Map([[3, { passages: [answer("c")] }]]) });
 });
 
 test("a long passage loses its middle between words, or else between characters as one sees them", () => {
   const source = { kind: "answer", title: "your answer" };
-  const cut = (text) => quoteFrom({ text, source }).text;
+  const cut = (text) => passageFrom({ text, source }).text;
   const long = Array.from({ length: 2000 }, (_, index) => `word${index}`).join(" ");
   const short = cut(long);
   assert.ok(short.length < 6000, String(short.length));
@@ -118,13 +119,12 @@ test("a long passage loses its middle between words, or else between characters 
 
 test("what a page or another program quotes is checked and cleaned before it is drawn or sent", () => {
   const source = { kind: "page", title: "A “page”\u001b[31m\nwith lines", path: "/p.html", place: " " };
-  assert.deepEqual(quoteFrom({ text: " One\r\nTwo\u0007 ", source, comment: " so \n" }), {
+  assert.deepEqual(passageFrom({ text: " One\r\nTwo\u0007 ", source, comment: " so \n" }), {
     text: " One\nTwo ",
     source: { kind: "page", title: 'A "page" with lines', path: "/p.html" },
-    comment: "so",
   });
   const good = { text: "x", source: { kind: "document", title: "t" } };
-  assert.deepEqual(quoteFrom(good), good);
+  assert.deepEqual(passageFrom(good), good);
   for (const bad of [
     undefined,
     "x",
@@ -134,18 +134,24 @@ test("what a page or another program quotes is checked and cleaned before it is 
     { text: "x", source: { kind: "tool", title: "t" } },
     { text: "x", source: { kind: "page" } },
   ])
-    assert.equal(quoteFrom(bad), undefined, JSON.stringify(bad));
-  assert.equal(quoteFrom({ ...good, source: { ...good.source, path: "/a\nb" } }).source.path, undefined);
-  const long = quoteFrom({ text: "word ".repeat(1000), source: { ...good.source, title: "t".repeat(1000) } });
+    assert.equal(passageFrom(bad), undefined, JSON.stringify(bad));
+  assert.equal(passageFrom({ ...good, source: { ...good.source, path: "/a\nb" } }).source.path, undefined);
+  const long = passageFrom({ text: "word ".repeat(1000), source: { ...good.source, title: "t".repeat(1000) } });
   assert.equal(long.source.title.length, 200);
-  assert.ok(describeQuote(long).length < 520, "a caption is drawn with every frame");
+  assert.ok(describePassage(long).length < 520, "a caption is drawn with every frame");
 });
 
 test("a page marks what waits of its own file, not of another", () => {
   const quotes = new PageQuotes({ bar: () => ({}), marked() {}, quote() {} });
-  const waiting = (id, path) => ({ id, text: "Same.", source: { kind: "document", title: "a", path, anchor: "[-1]" } });
+  const waiting = (id, path) => ({
+    id,
+    comment: "Why?",
+    passages: [{ text: "Same.", source: { kind: "document", title: "a", path, anchor: "[-1]" } }],
+  });
   quotes.mark([waiting(1, "/a.md"), waiting(2, "/b.md")]);
-  assert.deepEqual(quotes.events("/b.md", () => "b").marks().marks, [{ id: 2, text: "Same.", anchor: "[-1]" }]);
+  assert.deepEqual(quotes.events("/b.md", () => "b").marks().marks, [
+    { id: 2, text: "Same.", anchor: "[-1]", comment: "Why?" },
+  ]);
 });
 
 test("one line says where a passage is from and what is in it, without fences and rules", () => {
@@ -156,16 +162,18 @@ test("one line says where a passage is from and what is in it, without fences an
     [answer("```python\n  return x\n```"), "the answer · “return x”"],
     [answer("$$\nE = mc^2\n$$"), "the answer · “E = mc^2”"],
     [answer("---"), "the answer · “---”"],
+    [answer("字".repeat(300)), "the answer · “" + "字".repeat(300) + "”"],
+    [answer("字".repeat(298) + "👩‍🔬接着写"), "the answer · “" + "字".repeat(298) + "…”"],
   ])
-    assert.equal(describeQuote(quote), line);
+    assert.equal(describePassage(quote), line);
 });
 
 test("blank corners, clipboard indentation and whole emoji survive into the exact message", () => {
   const source = { kind: "document", title: "Prices", place: "Orders!B2:C3" };
   const text = "\tUSDC2\nUSDB3\t";
   assert.equal(
-    withPassages("[Reply #1] Check", new Map([[1, quoteFrom({ source, text })]])),
+    withReplies("[Reply #1]", new Map([[1, replyFrom({ source, text, comment: "Check" })]])),
     "[Reply #1] to “Prices”, Orders!B2:C3:\n\n> \tUSDC2\n> USDB3\t\n\nCheck",
   );
-  for (const text of ["\tline\n  line", "🚀".repeat(3001)]) assert.equal(quoteFrom({ text, source }).text, text);
+  for (const text of ["\tline\n  line", "🚀".repeat(3001)]) assert.equal(passageFrom({ text, source }).text, text);
 });

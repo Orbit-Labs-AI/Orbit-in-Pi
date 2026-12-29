@@ -1,32 +1,46 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
-import { nodeProgram } from "../../src/terminal/programs.ts";
-import { cappedAppend, escapeFormat, shellQuote, tmuxWord } from "../../src/terminal/quoting.ts";
+import { endMark } from "../../src/protocol.mjs";
+import { escapeFormat, logger, tmuxWord } from "../../src/terminal/quoting.ts";
 import { TmuxServer } from "../../src/terminal/tmux.ts";
 
-test("text for a shell and for tmux is taken as it is", () => {
-  for (const value of ["a'b", "$(rm -rf /)", '`x` \\ "y"'])
-    assert.equal(execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(value)}`], { encoding: "utf8" }), value);
+test("tmux takes format markers and a final semicolon as text", () => {
   assert.equal(escapeFormat("/a/#h/##/#{host}"), "/a/##h/####/##{host}");
   assert.deepEqual(["odd;", "a;b"].map(tmuxWord), ["odd\\;", "a;b"]);
 });
 
-test("saved output stops at the limit and says so; less is saved whole", (t) => {
+test("the log keeps its beginning and its last 64 KiB, even when only the last write crosses the limit", (t) => {
   const dir = tempDir(t);
-  const save = (name, print) => {
+  const save = (name, output) => {
+    writeFiles(dir, { [name]: "" });
     const file = join(dir, name);
-    execFileSync("/bin/sh", ["-c", `${print} | { ${cappedAppend(file, 2048)}; }`]);
+    execFileSync("/bin/sh", ["-c", logger(file, 2048)], { input: output });
+    assert.ok(existsSync(endMark(file)));
     return readFileSync(file, "utf8");
   };
-  assert.match(
-    save("capped's #log", "head -c 10000 /dev/zero | tr '\\0' a"),
-    /^a{512,2048}\n\[pi-background-task: output\.log reached its size limit; later output was not saved\]\n$/,
-  );
-  assert.equal(save("whole.log", "printf abc"), "abc");
+  const notice = "\n[pi-background-task: output.log reached its size limit; the last 64 KiB of the output follow]\n";
+  const long = `${"a".repeat(100_000)}FAIL`;
+  assert.equal(save("capped's #log", long), long.slice(0, 2048) + notice + long.slice(-65536));
+  const edge = `${"a".repeat(2048)}FAIL`;
+  assert.equal(save("edge.log", edge), edge.slice(0, 2048) + notice + edge);
+  for (const whole of ["", "abc", "a".repeat(2048)]) assert.equal(save("whole.log", whole), whole);
+});
+
+test("a server lost in the middle of a stop is rechecked, never mistaken for a missing terminal", async () => {
+  for (const action of ["leader", "close"]) {
+    const server = new TmuxServer("test");
+    let calls = 0;
+    server.run = async () => {
+      calls++;
+      throw new Error(calls === 1 ? "server exited unexpectedly" : "no server running on x");
+    };
+    assert.equal(await server.terminal("gone")[action](), undefined);
+    assert.equal(calls, 2);
+  }
 });
 
 test("a private tmux server", async (t) => {
@@ -65,6 +79,7 @@ cat >> '${bin}/stdin'
       "can't find session: pi-x",
       "can't find window: pi-x",
       "no such session: pi-x",
+      "no current target",
       "no server running on /tmp/tmux-501/x",
       "error connecting to /tmp/tmux-501/x (No such file or directory)",
     ]) {
@@ -75,13 +90,4 @@ cat >> '${bin}/stdin'
     refuse("server exited unexpectedly");
     await assert.rejects(terminal.exists(), /tmux has-session failed: server exited unexpectedly/);
   });
-});
-
-test("tasks run with the Node on PATH once an upgrade deleted the one Pi runs on", (t) => {
-  const bin = tempDir(t);
-  writeFiles(bin, { node: "#!/bin/sh\n" });
-  chmodSync(join(bin, "node"), 0o755);
-  assert.equal(nodeProgram(process.execPath, bin), process.execPath);
-  assert.equal(nodeProgram("/opt/homebrew/Cellar/node/1.0.0/bin/node", `/missing:${bin}`), join(bin, "node"));
-  assert.equal(nodeProgram("/gone/node", "/missing"), "/gone/node", "nothing better: tmux names the problem");
 });

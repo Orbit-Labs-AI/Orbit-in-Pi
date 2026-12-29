@@ -100,9 +100,11 @@ test("a tool result and a linked report can describe the same run, but two linke
   }
 });
 
-test("usage an extension reports beside a tool counts once, and is told apart from a request that kept the cache warm", (t) => {
+test("usage an extension reports beside a tool counts once, and is told apart from a warmed cache and a translation", (t) => {
   const cases = [
     { kind: "cache_warm", costs: [2, 3], unresolved: false },
+    { kind: "translator", costs: [2, 3], unresolved: false },
+    { kind: "translator", beside: true, nested: true, costs: [2, 3], unresolved: false },
     { kind: "subagent", costs: [2, 2], unresolved: true },
     { kind: "subagent", beside: true, costs: [2, 2], unresolved: true },
     { kind: "subagent", nested: true, costs: [2, 2], unresolved: true },

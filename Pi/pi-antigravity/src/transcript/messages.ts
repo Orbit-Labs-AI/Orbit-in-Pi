@@ -1,18 +1,22 @@
+import { callState } from "../acp/tool-calls.ts";
 import {
+  AGY,
   BACKGROUND_TRANSCRIPT_PREFIX,
   steerPrefixOf,
+  YOU,
   type BackgroundDetails,
   type SteerDetails,
   type SteerEntry,
 } from "../entries.ts";
 import { textOf } from "../history/messages.ts";
 import { plural } from "../kit/text.ts";
-import { firstLine, joined, linesOf, type View } from "./view.ts";
+import { linesOf } from "../text/lines.ts";
+import { indented, type Part } from "./card.ts";
+import { callsOf, head, timeOf } from "./message-card.ts";
+import type { View } from "./view.ts";
 
-const MAX_PREVIEW = 140;
-const SHORT_REPLY_LINES = 12;
-
-const NO_STEER = "↪ Steered AGY turn";
+const STEER_ROWS = 4;
+const REPLY_ROWS = 12;
 
 /** What the user said, without the mark that tells AGY has it already. */
 function steerText(stored: string): string {
@@ -25,23 +29,14 @@ function steerText(stored: string): string {
     : stored;
 }
 
-export function steerLines(steer: Partial<SteerEntry> | undefined, view: View): string[] {
-  if (!steer) return [view.dim(NO_STEER)];
-  const { text = "", via = "live", imageCount = 0 } = steer;
-  const said = steerText(text);
-  const images = imageCount ? `[+${plural(imageCount, "image")}]` : "";
-  const about = joined(firstLine(said, MAX_PREVIEW) ?? "(attachment)", images);
-  const isLonger = said.includes("\n") || said.length > MAX_PREVIEW;
+type Steer = Partial<SteerEntry & Pick<SteerDetails, "to" | "timestamp">>;
+
+export function steerCard({ text = "", imageCount = 0, to = AGY, timestamp }: Steer = {}, view: View): Part[] {
+  const said = steerText(text).trim();
+  const images = imageCount ? `+${plural(imageCount, "image")}` : "";
   return [
-    `↪ ${view.paint("accent", "Steered AGY")} ${view.dim(`(${via})`)} ${view.muted(about)}`,
-    ...view.details(() =>
-      isLonger
-        ? view.block(
-            linesOf(said).map((line) => `  ${line}`),
-            "toolOutput",
-          )
-        : [],
-    ),
+    ...head({ from: { name: YOU }, to: [to], tags: ["while it works", images, timeOf(timestamp)] }, view),
+    ...(said ? [indented(view.words(said, STEER_ROWS))] : []),
   ];
 }
 
@@ -50,28 +45,34 @@ interface Stored<T> {
   readonly details?: Partial<T>;
 }
 
-export function steerMessageLines({ content, details = {} }: Stored<SteerDetails>, view: View): string[] {
+export function steerMessageCard({ content, details = {} }: Stored<SteerDetails>, view: View): Part[] {
   const images = (Array.isArray(content) ? content : []).filter((block) => block?.type === "image").length;
-  return steerLines(
-    { text: textOf(content), via: details.via || "live", imageCount: details.imageCount ?? images },
-    view,
-  );
+  return steerCard({ imageCount: images, ...details, text: textOf(content) }, view);
 }
 
-export function backgroundLines({ content, details }: Stored<BackgroundDetails>, view: View): string[] {
+export function backgroundCard({ content, details = {} }: Stored<BackgroundDetails>, view: View): Part[] {
   const stored = textOf(content);
   const said = stored.startsWith(BACKGROUND_TRANSCRIPT_PREFIX)
     ? stored.slice(BACKGROUND_TRANSCRIPT_PREFIX.length).trimStart()
     : stored;
-  const usage = details?.usage;
+  const { from = { name: AGY }, tools = [], usage, steps = 0 } = details;
+  // The text ends with a line for each tool, for other models; here they share one.
+  const words = linesOf(said)
+    .slice(0, tools.length ? -tools.length : undefined)
+    .join("\n")
+    .trim();
+  const calls = tools.map(({ name, status, title }) => ({ name, state: callState(status), about: title ?? "" }));
   return [
-    view.title("◆ AGY replied between turns"),
-    ...view.block(said, undefined, view.expanded ? undefined : SHORT_REPLY_LINES),
+    ...head({ from, to: [YOU], tags: ["between turns"] }, view),
+    ...(words ? [indented(view.words(words, REPLY_ROWS))] : []),
+    ...callsOf({ calls }, view).map((part) => indented(part)),
     ...view.details(() =>
       usage
         ? [
-            view.dim(
-              `${details.steps ?? 0} steps · ${usage.input} in · ${usage.output} out · ${usage.cacheRead} cached · $${usage.costUsd.toFixed(4)}`,
+            indented(
+              view.dim(
+                `${plural(steps, "step")} · ${usage.input} in · ${usage.output} out · ${usage.cacheRead} cached · $${usage.costUsd.toFixed(4)}`,
+              ),
             ),
           ]
         : [],

@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import test from "node:test";
-import { RunningTask } from "../../src/tasks/running.ts";
+import { RUNNER as PROGRAM, RunningTask } from "../../src/tasks/running.ts";
+import { isRunner } from "../../src/terminal/processes.ts";
 import { TmuxServer } from "../../src/terminal/tmux.ts";
 
-const RUNNER = 99_999_991;
+const RUNNER = 99_991;
 function setup(t) {
   const state = { alive: true, now: 10_000, pid: RUNNER, signals: [], closed: 0, stop: 0 };
   const current = Date.now;
   t.mock.method(Date, "now", () => current() + state.now);
   t.mock.method(process, "kill", (pid, signal) => {
     if (signal === 0) {
+      if (pid === -RUNNER && state.groupGone) throw Object.assign(new Error("gone"), { code: "ESRCH" });
       if (pid === RUNNER && !state.alive)
         throw Object.assign(Error("gone"), { code: state.inaccessible ? "EPERM" : "ESRCH" });
       return true;
@@ -28,6 +32,7 @@ function setup(t) {
   };
   const record = {
     taskId: "fixture",
+    folder: "/not-this-task",
     requestStop: () => {
       state.stop++;
     },
@@ -47,6 +52,19 @@ test("disappearance cannot authorize a signal to a live PID recycled outside the
   assert.equal(await task.isRunning(), false);
   await task.endRest();
   assert.deepEqual(state.signals, []);
+});
+
+test("only the runner of this very task counts as its runner, not another process that leads a group", async (t) => {
+  const leader = async (...args) => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", ...args], { detached: true });
+    t.after(() => child.kill("SIGKILL"));
+    await once(child, "spawn");
+    return child.pid;
+  };
+  const runner = await leader(PROGRAM, "/my project/bg_1");
+  assert.equal(await isRunner(runner, PROGRAM, "/my project/bg_1"), true);
+  assert.equal(await isRunner(runner, PROGRAM, "/my project/bg_2"), false);
+  assert.equal(await isRunner(await leader("/my project/bg_1"), PROGRAM, "/my project/bg_1"), false);
 });
 
 test("a recently cached PID cannot authorize stopping a replacement terminal", async (t) => {
@@ -85,6 +103,19 @@ test("tmux must name exactly one valid process before it can be used as a group 
     server.run = async () => output;
     assert.equal(await terminal.leader(), undefined);
   }
+});
+
+test("a runner that obeyed the stop at the gate can leave no group to signal", async (t) => {
+  const { state, task } = setup(t);
+  state.sent = () => {
+    state.alive = false;
+    state.groupGone = true;
+    state.pid = undefined;
+    throw Object.assign(new Error("group vanished"), { code: "EPERM" });
+  };
+  await task.stop("cancelled", true);
+  assert.equal(task.record.ended, true);
+  assert.deepEqual(state.signals, [[-RUNNER, "SIGTERM"]]);
 });
 
 test("a refused group stop cannot pass as a completed shutdown", async (t) => {

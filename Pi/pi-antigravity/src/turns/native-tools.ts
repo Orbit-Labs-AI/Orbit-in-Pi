@@ -43,6 +43,7 @@ export function toolEvent({
   args = {},
   output,
   diffs = [],
+  agentId,
 }: NativeCall): ToolCallEvent {
   const [diff] = diffs;
   return {
@@ -50,6 +51,7 @@ export function toolEvent({
     timestamp: Date.now(),
     toolCallId,
     status,
+    ...(agentId ? { from: { name: "unidentified agent", conversationId: agentId } } : {}),
     ...field("name", name),
     ...field("title", title),
     ...field("mcpServer", mcpServer),

@@ -257,6 +257,14 @@ test("trailing spaces cannot hide a cluster joined to the left margin", (t) => {
   }
 });
 
+test("a mark that joins the blank behind the number of its item makes no row too wide", (t) => {
+  fixture(t);
+  const theme = { ...styledTheme, listBullet: (text) => `\x1b[35m${text}\x1b[39m` };
+  for (let width = 1; width < 24; width++)
+    for (const row of new tui.Markdown("123. \u200c\u093e|\u200cabc👨‍👩‍👧‍👦", 1, 0, theme).render(width))
+      assert.ok(tui.visibleWidth(row) <= width, `${width}: ${JSON.stringify(row)}`);
+});
+
 test("a streamed unbreakable cluster cannot crash Pi's main screen", (t) => {
   const { message, show } = fixture(t);
   const component = message();

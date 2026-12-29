@@ -1,52 +1,46 @@
 import { decodeHTML, decodeHTMLStrict } from "entities";
+import { plainText } from "../kit/text.ts";
 import type { Token } from "./layout.ts";
 import { scriptGlyphs } from "./script-glyphs.ts";
 
-const REPLACEMENT_CHARACTER = String.fromCodePoint(0xfffd);
-const CONTROL_CHARACTERS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
-
-/** Character references in Markdown text decode as CommonMark requires; a decoded control character never reaches the terminal. */
-export function decodeReferences(text: string): string {
-  return decodeHTMLStrict(text).replace(CONTROL_CHARACTERS, REPLACEMENT_CHARACTER);
-}
-
-/**
- * HTML's own entity decoding, with the same guard: `&#27;]52;…&#7;` in an answer must not become an escape sequence
- * that writes the clipboard, hides text or breaks out of a hyperlink on every redraw. Tab and newline stay.
- */
-function decodeSafe(text: string): string {
-  return decodeHTML(text).replace(CONTROL_CHARACTERS, REPLACEMENT_CHARACTER);
-}
+/** Character references in Markdown text decode as CommonMark requires, but never to what a terminal obeys. */
+export const decodeReferences = (text: string): string => plainText(decodeHTMLStrict(text));
+/** The same with HTML's own rules, which also know references without a semicolon. */
+const decoded = (text: string): string => plainText(decodeHTML(text));
 
 /*
- * HTML in answers. Block HTML becomes Markdown that the patched renderer draws
- * like any other answer; inline HTML is drawn with the Markdown theme's styles.
- * Only presentation changes: scripts never run, styles and event attributes are
- * ignored, and unknown tags disappear while their text stays.
+ * HTML in answers. Block HTML becomes Markdown that is drawn like any other; inline HTML is drawn with the Markdown
+ * theme's styles. Only presentation changes: scripts never run, styles and event attributes are ignored, and unknown
+ * tags disappear while their text stays.
  */
-const TAG = /<!--[\s\S]*?(?:-->|$)|<\/?([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)\/?>/g;
+const COMMENT = "<!--[\\s\\S]*?(?:-->|$)";
+const ATTRIBUTES = "(?:[^<>\"']|\"[^\"]*\"|'[^']*')*";
+const TAG = `<(/?)([a-zA-Z][\\w-]*)(${ATTRIBUTES})>`;
+const TAGS = new RegExp(TAG, "g");
 const VOID = new Set(["br", "hr", "img", "input", "wbr", "meta", "link", "source", "col"]);
-const DROP = new Set(["script", "style", "template", "noscript", "iframe", "object", "svg", "math", "head", "title"]);
-const BLOCK = new Set([
-  "p",
-  "div",
-  "section",
-  "article",
-  "header",
-  "footer",
-  "main",
-  "nav",
-  "aside",
-  "center",
-  "figure",
-  "figcaption",
-  "address",
-  "dl",
-  "dt",
-  "dd",
-  "body",
-  "html",
+const DROP = ["script", "style", "template", "noscript", "iframe", "object", "svg", "math", "head", "title"];
+const DROPPED = new RegExp(
+  `${COMMENT}|<![a-z][^<>]*>|<(${DROP.join("|")})(?![\\w-])${ATTRIBUTES}>[\\s\\S]*?(?:</\\1\\s*>|$)`,
+  "gi",
+);
+const BLOCK = new Set(
+  (
+    "p div section article header footer main nav aside center figure figcaption address dl dt dd body html details " +
+    "summary h1 h2 h3 h4 h5 h6 hr pre blockquote ul ol li table caption thead tbody tfoot tr th td"
+  ).split(" "),
+);
+/** What a new item, row or cell belongs to. All that is open in there ends before it. */
+const PARENTS = new Map([
+  ["li", ["ul", "ol"]],
+  ["thead", ["table"]],
+  ["tbody", ["table"]],
+  ["tfoot", ["table"]],
+  ["tr", ["table", "thead", "tbody", "tfoot"]],
+  ["th", ["tr"]],
+  ["td", ["tr"]],
 ]);
+/** Tags further in than anybody writes are left out, their text is not. */
+const MAX_DEPTH = 64;
 /** One attribute: name, then an optional double-quoted, single-quoted or bare value. */
 const ATTRIBUTE = /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
 
@@ -55,7 +49,7 @@ export function attribute(attributes: string, name: string): string | undefined 
   const wanted = name.toLowerCase();
   for (const match of attributes.matchAll(ATTRIBUTE)) {
     const value = match[2] ?? match[3] ?? match[4];
-    if (value !== undefined && match[1]?.toLowerCase() === wanted) return decodeSafe(value);
+    if (value !== undefined && match[1]?.toLowerCase() === wanted) return decoded(value);
   }
   return undefined;
 }
@@ -67,257 +61,251 @@ export function script(text: string, kind: "sup" | "sub"): string {
   return kind === "sup" ? `^(${text})` : `_(${text})`;
 }
 
-const escapeCell = (text: string) => text.replace(/[\\|]/g, "\\$&").replace(/\s+/g, " ").trim();
-/** `class="language-ts"` or `lang-ts` → `ts`. */
-const language = (attributes: string) => /(?:language|lang)-([\w+-]+)/.exec(attributes)?.[1] ?? "";
-
-interface Converter {
-  out: string;
-  links: string[];
-  lists: { ordered: boolean; index: number }[];
-  pre: number;
-  drop: number;
-  quote: number;
-  table?: { rows: string[][]; head: boolean };
-  cell?: string;
+interface Node<Leaf> {
+  tag: string;
+  attributes: string;
+  children: (Leaf | Node<Leaf>)[];
+  /** Whether it, or something in it, stands on lines of its own. */
+  block: boolean;
 }
+const isNode = <Leaf extends object | string>(value: Leaf | Node<Leaf>): value is Node<Leaf> =>
+  typeof value === "object" && "children" in value;
 
-function write(state: Converter, text: string) {
-  if (state.drop) return;
-  if (state.table && state.cell !== undefined) state.cell += text;
-  else if (state.table) return;
-  else state.out += text;
-}
+/** Nests what stands between tags. One that nothing closes ends with the tag around it. */
+class Tree<Leaf extends object | string> {
+  readonly root: Node<Leaf> = { tag: "", attributes: "", children: [], block: false };
+  readonly #open = [this.root];
 
-/** The text without the blanks at its end; a regular expression for them reads the whole text at every tag. */
-function withoutBlankEnd(text: string): string {
-  let end = text.length;
-  while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
-  return text.slice(0, end);
-}
-
-function newline(state: Converter, blank = false) {
-  if (state.table) return;
-  const prefix = "> ".repeat(state.quote);
-  if (!/\S/.test(state.out)) {
-    state.out = prefix;
-    return;
+  add(leaf: Leaf): void {
+    this.#open.at(-1)!.children.push(leaf);
   }
-  state.out = withoutBlankEnd(state.out);
-  if (!state.out.endsWith("\n")) state.out += "\n";
-  if (blank && !state.out.endsWith("\n\n")) state.out += prefix.trimEnd() + "\n";
-  state.out += prefix;
+
+  /** Takes the parts `TAG` finds. */
+  tag([source, closing, name, attributes]: readonly string[]): void {
+    const tag = name!.toLowerCase();
+    const open = this.#open;
+    if (closing) {
+      const at = open.findLastIndex((node) => node.tag === tag);
+      if (at > 0) open.length = at;
+      return;
+    }
+    const parents = PARENTS.get(tag);
+    const parent = parents ? open.findLastIndex((node) => parents.includes(node.tag)) : -1;
+    if (parent > 0) open.length = parent + 1;
+    if (BLOCK.has(tag)) for (let at = open.length - 1; at >= 0 && !open[at]!.block; at--) open[at]!.block = true;
+    const node = { tag, attributes: attributes!, children: [], block: BLOCK.has(tag) };
+    open.at(-1)!.children.push(node);
+    if (!VOID.has(tag) && !source!.endsWith("/>") && open.length < MAX_DEPTH) open.push(node);
+  }
 }
 
-function flushTable(state: Converter) {
-  const table = state.table;
-  state.table = undefined;
-  if (!table?.rows.length) return;
-  const width = Math.max(...table.rows.map((row) => row.length));
-  const pad = (row: string[]) =>
-    `| ${[...row, ...new Array<string>(width - row.length).fill("")].map(escapeCell).join(" | ")} |`;
-  newline(state, true);
-  const [head = [], ...body] = table.rows;
-  state.out += [pad(head), `| ${new Array<string>(width).fill("---").join(" | ")} |`, ...body.map(pad)].join("\n");
-  newline(state, true);
+type Html = Node<string>;
+/** A block of Markdown, and the same in one line for a title or a cell. */
+interface Block {
+  text: string;
+  line: string;
+  /** A list may follow the text of its item without an empty line. */
+  tight?: boolean;
 }
 
+const pairs = <T>(names: readonly string[], value: T): [string, T][] => names.map((name): [string, T] => [name, value]);
 /** Groups of synonymous tags. */
 const BOLD = ["b", "strong"];
 const ITALIC = ["i", "em", "cite", "var", "dfn"];
+const UNDERLINE = ["u", "ins"];
 const STRIKE = ["s", "del", "strike"];
-const CODE = new Set(["code", "kbd", "samp", "tt"]);
-const HEADING = /^h[1-6]$/;
+const CODE = ["code", "kbd", "samp", "tt"];
+/** Tags within a line that stay for the inline renderer. */
+const KEPT = new Set([...BOLD, ...ITALIC, ...UNDERLINE, ...STRIKE, "mark", "q", "sub", "sup"]);
 
-const pairs = <T>(names: readonly string[], value: T): [string, T][] => names.map((name): [string, T] => [name, value]);
+const FORMULA =
+  /(\$\$[^$]+\$\$|\$(?!\s)[^$]*[^$\s]\$(?!\d)|\\\((?:[^\\]|\\[^()[\]])*\\\)|\\\[(?:[^\\]|\\[^()[\]])*\\\])/;
+const SPECIAL = /&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);?|<|\\(?=[!-/:-@[-`{-~])/gi;
+/** Signs that Markdown reads. The others stay as they are, for an address needs them. */
+const MARKUP = /^[\\`*_[\]<>#~$|+-]$/;
+/** What makes a reference of an ampersand before it. */
+const REFERENCE = /^(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);/i;
+const reference = (letter: string): string => `&#${letter.charCodeAt(0)};`;
 
-/** Inline tags that become a pair of Markdown markers. */
-const MARKERS = new Map<string, readonly [string, string]>([
-  ...pairs(BOLD, ["**", "**"] as const),
-  ...pairs(ITALIC, ["*", "*"] as const),
-  ...pairs(STRIKE, ["~~", "~~"] as const),
-  ["q", ["“", "”"]],
-]);
-
-function lineBreak(state: Converter) {
-  if (state.table && state.cell !== undefined) state.cell += " ";
-  else write(state, "  \n" + "> ".repeat(state.quote));
+/** The text between tags as Markdown. What it spells out, such as `&lt;b&gt;`, must not become markup. */
+function literal(text: string): string {
+  const escaped = (part: string): string =>
+    part.replace(SPECIAL, (found, at: number) => {
+      const letter = found.startsWith("&") ? decoded(found) : found;
+      const read = letter === "&" ? REFERENCE.test(part.slice(at + found.length)) : MARKUP.test(letter);
+      return read ? reference(letter) : letter;
+    });
+  return text
+    .replace(/[ \t\n\r\f]+/g, " ")
+    .split(FORMULA)
+    .map((part, index) => (index % 2 ? decoded(part) : escaped(part)))
+    .join("");
 }
 
-function openCode(state: Converter, attributes: string) {
-  if (!state.pre) write(state, "`");
-  // <pre><code class="language-x">: the fence takes the language.
-  else if (state.out.endsWith("```\n")) state.out = state.out.slice(0, -1) + language(attributes) + "\n";
+/** The code in a node, without the tags that color it. */
+const codeIn = (node: string | Html): string => {
+  if (typeof node === "string") return decoded(node);
+  return node.tag === "br" ? "\n" : node.children.map(codeIn).join("");
+};
+
+/** Backquotes that the code between them does not have. */
+const quotesFor = (code: string, least: number): string =>
+  "`".repeat(Math.max(least, ...(code.match(/`+/g) ?? []).map((run) => run.length + 1)));
+
+function codeSpan(code: string): string {
+  if (!code.trim()) return code;
+  // No cell of a Markdown table can have this in quotes.
+  if (code.includes("\\|")) return `<code>${code.replace(/[!-/:-@[-`{-~]/g, reference)}</code>`;
+  const quotes = quotesFor(code, 1);
+  const blank = /^`|`$|^ .* $/.test(code) ? " " : "";
+  return quotes + blank + code + blank + quotes;
 }
 
-function openList(state: Converter, attributes: string, tag: string) {
-  state.lists.push({ ordered: tag === "ol", index: Number(attribute(attributes, "start") ?? 1) || 1 });
-  newline(state);
-}
-
-function openItem(state: Converter) {
-  const list = state.lists.at(-1) ?? { ordered: false, index: 1 };
-  newline(state);
-  write(state, "  ".repeat(Math.max(0, state.lists.length - 1)) + (list.ordered ? `${list.index++}. ` : "- "));
-}
-
-type OpenHandler = (state: Converter, attributes: string, tag: string) => void;
-const OPEN = new Map<string, OpenHandler>([
-  ["br", lineBreak],
-  [
-    "hr",
-    (state) => {
-      newline(state, true);
-      write(state, "---");
-      newline(state, true);
-    },
-  ],
-  [
-    "img",
-    (state, attributes) =>
-      write(state, `![${attribute(attributes, "alt") ?? "image"}](${attribute(attributes, "src") ?? ""})`),
-  ],
-  [
-    "a",
-    (state, attributes) => {
-      state.links.push(attribute(attributes, "href") ?? "");
-      write(state, "[");
-    },
-  ],
-  [
-    "summary",
-    (state) => {
-      newline(state, true);
-      write(state, "**▸ ");
-    },
-  ],
-  [
-    "blockquote",
-    (state) => {
-      state.quote++;
-      newline(state, true);
-    },
-  ],
-  [
-    "pre",
-    (state, attributes) => {
-      state.pre++;
-      newline(state, true);
-      write(state, "```" + language(attributes) + "\n");
-    },
-  ],
-  ...pairs<OpenHandler>(["ul", "ol"], openList),
-  ["li", openItem],
-  [
-    "table",
-    (state) => {
-      state.table = { rows: [], head: false };
-    },
-  ],
-  [
-    "tr",
-    (state) => {
-      state.table?.rows.push([]);
-    },
-  ],
-  ...pairs<OpenHandler>(["th", "td"], (state) => {
-    if (state.table) state.cell = "";
-  }),
-]);
-
-const CLOSE = new Map<string, (state: Converter) => void>([
-  ["a", (state) => write(state, `](${state.links.pop() ?? ""})`)],
-  [
-    "summary",
-    (state) => {
-      write(state, "**");
-      newline(state, true);
-    },
-  ],
-  [
-    "blockquote",
-    (state) => {
-      state.quote = Math.max(0, state.quote - 1);
-      newline(state, true);
-    },
-  ],
-  [
-    "pre",
-    (state) => {
-      state.pre = Math.max(0, state.pre - 1);
-      state.out = state.out.replace(/\n?$/, "\n");
-      write(state, "```");
-      newline(state, true);
-    },
-  ],
-  ...pairs(["ul", "ol"], (state: Converter) => {
-    state.lists.pop();
-    newline(state, true);
-  }),
-  ...pairs(["th", "td"], (state: Converter) => {
-    state.table?.rows.at(-1)?.push(state.cell ?? "");
-    state.cell = undefined;
-  }),
-  ["table", flushTable],
-]);
-
-const isBlock = (tag: string) => BLOCK.has(tag) || tag === "details";
-
-function openTag(state: Converter, tag: string, attributes: string) {
-  if (DROP.has(tag)) {
-    state.drop++;
-    return;
+function inlineOf(node: string | Html): string {
+  if (typeof node === "string") return literal(node);
+  const { attributes, tag } = node;
+  if (tag === "br") return "\n";
+  if (tag === "img") {
+    const alt = (attribute(attributes, "alt") ?? "image").replace(/[`\\\s]+/g, " ").replace(/[[\]]/g, "\\$&");
+    return `![${alt}](<${(attribute(attributes, "src") ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .replace(/[\\<>]/g, "\\$&")}>)`;
   }
-  if (state.drop) return;
-  const marker = MARKERS.get(tag);
-  if (marker) write(state, marker[0]);
-  else if (CODE.has(tag)) openCode(state, attributes);
-  else if (OPEN.has(tag)) OPEN.get(tag)?.(state, attributes, tag);
-  else if (HEADING.test(tag)) {
-    newline(state, true);
-    write(state, "#".repeat(Number(tag[1])) + " ");
-  } else if (isBlock(tag)) newline(state, true);
+  if (CODE.includes(tag)) return codeSpan(codeIn(node).replace(/\s+/g, " "));
+  const inner = node.children.map(inlineOf).join("");
+  const href = tag === "a" ? attribute(attributes, "href") : undefined;
+  if (href) return `<a href="${href.replace(/\s+/g, " ").replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">${inner}</a>`;
+  return KEPT.has(tag) ? `<${tag}>${inner}</${tag}>` : inner;
 }
 
-function closeTag(state: Converter, tag: string) {
-  if (DROP.has(tag)) {
-    state.drop = Math.max(0, state.drop - 1);
-    return;
-  }
-  if (state.drop) return;
-  const marker = MARKERS.get(tag);
-  if (marker) write(state, marker[1]);
-  else if (CODE.has(tag)) {
-    if (!state.pre) write(state, "`");
-  } else if (CLOSE.has(tag)) CLOSE.get(tag)?.(state);
-  else if (HEADING.test(tag) || isBlock(tag)) newline(state, true);
-}
-
-/** Block HTML → Markdown. Text keeps its characters; entities are decoded; markup outside the subset disappears. */
-export function htmlToMarkdown(html: string): string {
-  const state: Converter = { out: "", links: [], lists: [], pre: 0, drop: 0, quote: 0 };
-  let last = 0;
-  const text = (raw: string) => {
-    const decoded = decodeSafe(raw);
-    write(state, state.pre ? decoded : decoded.replace(/\s+/g, " "));
+function blocksOf(nodes: Html["children"]): Block[] {
+  const blocks: Block[] = [];
+  let text = "";
+  const end = (): void => {
+    const lines = text.split("\n").map((line) => line.replace(/^ +| +$/g, ""));
+    const seen = (line: string): boolean => /\S/.test(line.replace(/<[^>]*>/g, ""));
+    const line = lines.slice(lines.findIndex(seen), lines.findLastIndex(seen) + 1).join("<br>");
+    if (lines.some(seen)) blocks.push({ text: line, line });
+    text = "";
   };
-  for (const match of html.matchAll(TAG)) {
-    text(html.slice(last, match.index));
-    last = match.index + match[0].length;
-    const tag = match[1]?.toLowerCase();
-    if (!tag) continue; // Comment.
-    if (match[0].startsWith("</")) closeTag(state, tag);
+  for (const node of nodes) {
+    if (typeof node === "string" || !node.block) text += inlineOf(node);
     else {
-      openTag(state, tag, match[2] ?? "");
-      if (match[0].endsWith("/>") && !VOID.has(tag)) closeTag(state, tag);
+      end();
+      blocks.push(...blockOf(node));
     }
   }
-  text(html.slice(last));
-  if (state.table) flushTable(state);
-  return state.out
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  end();
+  return blocks;
+}
+
+const lineOf = ({ children }: Html): string =>
+  blocksOf(children)
+    .map(({ line }) => line)
+    .join("<br>");
+const several = (text: string): Block => ({ text, line: text.replaceAll("\n", "<br>") });
+
+/** `class="language-ts"` or `lang-ts` → `ts`. */
+const languageOf = ({ attributes }: Html): string | undefined => /(?:language|lang)-([\w+-]+)/.exec(attributes)?.[1];
+
+function codeBlock(pre: Html): Block {
+  const inner = pre.children.find((child): child is Html => typeof child !== "string" && child.tag === "code");
+  const code = codeIn(pre)
+    .replace(/^\n/, "")
+    .replace(/\n[ \t]*$/, "");
+  const quotes = quotesFor(code, 3);
+  const language = languageOf(pre) ?? (inner && languageOf(inner)) ?? "";
+  return { text: [quotes + language, code, quotes].join("\n"), line: code.split("\n").map(codeSpan).join("<br>") };
+}
+
+function listOf({ attributes, children, tag }: Html): Block[] {
+  const given = attribute(attributes, "start") ?? "";
+  const start = /^\d{1,9}$/.test(given) ? Number(given) : 1;
+  let number = start;
+  let loose = false;
+  const items = children.flatMap((item) => {
+    const blocks = blocksOf(typeof item === "string" || item.tag !== "li" ? [item] : item.children);
+    if (!blocks.length && (typeof item === "string" || item.tag !== "li")) return [];
+    const marker = tag === "ol" ? `${number++}. ` : "- ";
+    const text = blocks.reduce((all, block, index) => {
+      if (!index) return block.text;
+      const close = block.tight && !blocks[index - 1]!.tight;
+      loose ||= !close;
+      return all + (close ? "\n" : "\n\n") + block.text;
+    }, "");
+    return [marker + text.replaceAll("\n", "\n" + " ".repeat(marker.length))];
+  });
+  // Another number than one can only begin a list after an empty line.
+  return items.length ? [{ ...several(items.join(loose ? "\n\n" : "\n")), tight: tag === "ul" || start === 1 }] : [];
+}
+
+function tableOf(table: Html): Block[] {
+  const above: Block[] = [];
+  const rows: string[][] = [];
+  // Markdown splits a row at every bar without a backslash of its own, so the two of a norm need their other name.
+  const cellOf = (cell: Html): string =>
+    lineOf(cell)
+      .replace(/(?<!\\)((?:\\\\)*)\\\|/g, "$1\\Vert{}")
+      .replace(/\|/g, "\\|");
+  const read = (nodes: Html["children"]): void => {
+    for (const node of nodes) {
+      if (typeof node === "string") continue;
+      const { children, tag } = node;
+      if (tag === "caption") above.push(...blocksOf(children));
+      else if (tag !== "tr") read(children);
+      else rows.push(children.flatMap((cell) => (typeof cell === "string" ? [] : [cellOf(cell)])));
+    }
+  };
+  read(table.children);
+  const width = Math.max(0, ...rows.map((row) => row.length));
+  if (!width) return above;
+  const drawn = rows.map((row) => `| ${Array.from({ length: width }, (_, column) => row[column] ?? "").join(" | ")} |`);
+  drawn.splice(1, 0, "|" + " --- |".repeat(width));
+  return [...above, several(drawn.join("\n"))];
+}
+
+function blockOf(node: Html): Block[] {
+  const { children, tag } = node;
+  if (/^h[1-6]$/.test(tag)) {
+    const line = lineOf(node);
+    return line ? [{ text: "#".repeat(Number(tag[1])) + " " + line, line }] : [];
+  }
+  if (tag === "summary") {
+    const line = `<b>▸ ${lineOf(node)}</b>`;
+    return [{ text: line, line }];
+  }
+  if (tag === "hr") return [{ text: "---", line: "———" }];
+  if (tag === "pre") return [codeBlock(node)];
+  if (tag === "ul" || tag === "ol") return listOf(node);
+  if (tag === "table") return tableOf(node);
+  const blocks = blocksOf(children);
+  if (tag !== "blockquote" || !blocks.length) return blocks;
+  return [
+    several(
+      "> " +
+        blocks
+          .map(({ text }) => text)
+          .join("\n\n")
+          .replaceAll("\n", "\n> "),
+    ),
+  ];
+}
+
+/** Block HTML → Markdown. Text keeps its characters, and markup outside the subset disappears. */
+export function htmlToMarkdown(html: string): string {
+  const tree = new Tree<string>();
+  const source = html.replace(DROPPED, "");
+  let last = 0;
+  for (const match of source.matchAll(TAGS)) {
+    tree.add(source.slice(last, match.index));
+    tree.tag(match);
+    last = match.index + match[0].length;
+  }
+  tree.add(source.slice(last));
+  return blocksOf(tree.root.children)
+    .map(({ text }) => text)
+    .join("\n\n");
 }
 
 interface InlineStyles {
@@ -329,38 +317,20 @@ interface InlineStyles {
   link(text: string, href: string): string;
 }
 
-interface Node {
-  tag: string;
-  attributes: string;
-  children: (Token | Node)[];
-}
-const isNode = (value: Token | Node): value is Node => "children" in value;
+const ONE_TAG = new RegExp(`^${TAG}$`);
 
-function parseInline(tokens: readonly Token[]): Node {
-  const root: Node = { tag: "", attributes: "", children: [] };
-  const stack = [root];
+function parseInline(tokens: readonly Token[]): Node<Token> {
+  const tree = new Tree<Token>();
   for (const token of tokens) {
-    const match =
-      token.type === "html" ? /^<(\/?)([a-zA-Z][\w-]*)((?:[^>"']|"[^"]*"|'[^']*')*)\/?>$/.exec(token.raw.trim()) : null;
-    if (token.type === "html" && token.raw.trimStart().startsWith("<!--")) continue;
-    if (!match?.[2]) {
-      stack.at(-1)?.children.push(token);
-      continue;
-    }
-    const tag = match[2].toLowerCase();
-    if (match[1]) {
-      const index = stack.findLastIndex((node) => node.tag === tag);
-      if (index > 0) stack.length = index;
-      continue;
-    }
-    const node: Node = { tag, attributes: match[3] ?? "", children: [] };
-    stack.at(-1)?.children.push(node);
-    if (!VOID.has(tag) && !token.raw.trim().endsWith("/>")) stack.push(node);
+    const raw = token.type === "html" ? token.raw.trim() : "";
+    const tag = ONE_TAG.exec(raw);
+    if (tag) tree.tag(tag);
+    else if (!raw.startsWith("<!--")) tree.add(token);
   }
-  return root;
+  return tree.root;
 }
 
-function plainText(children: readonly (Token | Node)[]): string | undefined {
+function spelled(children: Node<Token>["children"]): string | undefined {
   let text = "";
   for (const child of children) {
     if (isNode(child) || child.type !== "text" || child.formula) return undefined;
@@ -369,13 +339,13 @@ function plainText(children: readonly (Token | Node)[]): string | undefined {
   return text;
 }
 
-type Style = (inner: string, styles: InlineStyles, node: Node) => string;
+type Style = (inner: string, styles: InlineStyles, node: Node<Token>) => string;
 const STYLES = new Map<string, Style>([
   ...pairs<Style>(BOLD, (inner, styles) => styles.bold(inner)),
   ...pairs<Style>(ITALIC, (inner, styles) => styles.italic(inner)),
-  ...pairs<Style>(["u", "ins"], (inner, styles) => styles.underline(inner)),
+  ...pairs<Style>(UNDERLINE, (inner, styles) => styles.underline(inner)),
   ...pairs<Style>(STRIKE, (inner, styles) => styles.strikethrough(inner)),
-  ...pairs<Style>([...CODE], (inner, styles) => styles.code(inner)),
+  ...pairs<Style>(CODE, (inner, styles) => styles.code(inner)),
   ["mark", (inner) => `\x1b[7m${inner}\x1b[27m`],
   ["q", (inner) => `“${inner}”`],
   [
@@ -390,10 +360,10 @@ const STYLES = new Map<string, Style>([
   ["img", (_inner, _styles, node) => `▧ ${attribute(node.attributes, "alt") ?? "image"}`],
 ]);
 
-function styleNode(node: Node, inner: string, styles: InlineStyles): string {
+function styleNode(node: Node<Token>, inner: string, styles: InlineStyles): string {
   const style = STYLES.get(node.tag);
   if (style) return style(inner, styles, node);
-  return DROP.has(node.tag) ? "" : inner;
+  return DROP.includes(node.tag) ? "" : inner;
 }
 
 /**
@@ -405,9 +375,9 @@ export function renderInlineHtml(
   render: (tokens: Token[]) => string,
   styles: InlineStyles,
 ): string {
-  const draw = (node: Node): string => {
-    const plain = node.tag === "sup" || node.tag === "sub" ? plainText(node.children) : undefined;
-    if (plain !== undefined) return script(decodeSafe(plain), node.tag as "sup" | "sub");
+  const draw = (node: Node<Token>): string => {
+    const plain = node.tag === "sup" || node.tag === "sub" ? spelled(node.children) : undefined;
+    if (plain !== undefined) return script(decoded(plain), node.tag as "sup" | "sub");
     let inner = "";
     let run: Token[] = [];
     const flush = () => {

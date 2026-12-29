@@ -4,36 +4,35 @@ import { Agents, type MainAgent } from "../agents/agents.ts";
 import { isObservationEntry } from "../agents/observation-ledger.ts";
 import type { ToolResult } from "../agents/tool-agents.ts";
 import { CodemodeTracker } from "../codemode/codemode-tracker.ts";
-import { modelTotals, readSummary, type ScriptResult } from "../codemode/script-run.ts";
+import { modelTotals, type ScriptResult } from "../codemode/script-run.ts";
+import { StoredScripts } from "../codemode/stored-scripts.ts";
 import { entryTime, preview } from "../content.ts";
 import { ContextIndex } from "../context/context-index.ts";
 import { ContextMeter } from "../context/context-meter.ts";
 import type { PromptOptions } from "../context/system-prompt.ts";
 import { ENTRY } from "../contract/entries.ts";
-import { QUOTA_EVENT, readQuotaReport } from "../contract/quota-report.ts";
-import { TRANSLATOR_USAGE_ENTRY } from "../contract/translator-receipt.ts";
+import { readQuotaReport } from "../contract/quota-report.ts";
 import { isRecord, type JsonRecord } from "../kit/json.ts";
+import { QUOTA_EVENT } from "../kit/metrics/contract.ts";
 import { LinkedRuns } from "../linked/linked-runs.ts";
+import { isMeasure } from "../numbers.ts";
 import type { PiView, Sessions } from "../pi-view.ts";
-import type { SnapshotSection } from "../protocol/delta.ts";
 import type { InspectorSection } from "../protocol/inspection.ts";
 import type { AgentStatus } from "../protocol/snapshot.ts";
 import { QuotaLedger } from "../quota/quota-ledger.ts";
 import { RequestLedger } from "../requests/request-ledger.ts";
 import type { RunRecord } from "../requests/run-record.ts";
 import { StoredRequests } from "../requests/stored-requests.ts";
-import { TranslatorLedger } from "../translator/translator-ledger.ts";
 import { isPlaceholder } from "../usage/billing.ts";
 import { cacheTtlMs } from "../usage/cache-health.ts";
 import type { PriceCatalog } from "../usage/catalog.ts";
 import type { Charge } from "../usage/cost.ts";
 import { systemPreview } from "./entry-sections.ts";
-import type { Additions } from "./publisher.ts";
+import type { Additions, ChangedPart } from "./publisher.ts";
 import { SessionCursor } from "./session-cursor.ts";
 import { SessionUsage } from "./session-usage.ts";
 import { modelKey, Timeline } from "./timeline.ts";
 
-export const SCRIPT_SUMMARY = "codemode_summary";
 /** Requests whose injected texts the Inspector still has. */
 const MAX_INJECTED = 200;
 
@@ -46,7 +45,7 @@ interface SessionOptions {
   readonly catalog: PriceCatalog;
   readonly agentDir: string;
   readonly prompt: PromptOptions;
-  changed(sections: readonly SnapshotSection[], added?: Additions): void;
+  changed(parts: readonly ChangedPart[], added?: Additions): void;
 }
 
 const traceOf = (entry: SessionEntry): JsonRecord | undefined =>
@@ -63,12 +62,12 @@ export class SessionMetrics {
   readonly agents: Agents;
   readonly linked: LinkedRuns;
   readonly quota = new QuotaLedger();
-  readonly translator = new TranslatorLedger();
   readonly cursor: SessionCursor;
   /** What extensions added to the requests of the latest replies, which the session does not have. */
   readonly injections: Map<string, InspectorSection[]>;
   readonly #options: SessionOptions;
   #active: { readonly version: number; readonly count: number } | undefined;
+  #scripts: StoredScripts | undefined;
   #restored = false;
 
   /** `previous` is not kept: it would keep the one before it, and so every state the session ever had. */
@@ -79,7 +78,7 @@ export class SessionMetrics {
     this.#options = options;
     this.cursor = new SessionCursor(sessions, branch);
     this.usage = new SessionUsage(catalog);
-    this.context = new ContextIndex(pi, prompt, () => this.meter.usage);
+    this.context = new ContextIndex(pi, prompt, this.meter);
     this.codemode = new CodemodeTracker((entryId) => this.#scriptResult(entryId));
     this.linked = new LinkedRuns(agentDir, sessionId);
     this.agents = new Agents({
@@ -87,11 +86,10 @@ export class SessionMetrics {
       sessionId,
       sessionFile: sessions.getSessionFile(),
       linked: this.linked,
-      translator: this.translator,
       previous: previous?.agents.observations,
     });
     this.injections = previous?.cursor.sessionId === sessionId ? previous.injections : new Map();
-    this.#restore(sessions.getEntries(), branch);
+    this.#restore(sessions.getEntries());
   }
 
   /** How many agents run. Only a report changes that, and the footer asks with every frame. */
@@ -104,7 +102,6 @@ export class SessionMetrics {
 
   /** An entry that was just appended to the branch. */
   append(entry: SessionEntry): void {
-    this.#restoreScriptSummary(entry);
     this.#take(entry, true);
     if (this.meter.advance(entry)) {
       this.context.invalidate();
@@ -115,7 +112,7 @@ export class SessionMetrics {
   addHttpError(status: number, at: number): void {
     this.requests.addError(status);
     const detail = `Provider HTTP ${status} error`;
-    const event = this.timeline.addEvent({ kind: "retry_http", label: `HTTP ${status}`, detail, severity: "warn" }, at);
+    const event = this.timeline.addEvent({ kind: "retry_http", label: `HTTP ${status}`, detail }, at);
     this.#changed(["telemetry"], { eventsAppend: [event] });
   }
 
@@ -139,7 +136,7 @@ export class SessionMetrics {
       status: mainStatus(working, run, latest?.stopReason),
       provider: model?.provider ?? latest?.provider ?? null,
       model: usage.responseModel ?? model?.id ?? latest?.model ?? null,
-      turns: timeline.turns.length,
+      turns: timeline.points.length,
       requests: requests.count,
       ttftMs: run?.ttftMs ?? latest?.ttftMs ?? null,
       effTps: run?.effectiveTps ?? requests.retainedRate,
@@ -147,40 +144,25 @@ export class SessionMetrics {
     };
   }
 
-  #changed(sections: readonly SnapshotSection[], added?: Additions): void {
-    if (this.#restored) this.#options.changed(sections, added);
+  #changed(parts: readonly ChangedPart[], added?: Additions): void {
+    if (this.#restored) this.#options.changed(parts, added);
   }
 
-  #restore(entries: readonly SessionEntry[], branch: readonly SessionEntry[]): void {
-    const onBranch = this.cursor.branch;
-    const replies = branch.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
-    const stored = new StoredRequests(new Set(replies.map(({ id }) => id)));
-    // A result needs the summary its script left, wherever that stands.
-    for (const entry of branch) this.#restoreScriptSummary(entry);
-    this.codemode.endReply();
+  #restore(entries: readonly SessionEntry[]): void {
+    const { branch } = this.cursor;
+    const stored = new StoredRequests();
+    this.#scripts = new StoredScripts();
     for (const entry of entries) {
-      const own = onBranch.has(entry.id);
-      this.#take(entry, own);
-      if (own && entry.type === "custom") stored.read(entry);
+      stored.read(entry, branch.has(entry.id));
+      this.#scripts.read(entry, branch.has(entry.id));
     }
+    for (const entry of entries) this.#take(entry, branch.has(entry.id));
+    this.#scripts = undefined;
     this.requests.restore(stored);
     for (const record of stored.records) this.timeline.time(record);
     this.linked.read();
     this.meter.set(this.#options.pi.contextUsage);
     this.#restored = true;
-  }
-
-  #restoreScriptSummary(entry: SessionEntry): void {
-    if (entry.type === "message") {
-      const { message } = entry;
-      if (message.role === "assistant" || message.role === "user") this.codemode.endReply();
-      else if (message.role === "toolResult" && message.toolName === "codemode")
-        this.codemode.noteResult(message.toolCallId, entry.id);
-      return;
-    }
-    const trace = traceOf(entry);
-    const summary = trace?.kind === SCRIPT_SUMMARY ? readSummary(trace) : undefined;
-    if (summary) this.codemode.restoreSummary(summary);
   }
 
   /** Usage counts for the whole session, everything else for the active branch. */
@@ -192,16 +174,15 @@ export class SessionMetrics {
       this.agents.tools.report(entry, charge.totals, onBranch);
     if (!onBranch) return;
     this.meter.follow(entry);
-    this.context.follow(entry);
+    if (this.context.follow(entry)) this.#changed(["context", "contents"]);
     this.#takeOnBranch(entry, charge);
   }
 
   #takeCustom(entry: CustomEntry, onBranch: boolean): void {
     const { customType, data } = entry;
-    const { agents, translator, linked, quota } = this;
+    const { agents, linked, quota } = this;
     if (isObservationEntry(entry)) agents.observations.restore(entry, onBranch);
-    else if (customType === TRANSLATOR_USAGE_ENTRY) translator.read(data);
-    else if (customType === ENTRY.delegation) agents.restoreDelegation(entry, onBranch);
+    else if (customType === ENTRY.delegation && onBranch) agents.tools.restoreDelegation(data);
     else if (customType === ENTRY.linked) linked.restore(data);
     else if (customType === ENTRY.children && onBranch) agents.tools.restoreChildren(data);
     else if (customType === QUOTA_EVENT) {
@@ -238,9 +219,9 @@ export class SessionMetrics {
         break;
       }
       case "custom": {
-        const trace = traceOf(entry);
-        if (trace?.kind === "provider_http_error" && typeof trace.status === "number")
-          this.addHttpError(trace.status, at);
+        const { kind, status, ms } = traceOf(entry) ?? {};
+        if (kind === "provider_http_error" && typeof status === "number") this.addHttpError(status, at);
+        else if (kind === "compaction" && isMeasure(ms)) this.requests.addCompaction(ms);
         break;
       }
       default:
@@ -325,7 +306,6 @@ export class SessionMetrics {
           ttlMs: cacheTtlMs(pi.model),
         })
       : { status: "unknown" as const, missedTokens: 0, missedCost: 0 };
-    if (cache.missedCost) this.usage.addCacheMiss(provider, responseModel ?? model, cache.missedCost);
     this.#keepInjections(entryId);
     const { turn, point, events } = this.timeline.addReply({
       entryId,
@@ -349,7 +329,12 @@ export class SessionMetrics {
 
   #takeToolResult(entryId: string, message: ToolMessage, charge: Charge | undefined): void {
     const { toolCallId, toolName, details, isError = false } = message;
-    if (toolName === "codemode") this.codemode.restore(message, entryId, this.timeline.turns.length);
+    const reply = this.timeline.points.at(-1);
+    if (reply && this.#restored) this.#changed([], { resultsFor: [reply.entryId] });
+    if (toolName === "codemode") {
+      const summary = this.#scripts?.get(entryId, toolCallId);
+      if (this.codemode.restore(message, entryId, summary)) this.#changed(["codemode"]);
+    }
     this.finishTool({ entryId, toolCallId, toolName, details, totals: charge?.totals, isError });
   }
 

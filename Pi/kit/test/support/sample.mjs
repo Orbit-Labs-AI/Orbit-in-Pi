@@ -67,10 +67,14 @@ export const RECORD = {
   updatedAt: "2026-11-01T00:00:00Z",
 };
 
+/** Where npm puts the package, below an agent folder. */
+export const NPM_FOLDER = "npm/node_modules/@orbit-labs-ai/pi-sample";
+
 /** An agent folder in which the package is installed and has data. */
 export function installed(agentDir, settings = {}) {
   writeFiles(agentDir, {
     "settings.json": { packages: [SOURCE], ...settings },
+    [`${NPM_FOLDER}/package.json`]: { name: "@orbit-labs-ai/pi-sample", version: "0.0.3" },
     "pi-sample/state.json": RECORD,
     "pi-sample/data.txt": "keep",
   });

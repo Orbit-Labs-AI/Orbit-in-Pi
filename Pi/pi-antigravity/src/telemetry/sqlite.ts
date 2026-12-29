@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { fileStamp } from "../state/files.ts";
+import { changedAt, fileStamp } from "../state/files.ts";
 
 export type SqliteRow = Record<string, unknown>;
 
@@ -37,6 +37,7 @@ export function openDatabase(file: string): SqliteDatabase | undefined {
 
 /** Changes with the database or its write-ahead log; empty while there is no database. */
 export function databaseStamp(file: string): string {
-  const stamp = fileStamp(file);
-  return stamp && `${stamp}|${fileStamp(`${file}-wal`)}`;
+  const [stamp, log] = [fileStamp(file), `${file}-wal`];
+  // An empty one comes from looking: SQLite makes it for whoever opens the database.
+  return stamp && `${stamp}|${changedAt(log) ? fileStamp(log) : ""}`;
 }

@@ -76,13 +76,12 @@ export const started = (final, overrides = {}) => ({
 });
 
 /** The agents of one session, told of them the way the engine is. */
-export function agentsFixture({ catalog = catalogOf([]), sessionFile, linked = [], translator, previous } = {}) {
+export function agentsFixture({ catalog = catalogOf([]), sessionFile, linked = [], previous } = {}) {
   const agents = new Agents({
     catalog,
     sessionId: SESSION_ID,
     sessionFile,
     linked: { version: 0, agents: linked },
-    translator: translator ?? { version: 0, summary: { attempts: 0, reported: 0, unreported: 0, totals: null } },
     previous,
   });
   agents.tools.beginReply(REPLY_ID);

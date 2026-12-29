@@ -1,30 +1,5 @@
-import { isAmount } from "../numbers.ts";
-import { listOf, matching, oneOf, orNull, Shape, type Check } from "./shape.ts";
-
-/** The channel an account's quota is reported on, and the type of the entries that keep the reports. */
-export const QUOTA_EVENT = "orbit.pi-metrics.quota.v1";
-
-export interface QuotaBucket {
-  id: string;
-  window: string | null;
-  remainingFraction: number | null;
-  resetAt: string | null;
-}
-
-export interface QuotaGroup {
-  name: string;
-  models?: string[];
-  buckets: QuotaBucket[];
-}
-
-export interface QuotaReport {
-  version: 1;
-  source: string;
-  sessionId: string;
-  provider: string;
-  observedAt: string;
-  groups: QuotaGroup[];
-}
+import type { QuotaBucket, QuotaGroup, QuotaReport } from "../kit/metrics/contract.ts";
+import { isAmount, listOf, matching, oneOf, orNull, Shape, type Check } from "../kit/shape.ts";
 
 const isId = matching(/^[\p{L}\p{N}][\p{L}\p{N}._:/@+-]{0,127}$/u);
 const isTime: Check = (value) => typeof value === "string" && value.length <= 40 && Number.isFinite(Date.parse(value));

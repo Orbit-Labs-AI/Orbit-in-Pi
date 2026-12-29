@@ -1,4 +1,4 @@
-import { piStoreModels } from "./pi-store.ts";
+import { builtinPrice, storedModel } from "./pi-store.ts";
 import { isClaude, isOrchestratorModel, slugify, TIER_SLUG } from "./slug.ts";
 import type { ModelPricing, StepCostBreakdown } from "./types.ts";
 
@@ -145,22 +145,26 @@ interface ModelMetadata extends Limits {
   readonly pricing: ModelPricing;
 }
 
-/** The price and the limits of a model: this package's own table, then Pi's list, then the defaults of its family. */
+/** An exact chat price takes precedence over guesses and undated copies, but AGY has its own rate changes and limits. */
 export function resolveModelMetadata(
   modelSlug: string,
   { nowMs = Date.now(), storePath, ...named }: Named & { readonly nowMs?: number; readonly storePath?: string } = {},
 ): ModelMetadata {
-  const slug = modelSlug.trim();
-  const priced = pricedModel(slug, named);
-  if (priced) {
+  const slug = canonicalResponseModelSlug(modelSlug, named);
+  const known = PRICED.find(({ id }) => id === slug);
+  const limits = isClaude(slug || named.modelLabel || "") ? CLAUDE : GEMINI;
+  if (!known?.prices.some(({ from }) => from > 0)) {
+    const exact = builtinPrice(slug);
+    if (exact) return { id: slug, ...limits, pricing: exact };
+  }
+  const listed = !known && !isOrchestratorModel(slug) && slug ? storedModel(slug, storePath) : undefined;
+  const priced = known ?? pricedModel(slug, named);
+  if (priced && !listed) {
     const { id, limits, prices } = priced;
     return { id, ...limits, pricing: prices.findLast((price) => nowMs >= price.from)?.pricing ?? UNKNOWN };
   }
-  const models = piStoreModels(storePath);
-  const listed = models.get(slugify(slug)) ?? models.get(slugify(baseOf(slug)));
-  const limits = isClaude(`${slug} ${named.modelLabel ?? ""}`) ? CLAUDE : GEMINI;
   return {
-    ...(slug ? { id: slugify(baseOf(slug)) } : {}),
+    ...(slug ? { id: slugify(slug) } : {}),
     contextWindow: listed?.contextWindow ?? limits.contextWindow,
     compactionLimit: limits.compactionLimit,
     maxTokens: listed?.maxTokens ?? limits.maxTokens,
@@ -174,6 +178,14 @@ export function computeUsageCost(
   usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number; inferredCacheWrite?: number },
   { pricing = resolveModelMetadata(modelSlug).pricing }: { readonly pricing?: ModelPricing } = {},
 ): StepCostBreakdown {
+  const context = usage.input + (usage.cacheRead ?? 0) + (usage.cacheWrite ?? 0);
+  let threshold = -1;
+  for (const tier of pricing.tiers ?? []) {
+    if (context > tier.inputTokensAbove && tier.inputTokensAbove > threshold) {
+      pricing = tier;
+      threshold = tier.inputTokensAbove;
+    }
+  }
   const cost = (tokens = 0, price = 0): number => (Math.max(0, tokens) * price) / 1_000_000;
   const [input, output] = [cost(usage.input, pricing.input), cost(usage.output, pricing.output)];
   const cacheRead = cost(usage.cacheRead, pricing.cacheRead);

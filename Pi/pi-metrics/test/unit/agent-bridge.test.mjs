@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAgentMetricsBridge, createAgentMetricsBridgeV2 } from "../../src/agent-bridge.ts";
-import { agentRate, readObservation } from "../../src/contract/observation.ts";
+import { agentRate } from "../../src/contract/observation.ts";
+import { readObservation } from "../../src/kit/metrics/observation.ts";
 import { FREE, NO_COST } from "../support/pricing.mjs";
 
 /** An agent whose session has the bridge, and what the bridge sent. */

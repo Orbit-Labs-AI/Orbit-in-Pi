@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { storedKey, type AuthFile } from "../host/auth-file.ts";
 import { fillTemplate, isCommand } from "../host/key-template.ts";
 import { matchesSlot } from "../host/slot-patterns.ts";
@@ -17,6 +18,21 @@ interface PoolSlots {
   patterns(): readonly string[];
 }
 
+type Lookup = (slot: string) => Promise<string | undefined>;
+interface Command {
+  key?: string;
+  pending?: Promise<string | undefined>;
+}
+
+async function lookup(resolve: Lookup, id: string): Promise<string | undefined> {
+  try {
+    return (await resolve(id))?.trim();
+  } catch {
+    // A failed command withdraws the old key without disabling the other slots.
+    return undefined;
+  }
+}
+
 /** Slots without a number come last. */
 const numberOf = (id: string): number => Number(/\d+$/.exec(id)?.[0] ?? Number.MAX_SAFE_INTEGER);
 const byNumber = (a: string, b: string): number => numberOf(a) - numberOf(b) || a.localeCompare(b);
@@ -26,9 +42,8 @@ export class KeyPool {
   readonly #auth: AuthFile;
   readonly #slots: PoolSlots;
   readonly #now: () => number;
-  readonly #resolved = new Map<string, string>();
+  readonly #resolved = new Map<string, Command>();
   #source: Readonly<JsonRecord> = {};
-  #revision = 0;
   readonly #restingUntil = new Map<string, number>();
   #turn = 0;
 
@@ -42,7 +57,14 @@ export class KeyPool {
   get keys(): readonly KeySlot[] {
     const entries = this.#entries();
     const found = this.#usable(entries, this.#members(entries));
-    return found.length ? found : this.#usable(entries, [this.#slots.fallback]);
+    const keys = found.length ? found : this.#usable(entries, [this.#slots.fallback]);
+    if (this.#restingUntil.size) {
+      const present = new Set(keys.map(({ key }) => key));
+      const now = this.#now();
+      for (const [key, until] of this.#restingUntil)
+        if (!present.has(key) || until <= now) this.#restingUntil.delete(key);
+    }
+    return keys;
   }
 
   get hasCommands(): boolean {
@@ -67,22 +89,23 @@ export class KeyPool {
   }
 
   /** Pi runs the commands. It hands over the provider's own key with a request, so only then is that one replaced. */
-  async resolveCommands(resolve: (slot: string) => Promise<string | undefined>, ownKey?: string): Promise<void> {
+  async resolveCommands(resolve: Lookup, ownKey?: string): Promise<void> {
     const entries = this.#entries();
-    const revision = ++this.#revision;
-    const ids = this.#commands(entries);
-    if (ownKey && ids.includes(this.#slots.own)) this.#resolved.set(this.#slots.own, ownKey);
-    for (const id of ids) {
-      if (id === this.#slots.own) continue;
-      let key;
-      try {
-        key = await resolve(id);
-      } catch {
-        key = undefined;
+    for (const id of this.#commands(entries)) {
+      if (id === this.#slots.own) {
+        if (ownKey) this.#resolved.set(id, { key: ownKey });
+        continue;
       }
-      if (revision !== this.#revision || entries !== this.#entries()) return;
-      if (key) this.#resolved.set(id, key);
-      else this.#resolved.delete(id);
+      if (this.#source !== entries && !isDeepStrictEqual(entries[id], this.#source[id])) continue;
+      const command: Command = this.#resolved.get(id) ?? {};
+      this.#resolved.set(id, command);
+      const pending = (command.pending ??= lookup(resolve, id));
+      const key = await pending;
+      this.#entries();
+      if (command.pending === pending) {
+        command.key = key;
+        delete command.pending;
+      }
     }
   }
 
@@ -90,7 +113,7 @@ export class KeyPool {
     const entries = this.#auth.read();
     if (entries !== this.#source) {
       for (const id of this.#resolved.keys())
-        if (JSON.stringify(entries[id]) !== JSON.stringify(this.#source[id])) this.#resolved.delete(id);
+        if (!isDeepStrictEqual(entries[id], this.#source[id])) this.#resolved.delete(id);
       this.#source = entries;
     }
     return entries;
@@ -123,6 +146,6 @@ export class KeyPool {
     if (!stored) return undefined;
     const { key, env } = stored;
     if (!isCommand(key)) return fillTemplate(key, (name) => env.get(name) || process.env[name])?.trim();
-    return this.#resolved.get(id);
+    return this.#resolved.get(id)?.key;
   }
 }

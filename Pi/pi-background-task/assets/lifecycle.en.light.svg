@@ -27,7 +27,7 @@
 <rect x="288" y="120" width="272" height="44" rx="8" fill="#f5f2ec"/>
 <text x="302" y="146.9" font-size="14" fill="#211e18">Pi edits code and answers you</text>
 <rect x="576" y="120" width="208" height="44" rx="8" fill="#f5f2ec"/>
-<text x="590" y="146.9" font-size="14" fill="#211e18"><tspan fill="#2c6d3e">completed </tspan><tspan fill="#211e18">unit-tests</tspan></text>
+<text x="590" y="146.9" font-size="14" fill="#211e18"><tspan fill="#2c6d3e">completed </tspan><tspan fill="#211e18">unit-tests · 22s</tspan></text>
 <rect x="216" y="204" width="352" height="32" rx="8" fill="#e5f5e8"/>
 <circle cx="232" cy="220" r="4" fill="#2c6d3e"/>
 <text x="244" y="224.55" font-size="13" class="mono" fill="#211e18">unit-tests</text>

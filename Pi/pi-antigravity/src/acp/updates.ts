@@ -1,4 +1,5 @@
 import type { JsonRecord } from "../kit/json.ts";
+import { plainLine } from "../kit/text.ts";
 import { asNonEmptyString, asNonNegInt, asRecord, asString, field, firstString, plainObject } from "../values.ts";
 import { normalizeContentBlock } from "./decode.ts";
 import { parseToolCall, parseToolCallUpdate } from "./tool-calls.ts";
@@ -40,7 +41,7 @@ function planEntry({ content, title, step, status, priority }: JsonRecord): AcpP
 
 function command({ name, description, input }: JsonRecord): AcpAvailableCommand | undefined {
   const [called, hint] = [asNonEmptyString(name), asNonEmptyString(asRecord(input).hint)];
-  return called
+  return called && !/\s/.test(called) && plainLine(called) === called
     ? { name: called, ...field("description", asNonEmptyString(description)), ...(hint ? { input: { hint } } : {}) }
     : undefined;
 }
@@ -58,10 +59,10 @@ const PARSERS: Readonly<Record<string, Parser>> = {
   tool_call: parseToolCall,
   tool_call_update: parseToolCallUpdate,
   plan: ({ entries }) => ({ type: "plan_update", entries: list(entries, planEntry) }),
-  available_commands_update: (update) => ({
-    type: "available_commands",
-    commands: list(update.availableCommands, command),
-  }),
+  available_commands_update: ({ availableCommands }) =>
+    Array.isArray(availableCommands)
+      ? { type: "available_commands", commands: list(availableCommands, command) }
+      : undefined,
   current_mode_update: ({ currentModeId, mode }) => {
     const current = firstString(currentModeId, mode);
     return current ? { type: "mode_update", mode: current } : undefined;

@@ -1,9 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
 import { displayName } from "../files/names.ts";
 import { fileType, namedType, readHead } from "../files/types.ts";
+import { replyHead, type Reply } from "../kit/prompt.ts";
 import { chipsIn, chipText, referenceLine, renumber, uniqueChips, type Chip } from "../messages/chips.ts";
 import { detectImageMime } from "../pictures/assets.ts";
-import { passageText, type Quote } from "../replies/quote.ts";
 import {
   isFile,
   isImage,
@@ -20,6 +20,7 @@ const MAX_ITEMS = 32;
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 
 interface AttachmentStoreOptions {
+  idle?(): boolean;
   dimensions?(base64: string, mime: string): ImageDimensions | undefined;
   maxBytes(): number;
   lastNumber?(): number;
@@ -39,13 +40,12 @@ export interface Kept {
   readonly item: Attachment;
   /** The text it was submitted with, until that reaches the chat: Pi may hold prompts in a queue. */
   sent?: string;
-  prompt?: string;
 }
 
 /** Whether a message brought an attachment to the model. */
 function isInside(item: Attachment, text: string, images: readonly string[]): boolean {
   if (isImage(item)) return images.includes(item.base64);
-  return text.includes(isReply(item) ? passageText(item.id, item.quote) : referenceLine(item));
+  return text.includes(isReply(item) ? replyHead(item.id, item) : referenceLine(item));
 }
 
 /**
@@ -73,6 +73,10 @@ export class AttachmentStore {
     const files = this.#items.filter(isFile);
     const images = files.filter(isImage).length;
     return { images, files: files.length - images, bytes: this.#bytes };
+  }
+
+  get idle(): boolean {
+    return this.#options.idle?.() ?? false;
   }
 
   readonly knows = ({ kind, id }: Chip): boolean => this.#kept.get(id)?.item.kind === kind;
@@ -103,8 +107,13 @@ export class AttachmentStore {
     return item && isImage(item) ? this.#add({ ...item, mentioned: mentioned || undefined }, draft) : undefined;
   }
 
-  addReply(quote: Quote, draft: string): ReplyAttachment {
-    return this.#add({ id: 0, kind: "reply", quote }, draft);
+  addReply({ passages, comment }: Reply, draft: string): ReplyAttachment {
+    return this.#add({ id: 0, kind: "reply", passages, comment }, draft);
+  }
+
+  change(id: number, comment: string): void {
+    const kept = this.#kept.get(id);
+    if (kept && isReply(kept.item)) this.#kept.set(id, { item: { ...kept.item, comment } });
   }
 
   describe(path: string, id: number): ImageAttachment | FileAttachment | undefined {
@@ -130,8 +139,11 @@ export class AttachmentStore {
       }
       taken.add(id);
       numbers.set(chipText(chip), { kind: chip.kind, id });
+    }
+    for (const [label, { id }] of numbers) {
+      const item = present.get(label);
       if (!item) continue;
-      const copy = { ...item, id };
+      const copy = isReply(item) ? { ...item, id, comment: renumber(item.comment, numbers) } : { ...item, id };
       this.#kept.set(id, { item: copy });
       // Its compression still runs and changes only the queued prompt's picture.
       if (isImage(copy) && copy.pending) this.#compress(copy);
@@ -143,22 +155,26 @@ export class AttachmentStore {
   }
 
   /** These go out with a text, and stay until it is in the chat. */
-  submit(items: readonly Attachment[], text: string, prompt?: string): void {
-    for (const kept of this.#kept.values())
-      if (items.includes(kept.item)) {
-        kept.sent = text;
-        if (prompt !== undefined && isReply(kept.item)) kept.prompt = prompt;
-      }
+  submit(items: readonly Attachment[], text: string, prepared?: ReadonlyMap<number, Reply>): void {
+    for (const item of items) {
+      const kept = this.#kept.get(item.id);
+      if (kept?.item !== item) continue;
+      const sentReply = isReply(item) && prepared?.get(item.id);
+      if (sentReply && sentReply !== item)
+        this.#kept.set(item.id, { item: { kind: "reply", id: item.id, ...sentReply }, sent: text });
+      else kept.sent = text;
+    }
+  }
+
+  translated(original: string, translated: string): void {
+    for (const kept of this.#kept.values()) if (kept.sent === original) kept.sent = translated;
   }
 
   /** Pi put queued prompts back into the editor: their attachments belong to a draft again. Returns what was sent. */
   takeBack(items: readonly Attachment[]): string[] {
     const back = [...this.#kept.values()].filter(({ item }) => items.includes(item));
     const texts = new Set(back.flatMap(({ sent }) => sent ?? []));
-    for (const kept of back) {
-      delete kept.sent;
-      delete kept.prompt;
-    }
+    for (const kept of back) delete kept.sent;
     return [...texts];
   }
 
@@ -168,23 +184,24 @@ export class AttachmentStore {
    */
   prune(...texts: readonly string[]): void {
     const named = new Set(texts.flatMap((text) => this.active(text)));
-    for (const [id, { item, sent }] of this.#kept) if (sent === undefined && !named.has(item)) this.#kept.delete(id);
+    const idle = this.idle;
+    for (const [id, { item, sent }] of this.#kept) if ((!sent || idle) && !named.has(item)) this.#kept.delete(id);
   }
 
   /** A message reached the chat, and what came with it goes. */
   delivered(text: string, images: readonly string[]) {
-    const quotes = new Map<number, Quote>();
-    let prompt;
+    const replies = new Map<number, Pick<Reply, "passages">>();
+    let hints = 0;
     for (const item of this.active(text)) {
       const kept = this.#kept.get(item.id);
       if (!kept?.sent || !(isInside(item, text, images) || kept.sent.trim() === text.trim())) continue;
-      if (isReply(item) && kept.prompt !== undefined && (text === kept.sent || text.startsWith(kept.sent + "\n"))) {
-        prompt = kept.prompt;
-        quotes.set(item.id, item.quote);
+      if (isReply(item)) {
+        replies.set(item.id, { passages: item.passages });
+        if (text.length > kept.sent.length && text.startsWith(kept.sent)) hints = text.length - kept.sent.length;
       }
       this.#kept.delete(item.id);
     }
-    return prompt === undefined ? undefined : { prompt, quotes };
+    return replies.size ? { replies, ...(hints ? { hints } : {}) } : undefined;
   }
 
   remove(items: readonly Attachment[]): void {
@@ -234,6 +251,11 @@ export class AttachmentStore {
   }
 
   #add<T extends Attachment>(item: T, draft: string): T {
+    // If Pi refused the preceding prompt after our input hook it will never send message_start.
+    if (this.idle) {
+      const active = new Set(this.active(draft));
+      for (const [id, kept] of this.#kept) if (kept.sent && !active.has(kept.item)) this.#kept.delete(id);
+    }
     const added = { ...item, id: this.#freeNumber(draft, isReply(item)) };
     this.#kept.set(added.id, { item: added });
     this.#evict(`${draft} ${chipText(added)}`);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { withPassages } from "../../src/replies/quote.ts";
+import { withReplies } from "../../src/kit/prompt.ts";
 import { REPLIED, saved } from "../../src/replies/replied.ts";
 import { markdownMedia, pictureItem, sessionMedia } from "../../src/viewer/media.ts";
 
@@ -64,9 +64,14 @@ test("legacy numbers, repeated pixels and mentions do not collapse different att
 
 test("a picture beside a reply keeps its number, whatever the passage names", () => {
   const prompt = "[Reply #1] And [Image #2]?";
-  const quotes = new Map([[1, { text: "As [Image #7] shows.", source: { kind: "answer", title: "your answer" } }]]);
-  const note = { type: "custom", id: "n", parentId: null, customType: REPLIED, data: saved({ prompt, quotes }) };
-  const message = entry({ role: "user", content: [say(withPassages(prompt, quotes)), image("u")] });
+  const replies = new Map([
+    [
+      1,
+      { passages: [{ text: "As [Image #7] shows.", source: { kind: "answer", title: "your answer" } }], comment: "" },
+    ],
+  ]);
+  const note = { type: "custom", id: "n", parentId: null, customType: REPLIED, data: saved({ replies }) };
+  const message = entry({ role: "user", content: [say(withReplies(prompt, replies)), image("u")] });
   assert.equal(sessionMedia([note, { ...message, parentId: "n" }])[0].title, "[Image #2]");
 });
 

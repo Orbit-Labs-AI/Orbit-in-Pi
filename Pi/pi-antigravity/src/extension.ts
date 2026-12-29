@@ -16,7 +16,6 @@ export default async function antigravity(pi: ExtensionAPI): Promise<void> {
   const { settings, accounts, catalog, providers, host } = plugin;
   await catalog.start({ shortRun: isShortRun() });
   providers.sync();
-  lifecycle.register(pi);
   await registerDrawing(pi);
 
   const commands = async () => (await commandsModule()).commandHub(plugin, lifecycle);

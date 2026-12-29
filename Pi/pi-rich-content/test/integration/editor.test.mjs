@@ -220,7 +220,7 @@ test("an added marker or quote sign goes when nothing follows it or the line is 
 
 test("a file dropped behind an offered marker belongs to the item", async (t) => {
   const f = fixture(t);
-  const { attachments } = attach(tmpdir(), f.editor);
+  const { attachments } = attach(tempDir(t), f.editor);
   t.after(() => sentPrompts().clear());
   const report = join(tempDir(t), "report.pdf");
   writeFileSync(report, "%PDF-1.7");
@@ -1211,7 +1211,7 @@ test("after an error the hooks go in the order they came, beside those of the at
   const failures = [];
   const native = methods();
   const f = fixture(t, { failures });
-  const { attachments } = attach(tmpdir(), f.editor);
+  const { attachments } = attach(tempDir(t), f.editor);
   t.after(() => sentPrompts().clear());
   f.preview.picture = () => {
     throw new Error("no formulas");

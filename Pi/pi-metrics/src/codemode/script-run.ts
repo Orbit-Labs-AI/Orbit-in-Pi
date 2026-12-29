@@ -1,7 +1,7 @@
 import type { Usage } from "@earendil-works/pi-ai";
 import { clipMiddle, prettyJson, preview } from "../content.ts";
-import { holds } from "../contract/shape.ts";
 import { isRecord, type JsonRecord } from "../kit/json.ts";
+import { holds } from "../kit/shape.ts";
 import { amount, isAmount, isCount } from "../numbers.ts";
 import type { CodemodeInspection } from "../protocol/inspection.ts";
 import type { CodemodeExecutionSummary, CodemodeModelUsageTokens, CodemodeSpanSummary } from "../protocol/snapshot.ts";
@@ -35,13 +35,11 @@ export interface ScriptSummary {
   readonly callId: string;
   /** What the models it called itself used; undefined in summaries that did not keep them apart. */
   readonly modelUsageTokens: CodemodeModelUsageTokens | null | undefined;
-  /** Start, end, cost and tokens of each call, in the order the result lists them. */
+  /** Start offset, or a tuple if Pi does not keep a measured duration, cost or token count. */
   readonly spanTimings: readonly unknown[];
   readonly wallMs?: number;
   readonly totalWorkMs?: number;
   readonly peakConcurrency?: number;
-  readonly toolCount?: number;
-  readonly modelCallCount?: number;
   readonly costUsd: number | null;
   readonly status?: string;
 }
@@ -56,8 +54,33 @@ function readTokens(raw: unknown): CodemodeModelUsageTokens | null | undefined {
 
 const amountOf = (value: unknown): number | undefined => (isAmount(value) ? value : undefined);
 
-/** The summary a trace entry carries. */
-export function readSummary(trace: JsonRecord): ScriptSummary | undefined {
+/** Pi stores the calls in order and adds their usage to that of the script's models. */
+export function compactScript(summary: ScriptSummary) {
+  const { callId, wallMs, spanTimings, peakConcurrency, modelUsageTokens, costUsd } = summary;
+  return {
+    id: callId,
+    wallMs,
+    starts: spanTimings,
+    ...(peakConcurrency !== 1 ? { peak: peakConcurrency } : {}),
+    ...(modelUsageTokens ? { usage: modelUsageTokens } : {}),
+    ...(costUsd !== null ? { costUsd } : {}),
+  };
+}
+
+export function readSummary(trace: unknown, legacy = false): ScriptSummary | undefined {
+  if (!isRecord(trace)) return;
+  if (!legacy) {
+    const { id, wallMs, starts, peak = 1, usage, costUsd } = trace;
+    if (typeof id !== "string" || !isCount(wallMs) || !Array.isArray(starts) || !isCount(peak)) return;
+    return {
+      callId: id,
+      wallMs,
+      spanTimings: starts,
+      peakConcurrency: peak,
+      modelUsageTokens: readTokens(usage ?? null),
+      costUsd: amountOf(costUsd) ?? null,
+    };
+  }
   const { callId, modelUsageTokens, spanTimings, wallMs, totalWorkMs, peakConcurrency, costUsd, status } = trace;
   if (typeof callId !== "string") return undefined;
   const numbers = {
@@ -111,7 +134,11 @@ export function occurrenceId(used: ReadonlyMap<string, unknown>, id: string, fal
 function storedSpan(call: JsonRecord, spanId: string, timing: unknown): Span {
   const name = textOf(call.name) ?? textOf(call.toolName) ?? "tool";
   const kind = name.startsWith(MODEL_CALL) ? "modelCall" : "tool";
-  const [start, end, cost, tokens] = Array.isArray(timing) ? (timing as unknown[]) : [];
+  const [start, end, cost, tokens] = isCount(timing)
+    ? [timing, timing + amount(call.durationMs)]
+    : Array.isArray(timing)
+      ? (timing as unknown[])
+      : [];
   const timed = isAmount(start) && isAmount(end) && end >= start;
   const { args } = call;
   const written = typeof args === "string" ? args : JSON.stringify(args);
@@ -164,7 +191,6 @@ export function modelTotals(
 /** One codemode script: the tools and models it called, when, for how long and at what cost. */
 export class ScriptRun {
   key: string;
-  readonly turnIndex: number;
   readonly startedAtMs: number;
   /** The calls that run now. */
   readonly running = { tool: 0, modelCall: 0 };
@@ -175,7 +201,6 @@ export class ScriptRun {
   /** On the clock that never jumps. */
   readonly #start: number;
   #status: CodemodeExecutionSummary["status"] = "running";
-  #endedAtMs: number | null = null;
   #wallMs = 0;
   #workMs = 0;
   #peak = 0;
@@ -184,23 +209,22 @@ export class ScriptRun {
   /** The usage of models and tools together, where nobody kept them apart. */
   #allUsage: CodemodeModelUsageTokens | null = null;
 
-  private constructor(key: string, turnIndex: number, startedAtMs: number, start: number, script: string | null) {
+  private constructor(key: string, startedAtMs: number, start: number, script: string | null) {
     this.key = key;
-    this.turnIndex = turnIndex;
     this.startedAtMs = startedAtMs;
     this.#start = start;
     this.#script = script;
   }
 
-  static begin(key: string, turnIndex: number, args: unknown, now: number): ScriptRun {
+  static begin(key: string, args: unknown, now: number): ScriptRun {
     const code = isRecord(args) ? textOf(args.code) : null;
-    return new ScriptRun(key, turnIndex, Date.now(), now, code && clipMiddle(code, MAX_SCRIPT));
+    return new ScriptRun(key, Date.now(), now, code && clipMiddle(code, MAX_SCRIPT));
   }
 
   /** A finished run, from its result and the summary its end left. */
-  static restore(key: string, result: ScriptResult, turnIndex: number, summary: ScriptSummary | undefined): ScriptRun {
+  static restore(key: string, result: ScriptResult, summary: ScriptSummary | undefined): ScriptRun {
     const { toolCallId, timestamp = Date.now(), usage, isError, details, nestedCalls } = result;
-    const run = new ScriptRun(key, turnIndex, timestamp, 0, null);
+    const run = new ScriptRun(key, timestamp, 0, null);
     for (const [at, call] of callsIn(details, nestedCalls).entries()) {
       if (!isRecord(call)) continue;
       const span = storedSpan(call, `${toolCallId}/${at}`, summary?.spanTimings[at]);
@@ -209,7 +233,6 @@ export class ScriptRun {
       if (span.kind === "modelCall") run.modelCost += span.costUsd ?? 0;
     }
     run.#status = isError ? "error" : "ok";
-    run.#endedAtMs = timestamp;
     run.#peak = 1;
     run.#costUsd = amount(usage?.cost?.total) || null;
     if (run.#count("modelCall") && !run.#count("tool")) run.#modelUsage = usedTokens(usage);
@@ -263,22 +286,20 @@ export class ScriptRun {
     for (const span of this.#spans.values())
       if (span.status === "running") this.#close(span, status, this.#offset(now));
     this.#status = status;
-    this.#endedAtMs = Date.now();
     this.#wallMs = this.#offset(now);
     return {
       callId,
       modelUsageTokens: this.#modelUsage,
       spanTimings: callsIn(details).map((call) => {
         const span = isRecord(call) ? this.#spans.get(String(call.id)) : undefined;
-        return span ? [span.startOffsetMs, span.endOffsetMs, span.costUsd, span.tokens] : null;
+        if (!span || !isRecord(call) || span.startOffsetMs === null || span.endOffsetMs === null) return null;
+        const start = Math.round(span.startOffsetMs);
+        if (isAmount(call.durationMs) && !span.tokens && (!span.costUsd || span.costUsd === call.cost)) return start;
+        return [start, Math.round(span.endOffsetMs), span.costUsd, span.tokens];
       }),
-      wallMs: this.#wallMs,
-      totalWorkMs: this.#workMs,
+      wallMs: Math.round(this.#wallMs),
       peakConcurrency: this.#peak,
-      toolCount: this.#count("tool"),
-      modelCallCount: this.#count("modelCall"),
       costUsd: this.#costUsd,
-      status,
     };
   }
 
@@ -286,9 +307,7 @@ export class ScriptRun {
     const wallMs = this.#wall(now);
     return {
       callId: this.key,
-      turnIndex: this.turnIndex,
       startedAtMs: this.startedAtMs,
-      endedAtMs: this.#endedAtMs,
       wallMs,
       totalWorkMs: this.#workMs,
       peakConcurrency: this.#peak,
@@ -302,27 +321,13 @@ export class ScriptRun {
     };
   }
 
-  inspect(spanId: string | undefined, now: number): CodemodeInspection {
+  inspect(spanId: string | undefined): CodemodeInspection {
     const span = spanId === undefined ? undefined : this.#spans.get(spanId);
-    const wallMs = this.#wall(now);
-    const title = span
-      ? `${span.kind}: ${span.name}`
-      : `codemode (${this.#count("tool")} tools, ${this.#count("modelCall")} modelCalls)`;
     return {
-      callId: this.key,
-      spanId: span?.spanId ?? null,
-      title,
-      status: span?.status ?? this.#status,
-      wallMs,
-      totalWorkMs: this.#workMs,
-      peakConcurrency: this.#peak,
       scriptCode: this.#script,
-      span: span ? spanView(span, wallMs) : null,
       argsText: span?.argsText ?? null,
       resultPreview: span?.resultPreview ?? null,
       error: span?.error ?? null,
-      modelUsageTokens: this.#modelUsage,
-      costUsd: span ? span.costUsd : this.#costUsd,
     };
   }
 

@@ -1,30 +1,37 @@
 import { inputLocked, loadConfig, validateConfig } from "../shared/core.mjs";
 import { COMMAND, FEATURES, featureSummary, LOCKED, modeValue, THINKING_LEVELS, TOOL } from "../shared/features.mjs";
 import { displayText } from "../shared/preview.mjs";
-import { translationModel, translationReasoning } from "./model.mjs";
+import { shortcuts } from "./keys.mjs";
+import { translationModel } from "./model.mjs";
+import { createScope } from "./scope.mjs";
+import { usageSummary } from "./usage.mjs";
 
 export const STATE_TYPE = "translation-mode";
-const KEYS = { input: "ctrl+alt+t", instruction: "ctrl+alt+l", output: "ctrl+alt+y" };
+const SHORT = { input: "In", instruction: "Instr", output: "Out" };
 export const CONTROLS = FEATURES.map(({ id, field, label, description }) => ({
   command: id,
-  key: KEYS[id],
+  short: SHORT[id],
   field,
   label,
   description,
 }));
 export const WIDGET_KEY = "translation-controls";
 const PATCH_FIELDS = [...CONTROLS.map(({ field }) => field), "provider", "model", "thinkingLevel"];
-const HELP = [
-  "/translator — open Translator settings (TUI)",
-  "/translator status|help",
-  "/translator usage — auxiliary translation usage (separate from Pi totals)",
-  "/translator input|instruction|output [on|off|toggle|status]",
-  "/translator model [follow|provider/model-id]",
-  `/translator thinking [${THINKING_LEVELS.join("|")}]`,
-  "Ctrl+Alt+T/L/Y toggle Input/Instruction/Output; Ctrl+Alt+C cancels pending input and output translations.",
-  "Settings follow this session branch; file defaults and the forced input-disable environment lock still apply.",
-  "The main model and its thinking level are never changed.",
-].join("\n");
+const help = (labels) =>
+  [
+    "/translator — open Translator settings (TUI)",
+    "/translator status|help",
+    "/translator usage — what translations used in this session (part of Pi's totals)",
+    "/translator input|instruction|output [on|off|toggle|status]",
+    "/translator model [follow|provider/model-id]",
+    `/translator thinking [${THINKING_LEVELS.join("|")}]`,
+    ...CONTROLS.filter(({ command }) => labels[command]).map(
+      ({ command, label }) => `${labels[command]} toggles ${label}.`,
+    ),
+    ...(labels.cancel ? [`${labels.cancel} cancels pending input and output translations.`] : []),
+    "Settings follow this session branch; file defaults and the forced input-disable environment lock still apply.",
+    "The main model and its thinking level are never changed.",
+  ].join("\n");
 
 // A branch saves only overrides. The model and provider must change together.
 function statePatch(data) {
@@ -37,7 +44,7 @@ function statePatch(data) {
   return patch;
 }
 
-export function translatorStatus(ctx, config) {
+export function translatorStatus(ctx, config, thinkingLevel) {
   const selected = config.model ? `${config.provider}/${config.model}` : "Follow session";
   let model;
   try {
@@ -46,7 +53,7 @@ export function translatorStatus(ctx, config) {
     /* Report an unavailable pin, never silently follow. */
   }
   const actual = model ? `${model.provider}/${model.id}` : "unavailable";
-  const effective = model ? (translationReasoning(model, config.thinkingLevel) ?? "off") : "unavailable";
+  const effective = model ? thinkingLevel(model, config.thinkingLevel) : "unavailable";
   const reason = !model
     ? "model unavailable"
     : !model.reasoning
@@ -54,51 +61,63 @@ export function translatorStatus(ctx, config) {
       : effective !== config.thinkingLevel
         ? "clamped to model support"
         : "supported";
-  return { selected, actual, effective, reason, requested: config.thinkingLevel };
+  return { model, selected, actual, effective, reason, requested: config.thinkingLevel };
 }
 
-export function createControls(pi, { createWidget, createPanel, cancelTranslations, getUsage } = {}) {
+export function createControls(
+  pi,
+  { calls, createWidget, showSettings, cancelTranslations, scope = createScope() } = {},
+) {
+  let stored;
+  try {
+    stored = loadConfig(undefined, "pi").keys;
+  } catch {
+    // session_start reports the unreadable file. Leave defaults usable after the user fixes it.
+  }
+  const { keys, labels, problems } = shortcuts(stored);
+  const HELP = help(labels);
+  const hint = CONTROLS.map(({ command }) => labels[command])
+    .filter(Boolean)
+    .join("  ");
   let widget, activeContext, widgetOwner, panel;
-  let epoch = 0,
-    closed = false;
-  const capture = (ctx) => ({ epoch, manager: ctx.sessionManager, id: ctx.sessionManager.getSessionId?.() });
-  const current = (ctx, owner) => {
-    try {
-      return (
-        !closed &&
-        owner.epoch === epoch &&
-        ctx.sessionManager === owner.manager &&
-        ctx.sessionManager.getSessionId?.() === owner.id
-      );
-    } catch {
-      return false;
-    }
-  };
+  let closed = false;
+  const capture = scope.capture;
+  const current = (ctx, owner) => !closed && owner.current(ctx);
+  // Only this extension writes STATE_TYPE. Replay the overrides once per branch; keep file defaults live.
+  let branch, refreshed;
   const getConfig = (ctx) => {
-    let config = loadConfig(undefined, "pi");
-    for (const e of ctx.sessionManager.getBranch?.() || []) {
-      if (e.type !== "custom" || e.customType !== STATE_TYPE) continue;
-      try {
-        config = validateConfig({ ...config, ...statePatch(e.data) });
-      } catch {
-        /* Ignore malformed persisted patches atomically; retain the last valid state. */
+    const config = loadConfig(undefined, "pi");
+    const manager = ctx.sessionManager;
+    if (branch?.manager !== manager) {
+      const patch = {};
+      for (const e of manager.getBranch?.() || []) {
+        if (e.type !== "custom" || e.customType !== STATE_TYPE) continue;
+        try {
+          const saved = statePatch(e.data);
+          validateConfig(saved);
+          Object.assign(patch, saved);
+        } catch {
+          /* Skip an invalid persisted patch as a whole. */
+        }
       }
+      branch = { manager, patch };
     }
+    Object.assign(config, branch.patch);
     if (inputLocked()) config.enabled = false;
     return config;
   };
   const snapshot = (ctx, config = getConfig(ctx)) => ({
     config,
-    translator: translatorStatus(ctx, config),
+    translator: translatorStatus(ctx, config, calls.thinkingLevel),
     locked: inputLocked(),
   });
-  const summary = (ctx) => {
-    const { config, translator, locked } = snapshot(ctx);
+  const summary = (ctx, settings) => {
+    const { config, translator, locked } = snapshot(ctx, settings);
     return [
       featureSummary(config, locked) + (locked ? ` · ${LOCKED}` : ""),
       `Model: ${displayText(translator.selected)} → ${displayText(translator.actual)}`,
       `Thinking: requested ${translator.requested} · effective ${translator.effective} (${translator.reason})`,
-      "/translator settings · Ctrl+Alt+C cancel translations",
+      `/translator changes them${labels.cancel ? ` · ${labels.cancel} cancels translations` : ""}`,
     ].join("\n");
   };
   const notify = (ctx, text, level = "info") => {
@@ -109,26 +128,28 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
       /* A removed UI must not reject a click or command. */
     }
   };
-  const status = (ctx) => {
+  const status = (ctx, config) => {
     if (closed) return;
     activeContext = ctx;
     if (!ctx.hasUI) return;
-    const config = getConfig(ctx);
+    config ??= getConfig(ctx);
+    refreshed = { ctx, config };
     if (panel) {
       panel.state = snapshot(ctx, config);
-      panel.component?.update();
+      panel.redraw?.();
     }
     widget?.update(config, inputLocked());
     ctx.ui.setStatus(STATE_TYPE, widget ? undefined : featureSummary(config, inputLocked()));
   };
   const refresh = (ctx, report = false) => {
+    refreshed = undefined;
     try {
       status(ctx);
     } catch (error) {
       try {
         if (panel) {
           panel.state = undefined;
-          panel.component?.update();
+          panel.redraw?.();
         }
         widget?.update(undefined);
         if (ctx.hasUI) ctx.ui.setStatus(STATE_TYPE, widget ? undefined : `${TOOL} controls unavailable; check config`);
@@ -138,23 +159,24 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
       if (report) notify(ctx, error.message, "warning");
     }
   };
-  const apply = (patch, ctx, owner) => {
-    if (!current(ctx, owner)) return false;
-    const config = getConfig(ctx);
+  const apply = (patch, ctx, owner, config) => {
+    if (!current(ctx, owner)) return;
     patch = statePatch(patch);
     if (Object.hasOwn(patch, "enabled") && inputLocked()) throw new Error(LOCKED);
     const next = validateConfig({ ...config, ...patch });
     if (Object.hasOwn(patch, "model") && next.model && !ctx.modelRegistry.find(next.provider, next.model)) {
       throw new Error(`Unknown translation model: ${displayText(next.provider)}/${displayText(next.model)}`);
     }
-    if (!current(ctx, owner)) return false;
+    if (!current(ctx, owner)) return;
     pi.appendEntry(STATE_TYPE, patch);
-    status(ctx);
-    return true;
+    Object.assign(branch.patch, patch);
+    status(ctx, next);
+    return next;
   };
   const change = (field, value, ctx, owner, announce = false) => {
     if (!current(ctx, owner)) return;
     try {
+      const config = getConfig(ctx);
       let patch;
       if (field === "model") {
         const slash = value.indexOf("/");
@@ -164,9 +186,10 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
         else throw new Error("Use model follow or provider/model-id");
       } else if (field === "thinkingLevel") patch = { thinkingLevel: value };
       else if (CONTROLS.some((control) => control.field === field))
-        patch = { [field]: modeValue(value, getConfig(ctx)[field]) };
+        patch = { [field]: modeValue(value, config[field]) };
       else throw new Error("Unknown translation setting");
-      if (apply(patch, ctx, owner) && announce) notify(ctx, summary(ctx));
+      const next = apply(patch, ctx, owner, config);
+      if (next && announce) notify(ctx, summary(ctx, next));
     } catch (error) {
       if (!current(ctx, owner)) return;
       refresh(ctx);
@@ -174,63 +197,45 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
     }
   };
   const closePanel = () => {
-    const previous = panel;
+    panel?.controller.abort();
     panel = undefined;
-    try {
-      previous?.component?.dispose();
-    } catch {
-      /* Already disposed. */
-    }
-    try {
-      previous?.done?.();
-    } catch {
-      /* The host may have removed this interaction. */
-    }
   };
+  scope.onLeave(closePanel);
   const openPanel = async (ctx) => {
     closePanel();
     const owner = capture(ctx);
     if (!current(ctx, owner)) return;
-    // Cache the view at settings/lifecycle boundaries, not on streamed renders.
-    const interaction = (panel = { state: snapshot(ctx) });
+    const interaction = (panel = { controller: new AbortController(), state: snapshot(ctx) });
+    const valid = () => panel === interaction && current(ctx, owner);
     try {
-      await ctx.ui.custom((tui, theme, keybindings, done) => {
-        interaction.done = () => done(undefined);
-        const valid = () => panel === interaction && current(ctx, owner);
-        interaction.component = createPanel(tui, theme, keybindings, {
-          getState: () => (valid() ? interaction.state : undefined),
-          getModels: () => {
-            if (!valid()) return [];
-            const models = ctx.modelRegistry.getAvailable();
-            const config = getConfig(ctx);
-            const pinned = config.model && ctx.modelRegistry.find(config.provider, config.model);
-            if (pinned && !models.some((m) => m.provider === pinned.provider && m.id === pinned.id))
-              return [...models, pinned];
-            return models;
-          },
-          onChange: (field, value) => {
-            if (valid()) change(field, value, ctx, owner);
-          },
-          shortcutKeys: [...CONTROLS.map((control) => control.key), "ctrl+alt+c"],
-          onShortcut: (key) => {
-            if (!valid()) return;
-            const control = CONTROLS.find((item) => item.key === key);
-            if (control) change(control.field, "toggle", ctx, owner);
-            else if (key === "ctrl+alt+c") cancelTranslations?.(ctx);
-          },
-          onClose: () => {
-            if (panel === interaction) closePanel();
-          },
-        });
-        if (!valid()) {
-          interaction.component.dispose();
-          interaction.done();
-        }
-        return interaction.component;
+      await showSettings(ctx, {
+        signal: interaction.controller.signal,
+        onMount: (redraw) => {
+          interaction.redraw = redraw;
+        },
+        getState: () => (valid() ? interaction.state : undefined),
+        getModels: () => {
+          if (!valid()) return [];
+          const models = ctx.modelRegistry.getAvailable();
+          const pinned = interaction.state?.config.model && interaction.state.translator.model;
+          if (pinned && !models.some((m) => m.provider === pinned.provider && m.id === pinned.id))
+            return [...models, pinned];
+          return models;
+        },
+        thinkingLevel: calls.thinkingLevel,
+        onChange: (field, value) => {
+          if (valid()) change(field, value, ctx, owner);
+        },
+        keys,
+        onShortcut: (name) => {
+          if (!valid()) return;
+          const control = CONTROLS.find((item) => item.command === name);
+          if (control) change(control.field, "toggle", ctx, owner);
+          else if (name === "cancel") cancelTranslations(ctx);
+        },
       });
     } finally {
-      if (panel === interaction) panel = undefined;
-      interaction.component?.dispose();
+      if (panel === interaction) closePanel();
     }
   };
   pi.registerCommand(COMMAND, {
@@ -242,14 +247,14 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
         if (!current(ctx, owner)) return;
         const parts = arg.trim().split(/\s+/).filter(Boolean);
         if (!parts.length) {
-          if (ctx.mode === "tui" && ctx.hasUI && createPanel) await openPanel(ctx);
+          if (ctx.mode === "tui" && ctx.hasUI && showSettings) await openPanel(ctx);
           else notify(ctx, summary(ctx) + "\n\n" + HELP);
           return;
         }
         const [command, value] = parts;
         if (parts.length === 1 && command === "help") return notify(ctx, HELP);
         if (parts.length === 1 && command === "status") return notify(ctx, summary(ctx));
-        if (parts.length === 1 && command === "usage" && getUsage) return notify(ctx, getUsage(ctx));
+        if (parts.length === 1 && command === "usage") return notify(ctx, usageSummary(ctx));
         const control = CONTROLS.find((item) => item.command === command);
         const field =
           control?.field ?? (command === "model" ? "model" : command === "thinking" ? "thinkingLevel" : undefined);
@@ -262,7 +267,9 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
     },
   });
   for (const control of CONTROLS) {
-    pi.registerShortcut(control.key, {
+    const key = keys[control.command];
+    if (!key) continue;
+    pi.registerShortcut(key, {
       description: `Toggle ${TOOL} ${control.label}`,
       handler: async (ctx) => {
         try {
@@ -273,9 +280,15 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
       },
     });
   }
+  if (keys.cancel)
+    pi.registerShortcut(keys.cancel, {
+      description: "Cancel pending input and output translations",
+      handler: async (ctx) => cancelTranslations(ctx),
+    });
   pi.on("session_start", (_e, ctx) => {
-    epoch++;
+    if (ctx.mode === "tui" && problems.length) notify(ctx, problems.join("\n"), "warning");
     closed = false;
+    branch = undefined;
     closePanel();
     widget?.dispose();
     widget = undefined;
@@ -288,10 +301,11 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
         (tui, theme) => {
           const mounted = createWidget(tui, theme, {
             controls: CONTROLS,
+            hint,
             onToggle: (field) => {
               if (widgetOwner !== owner || !activeContext) return;
               // The bar follows tree navigation; a panel instead closes on it.
-              const live = { ...session, epoch };
+              const live = capture(activeContext);
               if (current(activeContext, live)) change(field, "toggle", activeContext, live);
             },
           });
@@ -313,18 +327,15 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
   pi.on("model_select", (_e, ctx) => {
     refresh(ctx);
   });
-  pi.on("session_before_tree", () => {
-    epoch++;
-    closePanel();
-  });
+  pi.on("session_before_tree", closePanel);
   pi.on("session_tree", (_e, ctx) => {
-    epoch++;
+    branch = undefined;
     closePanel();
     refresh(ctx, true);
   });
   pi.on("session_shutdown", (_e, ctx) => {
     closed = true;
-    epoch++;
+    branch = refreshed = undefined;
     closePanel();
     widgetOwner = undefined;
     activeContext = undefined;
@@ -339,5 +350,6 @@ export function createControls(pi, { createWidget, createPanel, cancelTranslatio
       /* The session may already be invalidated. */
     }
   });
-  return { getConfig };
+  // Pi passes a fresh context to each event, shared by the refresh and translation handlers.
+  return { getConfig: (ctx) => (refreshed?.ctx === ctx ? refreshed.config : getConfig(ctx)), cancelKey: labels.cancel };
 }

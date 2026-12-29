@@ -1,31 +1,31 @@
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { hostname } from "node:os";
-import { fileURLToPath } from "node:url";
+import { delimiter, join } from "node:path";
+import { getAgentDir, getShellConfig } from "@earendil-works/pi-coding-agent";
 import { orUndefined } from "../async.ts";
-import { errorMessage } from "../kit/text.ts";
+import { shorten } from "../kit/layout/cells.ts";
+import { nodeProgram } from "../kit/programs.ts";
+import { errorMessage, plainLine } from "../kit/text.ts";
 import { readLogChunk, type LogChunk, type PageOptions } from "../output/log.ts";
 import { plainOutput } from "../output/plain.ts";
 import { RUNNER_LIMITS, SCHEMA_VERSION } from "../protocol.mjs";
-import { newTaskId, sessionName, socketName } from "../records/names.ts";
-import type { TaskRecord } from "../records/record.ts";
+import { isTaskId, newTaskId, sessionName, socketName } from "../records/names.ts";
+import type { StartSignal, TaskRecord } from "../records/record.ts";
 import { TaskStore } from "../records/store.ts";
 import { hasEnded, isLive, type StopReason, type TaskMeta } from "../records/task.ts";
 import { KEYS, type Key } from "../terminal/keys.ts";
-import { nodeProgram } from "../terminal/programs.ts";
 import type { TerminalServer } from "../terminal/terminal.ts";
 import { isAbsent, TmuxServer } from "../terminal/tmux.ts";
 import { pruneHistory } from "./history.ts";
 import { CompletionLedger } from "./ledger.ts";
 import { ownerIsGone } from "./owner.ts";
 import { metaOf, TaskReader } from "./reader.ts";
-import { RunningTask } from "./running.ts";
+import { RUNNER, RunningTask } from "./running.ts";
 import { BranchScope } from "./scope.ts";
 import type { TaskSummary } from "./summary.ts";
 import { Supervisor } from "./supervisor.ts";
 import { waitForTasks, type WaitOptions, type WaitResult } from "./waits.ts";
-
-/** A Pi of an earlier release that still runs starts new tasks with this file of the updated package: it stays here. */
-const RUNNER = fileURLToPath(new URL("../runner.mjs", import.meta.url));
 
 interface StartInput {
   readonly command: string;
@@ -33,6 +33,8 @@ interface StartInput {
   readonly cwd: string;
   readonly timeoutSeconds?: number | undefined;
   readonly notifyOnCompletion?: boolean | undefined;
+  readonly shellPath?: string | undefined;
+  readonly shellCommandPrefix?: string | undefined;
   readonly sessionEnv?: Readonly<Record<string, string>> | undefined;
 }
 
@@ -44,6 +46,8 @@ interface SendInput {
 
 interface TaskEvents {
   starting: [];
+  following: [TaskMeta];
+  removed: [readonly string[]];
   started: [TaskSummary];
   ended: [TaskSummary];
   changed: [];
@@ -58,6 +62,14 @@ interface RegistryOptions {
   readonly server?: (name: string) => TerminalServer;
   readonly everyMs?: number;
   readonly limits?: Partial<typeof RUNNER_LIMITS>;
+}
+
+/** As Pi's bash tool gives it to a command: with the programs Pi brings. */
+function commandEnvironment(): NodeJS.ProcessEnv {
+  const path = process.env.PATH ?? "";
+  const bin = join(getAgentDir(), "bin");
+  if (path.split(delimiter).includes(bin)) return process.env;
+  return { ...process.env, PATH: [bin, path].filter(Boolean).join(delimiter) };
 }
 
 /** The background tasks of a project, as one Pi session starts, reads, waits for and stops them. */
@@ -90,8 +102,11 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
       everyMs,
       expired: (taskId) => this.stop(taskId, { reason: "timed_out" }),
       ended: (task) => this.#announceEnd(task),
-      lost: () => void this.emit("changed"),
-      examine: ({ record }) => this.#reader.read(record),
+      lost: (id) => {
+        this.emit("removed", [id]);
+        this.emit("changed");
+      },
+      examine: ({ record }, inspection) => this.#reader.read(record, inspection),
     });
   }
 
@@ -126,11 +141,12 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
     if (this.#disposed) throw new Error("The session these tasks belong to has ended");
     if (!input.command.trim()) throw new Error("command must not be empty");
     this.#server(socketName(this.#options.instanceId)).assertAvailable();
-    const meta = this.#describe(input);
+    const { shell, args } = getShellConfig(input.shellPath);
+    const meta = this.#describe(input, shell);
     this.emit("starting");
     const record = await this.#store.create(meta);
     try {
-      await this.#launch(record, meta);
+      await this.#launch(record, meta, { args, prefix: input.shellCommandPrefix });
     } catch (error) {
       await orUndefined(this.#recordFailedStart(record, meta, errorMessage(error)));
       throw error;
@@ -147,16 +163,42 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
     return this.#reader.read(await this.#find(taskId));
   }
 
+  /** A task of this session can outlive its Pi. Only its original tmux terminal can take the pane back. */
+  async forPane(taskId: string): Promise<TaskSummary | undefined> {
+    if (!isTaskId(taskId) || !this.#options.sessionId) return;
+    const record = await this.#store.find(taskId);
+    if (!record || record.ended) return;
+    const meta = await record.meta();
+    if (!meta || meta.piSessionId !== this.#options.sessionId) return;
+    if (record.instanceId !== this.#options.instanceId && !ownerIsGone(meta)) return;
+    const task = await this.#reader.read(record);
+    return hasEnded(task.status) ? undefined : task;
+  }
+
   async list(scope: "session" | "all" = "session"): Promise<TaskSummary[]> {
     const shown = scope === "all" ? () => true : this.#scope.filter();
     return this.#read((await this.#store.allRecords()).filter(({ taskId }) => shown(taskId)));
   }
 
-  /** Ends the agent has not heard of, such as those from before a /reload. */
+  /** Ends from before a reload, and tasks this branch left running in a Pi that has since exited. */
   async unannounced(): Promise<TaskSummary[]> {
-    const ended = (await this.#read(await this.#store.records())).filter(({ status }) => hasEnded(status));
-    const due = await Promise.all(ended.map(({ taskId }) => orUndefined(this.ledger.isDue(taskId))));
-    return ended.filter((_task, index) => due[index]);
+    const named = this.#options.branch?.();
+    const records = named?.size ? await this.#store.allRecords() : await this.#store.records();
+    const candidates = records.filter(
+      ({ taskId, instanceId }) => instanceId === this.#options.instanceId || named?.has(taskId),
+    );
+    const tasks = await Promise.all(candidates.map((record) => orUndefined(this.#unannounced(record))));
+    return tasks.filter((task) => task !== undefined);
+  }
+
+  async #unannounced(record: TaskRecord): Promise<TaskSummary | undefined> {
+    if (record.instanceId === this.#options.instanceId) {
+      if (!record.ended || !(await this.ledger.isDue(record.taskId))) return;
+    } else {
+      const meta = await record.meta();
+      if (!meta?.notifyOnCompletion || meta.notifiedAt || !ownerIsGone(meta)) return;
+    }
+    return this.#reader.read(record);
   }
 
   /** The branch's running tasks of this process, counted without reading a file. */
@@ -244,7 +286,13 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
       await this.#store.remove(record);
       this.#reader.forget(record);
     }
-    if (finished.length) this.emit("changed");
+    if (finished.length) {
+      this.emit(
+        "removed",
+        finished.map(({ taskId }) => taskId),
+      );
+      this.emit("changed");
+    }
     return finished.length;
   }
 
@@ -259,7 +307,10 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
     this.removeAllListeners();
   }
 
-  #describe({ command, name, cwd, timeoutSeconds, notifyOnCompletion = true, sessionEnv }: StartInput): TaskMeta {
+  #describe(
+    { command, name, cwd, timeoutSeconds, notifyOnCompletion = true, sessionEnv }: StartInput,
+    shell: string,
+  ): TaskMeta {
     const { instanceId, sessionId } = this.#options;
     const taskId = newTaskId();
     return {
@@ -270,10 +321,10 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
       visibilityScope: "session-tree",
       sessionName: sessionName(taskId),
       socketName: socketName(instanceId),
-      name: name?.trim() || command.trim().slice(0, 80),
+      name: name?.trim() || shorten(plainLine(command.trim()), 80),
       command,
       cwd,
-      shell: process.env.SHELL || "/bin/sh",
+      shell,
       status: "starting",
       createdAt: new Date().toISOString(),
       notifyOnCompletion,
@@ -284,19 +335,25 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
   }
 
   /** The runner waits at its gate until the terminal saves the output, so that not even the first bytes are lost. */
-  async #launch(record: TaskRecord, meta: TaskMeta): Promise<void> {
+  async #launch(record: TaskRecord, meta: TaskMeta, signal: StartSignal): Promise<void> {
     const { limits } = this.#options;
     const runner = await this.#server(meta.socketName).start({
       session: meta.sessionName,
       cwd: meta.cwd,
       command: [nodeProgram(), RUNNER, record.folder, ...(limits ? [JSON.stringify(limits)] : [])],
       log: record.log,
+      env: commandEnvironment(),
     });
-    record.openGate();
-    const startedAt = new Date().toISOString();
-    await record.update((current) => ({ ...current, status: "running", startedAt }));
+    record.openGate(signal);
+    const running: TaskMeta = {
+      ...meta,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      ...(runner ? { runnerPid: runner } : {}),
+    };
+    await record.update((current) => ({ ...current, ...running }));
     this.#scope.add(meta.taskId);
-    this.#follow(record, { ...meta, startedAt }, runner);
+    this.#follow(record, running, runner);
   }
 
   async #recordFailedStart(record: TaskRecord, meta: TaskMeta, reason: string): Promise<void> {
@@ -306,17 +363,27 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
 
   #follow(record: TaskRecord, meta: TaskMeta, runner?: number): void {
     const { startedAt, timeoutSeconds } = meta;
-    const expires = startedAt && timeoutSeconds ? Date.parse(startedAt) + timeoutSeconds * 1_000 : undefined;
+    const expiresAt = startedAt && timeoutSeconds ? Date.parse(startedAt) + timeoutSeconds * 1_000 : undefined;
     const terminal = this.#server(meta.socketName).terminal(meta.sessionName);
-    this.#supervisor.add(new RunningTask(record, terminal, runner), expires);
+    this.#supervisor.add(new RunningTask(record, terminal, runner, meta.runnerPid), {
+      expiresAt,
+      restore: async () => {
+        // Not for a whole project that went.
+        if (existsSync(this.#options.project)) await terminal.save((await this.#store.create(meta)).log);
+      },
+    });
+    this.emit("following", meta);
   }
 
   #server(name: string): TerminalServer {
     return this.#options.server?.(name) ?? new TmuxServer(name);
   }
 
-  #running(record: TaskRecord, { socketName: server, sessionName: session }: TaskMeta): RunningTask {
-    return this.#supervisor.get(record.taskId) ?? new RunningTask(record, this.#server(server).terminal(session));
+  #running(record: TaskRecord, { socketName: server, sessionName: session, runnerPid }: TaskMeta): RunningTask {
+    return (
+      this.#supervisor.get(record.taskId) ??
+      new RunningTask(record, this.#server(server).terminal(session), undefined, runnerPid)
+    );
   }
 
   async #find(taskId: string): Promise<TaskRecord> {
@@ -350,8 +417,10 @@ export class TaskRegistry extends EventEmitter<TaskEvents> {
 
   async #announceEnd({ record }: RunningTask): Promise<void> {
     if (!this.#supervisor.get(record.taskId) || !(await record.result())) return;
+    // Until the summary can be read the supervisor must still be able to mark a damaged task as lost.
+    const summary = await this.#reader.read(record);
     if (!this.#supervisor.release(record.taskId)) return;
     this.emit("changed");
-    this.emit("ended", await this.#reader.read(record));
+    this.emit("ended", summary);
   }
 }

@@ -1,7 +1,6 @@
 import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertExactLocalDescriptor, insideDirectory, PictureProblem, readDescriptor } from "./assets.ts";
 import { PICTURE_BYTES } from "./fit-picture.ts";
@@ -67,18 +66,6 @@ function localPath(href: string, cwd: string): string {
   return path;
 }
 
-/** The canonical file a reference names: as written, or without a leading `@` when nothing has that name (`@shots/a.png`). */
-async function locateReference(path: string, href: string, cwd: string): Promise<{ path: string; target: string }> {
-  try {
-    return { path, target: await realpath(path) };
-  } catch (error) {
-    if (!href.startsWith("@")) throw error;
-    const rest = href.slice(1);
-    const plain = localPath(rest.startsWith("~/") ? join(homedir(), rest.slice(2)) : rest, cwd);
-    return { path: plain, target: await realpath(plain) };
-  }
-}
-
 function regular(metadata: BigIntStats) {
   if (!metadata.isFile() || metadata.size < 1n) throw new PictureProblem("it is no picture file");
   if (metadata.size > BigInt(PICTURE_BYTES))
@@ -97,11 +84,11 @@ function sameFile(a: BigIntStats, b: BigIntStats) {
 }
 
 async function locate({ cwd, href, check, expected }: ReadRequest): Promise<Located> {
-  const reference = localPath(href, cwd); // Reject an unsupported reference before touching the file system.
+  const path = localPath(href, cwd); // Reject an unsupported reference before touching the file system.
   const root = await realpath(cwd);
   check();
   checkPath(root);
-  const { path, target } = await locateReference(reference, href, cwd);
+  const target = await realpath(path);
   check();
   checkPath(target);
   if (expected && expected.target !== target) throw new Error("The image target changed.");

@@ -14,9 +14,19 @@ export const ANSWER = [
 export const ANSWERED = /The end\.[^]*↓20/;
 
 /** The shortcuts of the tests, the same on every platform, as a terminal with the Kitty keyboard protocol sends them. */
-const KEYS = { reply: "ctrl+shift+r", aside: "ctrl+shift+q" };
-export const press = (ui, key) => ui.type(`\x1b[${{ reply: 114, aside: 113 }[key]};6u`);
+const KEYS = { select: "ctrl+shift+x", reply: "ctrl+shift+r", aside: "ctrl+shift+q" };
+export const press = (ui, key) => ui.type(`\x1b[${{ select: 120, reply: 114, aside: 113 }[key]};6u`);
 export const withKeys = { "pi-rich-content/config.json": { keys: KEYS } };
+
+/** Answers to a passage as a person does: drags over it, presses the shortcut, writes into the box and saves with Enter. */
+export async function replyTo(ui, from, to, comment = "") {
+  drag(ui, from, to);
+  press(ui, "reply");
+  await ui.see("╭ Reply · ", "the box for the comment");
+  if (comment) ui.type(comment);
+  ui.key("Enter");
+  await ui.see((view) => !view.includes("╭ Reply"), "the comment is saved");
+}
 
 /** Drags the mouse from the beginning of one text on the screen to the end of another, in the same row or below it. */
 export function drag(ui, from, to = from) {

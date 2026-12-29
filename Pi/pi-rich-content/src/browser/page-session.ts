@@ -1,3 +1,4 @@
+import { fileType } from "../files/types.ts";
 import type { Chrome, Params } from "./chrome.ts";
 import type { PageListeners } from "./page-events.ts";
 import { DRAWN, EXTENT } from "./page-script.ts";
@@ -12,7 +13,12 @@ const MIN_PICTURE = 120;
 /** Whether a command failed because the page never got to it. */
 export const unanswered = (error: unknown): boolean => /did not answer/.test(String(error));
 /** Our own scripts run in a world of their own, where nothing the page's scripts redefined applies. */
-export const WORLD = "pi";
+const WORLD = "pi";
+
+export interface PageScripts {
+  install(binding: string, script: string): Promise<void>;
+  run<T>(expression: string): Promise<T>;
+}
 
 /**
  * The DevTools commands for one page. While the page waits for an answer to its `confirm()` it does nothing else:
@@ -155,6 +161,26 @@ export class PageSession {
     );
     if (exceptionDetails) throw new Error(exceptionDetails.text ?? "The page refused.");
     return result.value;
+  }
+
+  /** The reply bar and the reading position belong to the top frame, isolated from an HTML or SVG file's scripts. */
+  scripts(file: string): PageScripts {
+    const reader = fileType(file)?.reader;
+    const isolated = reader === "web" || reader === "drawing";
+    return {
+      install: async (binding, script) => {
+        const source = `if (top === globalThis) {
+          const post = globalThis.${binding};
+          delete globalThis.${binding};
+          ${script}
+        }`;
+        await Promise.all([
+          this.call("Runtime.addBinding", { name: binding, ...(isolated ? { executionContextName: WORLD } : {}) }),
+          this.call("Page.addScriptToEvaluateOnNewDocument", { source, ...(isolated ? { worldName: WORLD } : {}) }),
+        ]);
+      },
+      run: <T>(expression: string) => (isolated ? this.inspect<T>(expression) : this.evaluate<T>(expression)),
+    };
   }
 
   async inspect<T>(expression: string, timeoutMs?: number): Promise<T> {

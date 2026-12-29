@@ -60,12 +60,15 @@ export function normalizeContentBlock(raw: unknown): AcpContentBlock | undefined
 }
 
 function permissionToolCall(raw: JsonRecord): AcpPermissionToolCall {
-  const args = plainObject(raw.args) ?? plainObject(raw.rawInput);
+  // PreToolUse can replace the arguments. ACP rawInput is the action for which AGY asks now.
+  const args = plainObject(raw.rawInput === undefined ? raw.args : raw.rawInput);
   return {
     ...stringFields(raw, ["toolCallId", "name", "title", "kind"]),
     ...(args ? { args } : {}),
     ...(raw.rawInput === undefined ? {} : { rawInput: raw.rawInput }),
+    ...(raw.rawInput !== undefined && raw.args !== undefined ? { hasAlternateInput: true } : {}),
     ...(Array.isArray(raw.content) ? { content: raw.content } : {}),
+    ...(Array.isArray(raw.locations) ? { locations: raw.locations } : {}),
   };
 }
 

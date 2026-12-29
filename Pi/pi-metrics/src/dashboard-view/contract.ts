@@ -1,56 +1,47 @@
+import type { Line } from "../kit/layout/line.ts";
+import type { Look } from "../kit/layout/look.ts";
+import type { Action, View, Views } from "../kit/layout/view.ts";
 import type { DashboardDelta, WindowTrim } from "../protocol/delta.ts";
 import type { AnswerTo, Question } from "../protocol/questions.ts";
-import type { DashboardSnapshot } from "../protocol/snapshot.ts";
-import type { Palette, ThemeMode } from "./palette.ts";
-import type { Row } from "./rows.ts";
+import type { Appearance, DashboardSnapshot } from "../protocol/snapshot.ts";
 
 export interface DashboardHost {
   /** Gets an answer, now or later, exactly once; null also when none came in time. The host draws afterwards. */
   ask<Q extends Question>(question: Q, receive: (answer: AnswerTo<Q>) => void): void;
   refresh(): void;
-  close(): void;
+  appearance?(): Appearance;
 }
 
-export interface DashboardLook {
-  readonly theme: ThemeMode;
-  readonly truecolor: boolean;
-}
-
-/** What the mouse did at a cell, counted from the top left of the dashboard. */
-export interface DashboardPointer {
-  readonly kind: "click" | "wheelUp" | "wheelDown";
-  readonly column: number;
-  readonly row: number;
+/** What a tab has around it. */
+export interface Surroundings extends Views, DashboardHost {
+  readonly look: Look;
 }
 
 export interface Update {
   readonly snapshot: DashboardSnapshot;
   readonly delta: DashboardDelta;
-  readonly trim?: WindowTrim;
+  readonly trim?: WindowTrim | undefined;
 }
 
-export interface Frame {
-  readonly snap: DashboardSnapshot;
-  readonly p: Palette;
-  readonly cols: number;
-  readonly bodyRows: number;
-  readonly includeAllAgents: boolean;
+/** What belongs to the selected item. */
+export interface Preview {
+  readonly view: View;
+  open(): void;
 }
-
-/** A key, and what it does. */
-export type Hint = readonly [key: string, does: string];
 
 export interface Tab {
   readonly label: string;
-  readonly short: string;
-  readonly hints: readonly Hint[];
-  /** Its figures are those of all agents or of the main session alone, as the user likes. */
-  readonly scoped?: true;
+  /** What one finds here, for the menu of the tabs. */
+  readonly about: string;
+  /** From this width on, what belongs to the selected item stands beside the tab; on a high screen it stands below. */
+  readonly beside: number;
+  readonly actions: readonly Action[];
+  readonly typing?: boolean;
   badge?(snapshot: DashboardSnapshot): string;
-  receive?(change: Update): void;
-  enter?(): void;
-  capture?(key: string): boolean;
-  prompt?(p: Palette): string | undefined;
-  press(key: string, columns: number): void;
-  draw(frame: Frame): Row[];
+  receive(update: Update): void;
+  /** As many rows as it needs, and `rows` at most. */
+  draw(width: number, rows: number, look: Look): readonly Line[];
+  press(key: string, text: string): boolean;
+  scroll(rows: number): void;
+  preview?(): Preview | undefined;
 }

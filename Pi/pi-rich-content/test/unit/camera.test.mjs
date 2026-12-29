@@ -56,6 +56,26 @@ test("full size asked for before the picture's size is known is applied once it 
   near(c.view().scale, 1);
 });
 
+test("in another window a picture that fits still fits, and one at full size stays at full size around the same point", () => {
+  const c = camera();
+  const [small, large] = [visualViewport(40, 21, 8, 16), visualViewport(300, 80, 14, 32)];
+  c.fill(small, 1);
+  assert.equal(c.zoom, 1);
+  c.original();
+  c.pan(-10, 0, AREA);
+  const { centerX } = c;
+  // The larger one has more pixels than a picture may take, so each stands for several of the screen.
+  const density = large.widthPx / (300 * 14);
+  c.fill(large, density);
+  near(c.view().scale, density);
+  c.fill(small, 1);
+  near(c.view().scale, 1);
+  assert.ok(Math.abs(c.centerX - centerX) < 0.3 && c.cropped);
+  c.zoomTo(1.37);
+  for (let frame = 0; frame < 50; frame++) c.fill(small, 1);
+  assert.equal(c.zoom, 1.37, "another frame of the same window is no reason to draw anew");
+});
+
 test("full size means one picture pixel per screen pixel, also where the viewport has fewer pixels than the screen", () => {
   const c = camera();
   c.density = 0.5;

@@ -1,11 +1,10 @@
-import { requestRecord } from "../../src/requests/record.ts";
+import { requestRecord, requestTiming } from "../../src/requests/record.ts";
 import { RequestMeter } from "../../src/requests/request-meter.ts";
-import { emptyTotals } from "../../src/usage/totals.ts";
-import { catalogOf, tokens } from "./pricing.mjs";
+import { tokens } from "./pricing.mjs";
 
 /** A clock that stands still until the test moves it. */
 export function handClock() {
-  const clock = { time: 0, now: () => clock.time, date: () => new Date(clock.time).toISOString() };
+  const clock = { time: 0, now: () => clock.time };
   return clock;
 }
 
@@ -24,34 +23,28 @@ export function streamed(events, options = {}) {
 }
 
 /** 800 ms to the first thought, 200 more to the first word, and done after 1.8 s. */
-export const REPLY = [[800, "thinking_delta", "abcd"], [1000, "text_delta", "moretext"], [1800]];
+export const REPLY = [[800, "thinking_delta", "a"], [1000, "text_delta", "more-text"], [1800]];
 
 /** The record of a request that streamed these events and reported this output. */
-export function recordOf(events = REPLY, { id = "a", output = 100, reasoning = 40, identity, ...message } = {}) {
-  return requestRecord({
-    measured: Array.isArray(events) ? streamed(events).meter.view(true) : events,
-    message: {
-      role: "assistant",
-      provider: "fixture",
-      model: "model",
-      api: "openai-completions",
-      content: [{ type: "text", text: "a private answer" }],
-      usage: tokens({
-        input: 200,
-        output,
-        cacheRead: 300,
-        cacheWrite: 20,
-        ...(reasoning === null ? {} : { reasoning }),
-      }),
-      stopReason: "stop",
-      timestamp: 1,
-      durationMs: 1500,
-      ...message,
-    },
-    messageEntryId: id,
-    identity: { requestId: id, runId: null, requestIndex: 1, requestStartOffsetMs: null, ...identity },
-    context: { tokens: 750, contextWindow: 2000, percent: 37.5 },
-    totals: emptyTotals(),
-    catalog: catalogOf([]),
-  });
+export function recordOf(events = REPLY, { id = "a", output = 100, reasoning = 40, run = "r", ...rest } = {}) {
+  const measured = Array.isArray(events) ? streamed(events).meter.view() : events;
+  const message = {
+    role: "assistant",
+    provider: "fixture",
+    model: "model",
+    api: "openai-completions",
+    content: [{ type: "text", text: "a private answer" }],
+    usage: tokens({
+      input: 200,
+      output,
+      cacheRead: 300,
+      cacheWrite: 20,
+      ...(reasoning === null ? {} : { reasoning }),
+    }),
+    stopReason: "stop",
+    timestamp: 1,
+    durationMs: 1500,
+    ...rest,
+  };
+  return requestRecord(requestTiming(measured, message, id, run), message);
 }

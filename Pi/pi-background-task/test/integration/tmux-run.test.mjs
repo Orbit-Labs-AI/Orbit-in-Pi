@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { readJson, setEnv, tempDir, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { TaskRecord } from "../../src/records/record.ts";
+import { TmuxServer } from "../../src/terminal/tmux.ts";
 import { plant, TASK_A } from "../support/tasks.mjs";
 import { privateTmux, tmuxTasks } from "../support/tmux.mjs";
 
@@ -22,11 +23,29 @@ test("a command's exit code is recorded and everything it printed is saved, from
   assert.equal(await registry.ledger.isDue(task.taskId), false, "the wait told it");
 });
 
+test("a wait returns only after the last line beyond the cap has reached the log", async (t) => {
+  const { start, ended, registry } = await tmuxTasks(t, { server: (name) => new TmuxServer(name, 2048) });
+  const task = await start("yes message | head -c 100000; echo error-reason; exit 1");
+  assert.equal((await ended(task)).exitCode, 1);
+  const log = await registry.logs(task.taskId, { offset: -128 });
+  assert.match(log.text, /error-reason\n$/);
+});
+
 test("what a running task prints can be read at once, from its log and from its screen", async (t) => {
   const { start, output, registry } = await tmuxTasks(t);
   const task = await start("printf 'listening on 3000\\n'; sleep 30");
   await output(task, /listening on 3000/);
   await until(async () => (await registry.screen(task.taskId)).text.includes("listening on 3000"), "the screen");
+});
+
+test("a command with a terminal does not open a pager and wait for a reader", async (t) => {
+  setEnv(t, { PAGER: "false", GIT_PAGER: "false" });
+  const { start, ended, output } = await tmuxTasks(t);
+  const task = await start(
+    'echo "$PAGER/$GIT_PAGER"; printf "result\\n" > change; git -p diff --no-index /dev/null change',
+  );
+  assert.equal((await ended(task)).exitCode, 1);
+  assert.match(await output(task, /\//), /cat\/cat[\s\S]*\+result/);
 });
 
 test("text, keys and Enter reach a program in order, in a folder whose name tmux and a shell would misread", async (t) => {
@@ -52,10 +71,11 @@ test("a command that cannot start, or whose start signal never comes, ends with 
   const waiting = await ended(await start("true"));
   assert.deepEqual([waiting.status, waiting.reason], ["failed", "Timed out waiting for start signal"]);
   gate.mock.restore();
-  setEnv(t, { SHELL: "/no/such/shell" });
-  const { status, reason } = await ended(await start("true"));
+  const shellPath = join(tempDir(t), "not-executable");
+  writeFileSync(shellPath, "");
+  const { status, reason } = await ended(await start("true", { shellPath }));
   assert.equal(status, "failed");
-  assert.match(reason, /ENOENT/);
+  assert.match(reason, /EACCES/);
 });
 
 test("the runner still works as a Pi of an earlier release starts it: at its place, with the folder alone", (t) => {

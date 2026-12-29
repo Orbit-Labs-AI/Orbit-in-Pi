@@ -2,7 +2,7 @@ import { orUndefined } from "../async.ts";
 import { instanceStart } from "../records/names.ts";
 import type { TaskRecord } from "../records/record.ts";
 import type { TaskStore } from "../records/store.ts";
-import { hasExited, ownerIsGone } from "./owner.ts";
+import { hasExited } from "./owner.ts";
 
 const RETENTION_MS = 14 * 24 * 60 * 60 * 1_000;
 
@@ -21,7 +21,7 @@ export async function pruneHistory(store: TaskStore, now = Date.now()): Promise<
 
 async function endedBefore(record: TaskRecord, cutoff: number): Promise<boolean> {
   const meta = await orUndefined(record.meta());
-  if (!meta || !ownerIsGone(meta)) return false;
+  if (!meta) return false;
   const result = await record.result();
   return result !== undefined && Date.parse(result.endedAt) < cutoff;
 }

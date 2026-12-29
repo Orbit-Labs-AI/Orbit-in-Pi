@@ -3,21 +3,33 @@ import { getCellDimensions } from "@earendil-works/pi-tui";
 import type { ArtifactReport } from "../artifacts/report.ts";
 import type { SessionScope } from "../host/scope.ts";
 import { plainLine, plainText } from "../kit/text.ts";
-import { quoteFrom, type WaitingQuote } from "../replies/quote.ts";
+import type { PageReply } from "../replies/page-quotes.ts";
+import type { WaitingReply } from "../replies/reply.ts";
 import { desktopAvailable } from "../terminal/terminal.ts";
 import { pageScale } from "../viewer/cells.ts";
 import type { ChatLink } from "../viewer/chat-link.ts";
-import type { Display, DisplayState, View } from "../viewer/display.ts";
-import type { MediaItem, PageItem } from "../viewer/media.ts";
+import { fitsBeside, type Display, type DisplayState, type View } from "../viewer/display.ts";
+import { isArtifact, type MediaItem, type PageItem } from "../viewer/media.ts";
+import type { Stand } from "../viewer/saved-view.ts";
 import { Connection } from "./connection.ts";
-import { canHide, SplitUnavailable, type Driver } from "./place.ts";
+import { dialogOpen } from "./dock.ts";
+import { placeFor, ChatZoomed, SplitUnavailable, type Driver } from "./place.ts";
+import { NodeUnavailable } from "./process.ts";
 import type { Position, Preferences, ToChat } from "./protocol.ts";
 import { handoff, type resume } from "./reload.ts";
 
 interface Host {
   readonly scope: SessionScope;
   readonly chat: ChatLink;
-  readonly driver: Driver | "window";
+  readonly driver: Driver | "window" | "dock";
+  readonly measure?: (() => void) | undefined;
+  readonly keep?: ((shown: { item: MediaItem; stand: Stand } | undefined, hungUp?: boolean) => void) | undefined;
+  readonly moved?: ((key: string, spot: unknown) => void) | undefined;
+  readonly move?: (() => void) | undefined;
+  /** A comment that is being written in a page, or none any more. */
+  readonly writing?: ((page: string, draft: PageReply | undefined) => void) | undefined;
+  /** The viewer is gone with all that was in its pages. */
+  readonly gone?: (() => void) | undefined;
 }
 
 function preferences({ ctx, agentDir, settings, browser }: SessionScope): Preferences {
@@ -30,6 +42,8 @@ function preferences({ ctx, agentDir, settings, browser }: SessionScope): Prefer
     open: settings.get("artifacts.open"),
     keys: {
       viewer: settings.get("keys.viewer"),
+      place: settings.get("keys.place"),
+      select: settings.get("keys.select"),
       reply: settings.get("keys.reply"),
       aside: settings.get("keys.aside"),
     },
@@ -50,6 +64,21 @@ function preferences({ ctx, agentDir, settings, browser }: SessionScope): Prefer
   };
 }
 
+/** A private window cannot ask permission to read outside the project. Only Pi has the SDK's image resizer. */
+async function windowPicture(
+  { href, key, title }: Extract<MediaItem, { kind: "link" }>,
+  scope: SessionScope,
+): Promise<MediaItem> {
+  const { loadPicture } = await import("../pictures/visuals.ts");
+  const picture = await loadPicture(href, {
+    cwd: scope.ctx.cwd,
+    signal: AbortSignal.any([scope.signal, AbortSignal.timeout(10_000)]),
+    allow: async () => false,
+  });
+  if (!picture) throw new Error("The picture is outside the working directory.");
+  return { kind: "picture", key, title, ...picture };
+}
+
 function item(start: MediaItem): MediaItem {
   if (start.kind === "picture" && start.path && !isAbsolute(start.path)) {
     const copy = { ...start };
@@ -63,10 +92,13 @@ function item(start: MediaItem): MediaItem {
 export class RemoteDisplay implements Display {
   readonly #host: Host;
   #target: Connection | undefined;
+  #driver: Host["driver"];
+  #visible: MediaItem | undefined;
+  #leaf: string | null | undefined;
   #view: View | undefined;
   #key: string | undefined;
   #position: Position | undefined;
-  #marks: readonly WaitingQuote[] = [];
+  #marks: readonly WaitingReply[] = [];
   #reportOnly = false;
   #warming = false;
   #dismissed = false;
@@ -74,6 +106,7 @@ export class RemoteDisplay implements Display {
 
   constructor(host: Host) {
     this.#host = host;
+    this.#driver = host.driver;
   }
 
   attach(saved: NonNullable<ReturnType<typeof resume>>, view: View | undefined): void {
@@ -81,10 +114,19 @@ export class RemoteDisplay implements Display {
       this.#dismissed = true;
       return;
     }
+    // A fork can begin before the artifact. Its page must not send to a chat that has never heard of it.
+    if (!view && saved.item && isArtifact(saved.item)) return void saved.connection.dispose();
     this.#key = saved.key;
     this.#view = view;
+    this.#visible = saved.item ?? view?.start;
+    saved.connection.resume(this.#host.scope);
     this.#bind(saved.connection);
+    this.#keep();
     this.reconcile();
+  }
+
+  get key(): string | undefined {
+    return this.#key;
   }
 
   get state(): DisplayState {
@@ -94,13 +136,37 @@ export class RemoteDisplay implements Display {
 
   setVisible(shown: boolean, keyboard: boolean): Promise<void> {
     // An empty viewer has nothing to come back to.
-    if (this.#target && !this.#warming && canHide(this.#host.driver)) return this.#target.setVisible(shown, keyboard);
+    if (this.#target && !this.#warming && this.#driver !== "window") return this.#target.setVisible(shown, keyboard);
     this.#dismissed = true;
+    this.#host.keep?.(undefined);
     return this.#stop();
   }
 
-  async show(view: View, focus: boolean): Promise<void> {
-    if (this.#host.driver === "window" && !desktopAvailable()) {
+  async move(): Promise<void> {
+    const driver = this.#destination();
+    if (!driver) return;
+    const target = this.#target;
+    if (target && this.#driver !== "window") await target.move(driver, this.#host.scope.ctx.ui.getEditorText() === "");
+    this.#driver = target?.driver ?? driver;
+  }
+
+  reseat(): void {
+    const driver = this.#destination();
+    if (!driver) return;
+    this.#driver = driver;
+    this.#target?.reseat(driver);
+  }
+
+  /** The place in the terminal that the settings and the window ask for now. */
+  #destination(): Exclude<Host["driver"], "window"> | undefined {
+    const place = placeFor(this.#host.scope);
+    if (place.place === "window") return undefined;
+    if (place.place === "dock") this.#host.measure?.();
+    return place.place === "pane" ? place.driver : "dock";
+  }
+
+  async show(view: View, focus: boolean, stand?: Stand): Promise<void> {
+    if (this.#driver === "window" && !desktopAvailable()) {
       this.#host.chat.notice(
         "No local desktop is available to open a browser window. Open the file on your local machine instead.",
       );
@@ -108,27 +174,37 @@ export class RemoteDisplay implements Display {
     }
     this.#dismissed = this.#warming = false;
     const refocus = focus && this.state === "shown";
-    const target = this.#open(false, focus);
-    const { passage } = view;
-    const selected = { ...view, passage: undefined };
+    const { start } = view;
+    const media =
+      this.#driver === "window" && start.kind === "link" ? await windowPicture(start, this.#host.scope) : item(start);
+    const full = start.kind !== "page" && start.kind !== "card" && !(start.kind === "picture" && start.attached);
+    // With a place of its own it comes back by itself, which is no reason to end a zoom of the user's.
+    const target = this.#open(false, focus, stand !== undefined, stand ?? { place: "dock", full });
+    const { passage, spot, ...selected } = view;
     const position = this.#remember(selected);
     // A page must be shown before a concurrent report can claim this opening.
-    const prepared = target.picture(item(view.start));
+    const prepared = target.picture(media);
     const shown = prepared instanceof Promise ? await prepared : prepared;
     if (this.#target !== target || this.#view !== selected) return;
-    target.send({ type: "show", item: shown, passage, ...position });
+    target.send({ type: "show", item: shown, passage, spot, ...position });
     await this.#stands(target);
-    if (refocus && this.#target === target) await target.focus();
+    if (this.#target === target && this.#view === selected) {
+      this.#visible = view.start;
+      this.#keep();
+      if (refocus) await target.focus();
+    }
   }
 
   async warm(generated: boolean): Promise<void> {
     if (this.#wait || this.#warming || this.state === "away") return;
     this.#warming = this.state === "closed";
     try {
-      const target = this.#open(false, false);
+      const target = this.#open(false, false, true);
       target.send({ type: "warm", generated });
       await this.#stands(target);
     } catch (error) {
+      if (error instanceof NodeUnavailable || (error instanceof ChatZoomed && !this.#host.scope.surface.fullscreen))
+        return;
       if (!this.#disposed && this.#warming) throw error;
     }
   }
@@ -137,12 +213,15 @@ export class RemoteDisplay implements Display {
     if (this.#warming) void this.#stop();
   }
 
-  async present(view: View<PageItem>, picture: boolean): Promise<ArtifactReport> {
+  async present(
+    view: View<PageItem>,
+    picture: boolean,
+    reportOnly = this.#wait && this.state === "closed",
+  ): Promise<ArtifactReport> {
     this.#warming = false;
-    const reportOnly = this.#wait && this.state === "closed";
     let target: Connection | undefined;
     try {
-      target = this.#open(reportOnly, false);
+      target = this.#open(reportOnly, false, true);
       const previous = this.#view;
       const answer = target.present(view.start, picture, this.#remember(view));
       answer.catch(() => undefined);
@@ -150,38 +229,74 @@ export class RemoteDisplay implements Display {
       const report = await answer;
       if (report.place === "waiting" && previous && this.#view === view && this.#target === target)
         target.send({ type: "position", ...this.#remember(previous) });
+      if (
+        this.#target === target &&
+        this.#view === view &&
+        (report.place === "side" || report.place === "full" || report.place === "window")
+      ) {
+        this.#visible = view.start;
+        this.#keep();
+      }
       return report;
     } catch (error) {
+      if (error instanceof ChatZoomed && !this.#host.scope.surface.fullscreen) return this.present(view, picture, true);
       if (error instanceof SplitUnavailable) throw error;
       // A click promoted a report-only check to a real display. Inspect the page the user can now see.
       if (reportOnly && this.state !== "closed" && !this.#disposed) return this.present(view, picture);
-      return { place: { unavailable: "the viewer closed or did not answer." }, kept: false, problems: [] };
+      const unavailable = error instanceof NodeUnavailable ? error.message : "the viewer closed or did not answer.";
+      return { place: { unavailable }, kept: false, problems: [] };
     } finally {
-      const unseen = this.#reportOnly || (this.#host.driver === "window" && !desktopAvailable());
+      const unseen = this.#reportOnly || (this.#driver === "window" && !desktopAvailable());
       if (unseen && target && target === this.#target) await this.#stop();
     }
   }
 
+  /** Nothing opens by itself where the user does not want it, nor over a chat in which somebody may be writing. */
   get #wait(): boolean {
-    const { scope } = this.#host;
-    return (
-      this.#dismissed || !scope.enabled || !scope.surface.showImages || scope.settings.get("artifacts.open") === "off"
-    );
+    const { enabled, settings, surface } = this.#host.scope;
+    const open = settings.get("artifacts.open");
+    if (this.#dismissed || !enabled || !surface.showImages || open === "off") return true;
+    if (this.#driver !== "dock") return false;
+    return open === "full" ? dialogOpen(surface) : !fitsBeside(surface.screen?.terminal.columns);
+  }
+
+  leave(): void {
+    this.#target?.leave();
   }
 
   notice(text: string): void {
     this.#target?.send({ type: "notice", text });
   }
 
-  mark(quotes: readonly WaitingQuote[]): void {
+  mark(quotes: readonly WaitingReply[]): void {
     this.#marks = quotes;
     this.#target?.send({ type: "marks", quotes });
   }
 
+  #keep(hungUp = false): void {
+    if (this.#disposed) return;
+    const stand = this.#target?.stand ?? (this.#driver === "window" ? { place: "window" as const } : undefined);
+    this.#host.keep?.(stand && this.#visible ? { item: this.#visible, stand } : undefined, hungUp);
+  }
+
   reconcile(): void {
+    this.#target?.reconcile();
     const view = this.#view;
-    if (view && this.#position?.count !== view.count())
-      this.#target?.send({ type: "position", ...this.#remember(view) });
+    if (!view) return;
+    const leaf = this.#host.scope.ctx.sessionManager.getLeafId();
+    if (this.#leaf === leaf && this.#position?.count === view.count()) return;
+    this.#leaf = leaf;
+    const before = this.#position;
+    const index = view.index(view.start.key);
+    // An artifact can leave the gallery on /tree. A page opened on its own has its own list instead.
+    if (index < 0 && isArtifact(view.start)) {
+      this.#host.keep?.(undefined);
+      void this.#stop();
+      return;
+    }
+    const position = this.#remember(view, index);
+    if (before?.count !== position.count || before.index !== position.index)
+      this.#target?.send({ type: "position", ...position });
   }
 
   settingsChanged(): void {
@@ -190,9 +305,10 @@ export class RemoteDisplay implements Display {
 
   async dispose(reload = false, waiting?: PageItem): Promise<void> {
     this.#disposed = true;
-    const { scope, driver } = this.#host;
+    const { scope } = this.#host;
+    const driver = this.#driver;
     if (reload && this.#target?.live && this.#key && !this.#reportOnly) {
-      handoff(scope, { kind: "live", connection: this.#target, driver, key: this.#key, waiting });
+      handoff(scope, { kind: "live", connection: this.#target, driver, key: this.#key, item: this.#visible, waiting });
       this.#target = undefined;
       return;
     }
@@ -200,12 +316,20 @@ export class RemoteDisplay implements Display {
     await this.#stop();
   }
 
-  #open(reportOnly: boolean, focus: boolean): Connection {
+  #open(reportOnly: boolean, focus: boolean, automatic = false, stand?: Stand): Connection {
     if (this.#disposed) throw new Error("The session has ended.");
     if (reportOnly !== this.#reportOnly) void this.#stop();
     if (this.#target?.live) return this.#target;
     this.#reportOnly = reportOnly;
-    const target = Connection.open({ driver: reportOnly ? "hidden" : this.#host.driver, focus });
+    const { scope } = this.#host;
+    if (!reportOnly && this.#driver === "dock") this.#host.measure?.();
+    const target = Connection.open({
+      driver: reportOnly ? "hidden" : this.#driver,
+      scope,
+      focus,
+      automatic,
+      stand: stand ?? { place: "dock", full: scope.settings.get("artifacts.open") === "full" },
+    });
     this.#bind(target);
     return target;
   }
@@ -216,15 +340,22 @@ export class RemoteDisplay implements Display {
       await target.opened;
     } catch (error) {
       if (this.#target !== target) return;
-      if (this.#host.driver === "window" || this.#reportOnly) throw error;
-      throw new SplitUnavailable(this.#host.driver + " split unavailable", { cause: error });
+      if (
+        error instanceof NodeUnavailable ||
+        error instanceof SplitUnavailable ||
+        this.#driver === "window" ||
+        this.#reportOnly
+      )
+        throw error;
+      throw new SplitUnavailable(this.#driver + " split unavailable", { cause: error });
     }
   }
 
   async #stop(): Promise<void> {
     const target = this.#target;
     this.#warming = false;
-    this.#view = this.#target = this.#key = undefined;
+    this.#view = this.#target = this.#key = this.#visible = undefined;
+    this.#host.gone?.();
     await Promise.allSettled([target?.opened, target?.dispose()]);
   }
 
@@ -239,11 +370,15 @@ export class RemoteDisplay implements Display {
   #listen(target: Connection): void {
     target.listen({
       message: (message) => this.#message(message),
+      changed: () => this.#keep(),
       lost: () => {
         if (this.#target !== target) return;
         this.#view = this.#target = this.#key = undefined;
         this.#warming = false;
         if (this.#reportOnly) return;
+        this.#host.gone?.();
+        this.#visible = undefined;
+        this.#keep(target.hungUp);
         this.#dismissed = target.dismissed;
         if (!this.#dismissed)
           this.#host.scope.notify("The viewer stopped unexpectedly. Open an item to start it again.", "warning");
@@ -251,10 +386,9 @@ export class RemoteDisplay implements Display {
     });
   }
 
-  #remember(view: View): Position {
+  #remember(view: View, index = view.index(view.start.key)): Position {
     this.#view = view;
     this.#key = view.start.key;
-    const index = view.index(view.start.key);
     this.#position = index < 0 ? { index: 0, count: 1 } : { index, count: view.count() };
     return this.#position;
   }
@@ -271,21 +405,34 @@ export class RemoteDisplay implements Display {
         break;
       }
       case "focusChat":
+      case "focusViewer":
         void this.#target
-          ?.focus("chat")
-          .catch(() => this.notice("Could not return focus to Pi. Click the chat pane or switch panes."));
+          ?.focus(message.type === "focusChat" ? "chat" : "viewer")
+          .catch(() => this.notice("Could not move the keyboard. Click the pane you want to type in."));
+        break;
+      case "move":
+        this.#host.move?.();
         break;
       case "toggle":
         chat.toggle();
         break;
+      case "copy":
+        chat.copy(message.text);
+        break;
       case "send":
         chat.send(plainText(message.text), plainLine(message.title));
         break;
+      case "spot":
+        if (this.#visible?.kind === "page" && this.#visible.path === message.file)
+          this.#host.moved?.(this.#visible.key, message.spot);
+        break;
       case "quote": {
-        const quote = quoteFrom(message.quote);
-        if (quote) chat.quote(quote, message.aside);
+        chat.quote(message.quote, message.aside);
         break;
       }
+      case "writing":
+        this.#host.writing?.(message.page, message.quote);
+        break;
       case "notice":
         chat.notice(plainLine(message.text));
         break;

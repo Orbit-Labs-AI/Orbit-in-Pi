@@ -4,7 +4,7 @@ import { readJsonFile, editJsonFile, type JsonRecord } from "../json.ts";
 import { dataDirectory, type PackageIdentity } from "../package.ts";
 import { compareVersions, isVersion } from "./versions.ts";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** What `state.json` says about the installation. Fields the package adds, such as what its setup installed, stay in `extra`. */
 export interface VersionRecord {

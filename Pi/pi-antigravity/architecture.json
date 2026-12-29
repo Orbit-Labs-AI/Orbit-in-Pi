@@ -38,6 +38,7 @@
     {
       "name": "beside the reply",
       "modules": [
+        "src/activity",
         "src/panes",
         "src/dialogs",
         "src/transcript",
@@ -95,6 +96,10 @@
     "src/carrier": [
       "src/bridge"
     ],
+    "src/activity": [
+      "src/telemetry",
+      "src/transcript"
+    ],
     "src/metrics": [
       "src/telemetry"
     ],
@@ -113,7 +118,6 @@
     ],
     "src/state": [
       "src/text",
-      "src/values.ts",
       "src/identity.ts"
     ],
     "src/text": [

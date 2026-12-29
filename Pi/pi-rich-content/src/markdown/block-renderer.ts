@@ -4,9 +4,10 @@ import { terminalThumbnail, type Thumbnail } from "../pictures/thumbnails.ts";
 import { placements, unfolded } from "../terminal/kitty-wire.ts";
 import { sampleBackground } from "./background.ts";
 import { createDiagramRenderer } from "./diagrams.ts";
+import { numberEquations } from "./equation-numbers.ts";
 import type { FormulaRenderer } from "./formula-renderer.ts";
 import { htmlToMarkdown } from "./html.ts";
-import { heading, headingPrefix, list, panel, table, type Token } from "./layout.ts";
+import { heading, headingPrefix, list, panel, type Token } from "./layout.ts";
 import {
   spaceAfter,
   visualScope,
@@ -16,14 +17,15 @@ import {
   type RenderHost,
 } from "./render-frame.ts";
 import { roleMarker } from "./selection.ts";
+import { table } from "./tables.ts";
 
-/** Nested renders of converted HTML blocks; bounds pathological inputs. */
-const MAX_HTML_DEPTH = 4;
 /** Mermaid pictures of one answer, as many as the viewer lists. */
 const MAX_VISUALS = 64;
+/** The name a fence gives its code behind the language. */
+const TITLE = /\s(?:title|file|filename)=["']?([^"'}]+)/;
 /** The longest word a column of Pi's own tables keeps whole, while there is room for the words of all columns. */
 const PI_WORD = 30;
-type Place = Pick<Frame, "inlineWidth" | "inlineFlush" | "inlineLed">;
+type Place = Pick<Frame, "depth" | "html" | "inlineWidth" | "inlineFlush" | "inlineLed">;
 type Drawing = ReturnType<ReturnType<typeof createDiagramRenderer>["render"]>;
 
 function isPictureParagraph(token: Token): token is Token & { tokens: Token[] } {
@@ -42,7 +44,6 @@ export class BlockRenderer {
   readonly #host: RenderHost;
   readonly #formulas: FormulaRenderer;
   readonly #diagrams = createDiagramRenderer();
-  #htmlDepth = 0;
 
   constructor(host: RenderHost, formulas: FormulaRenderer) {
     this.#host = host;
@@ -59,7 +60,7 @@ export class BlockRenderer {
       return this.#host.native.renderToken.call(component, token, width, next, style);
     const laidOut = this.#layoutToken(b);
     if (laidOut) return laidOut;
-    const html = token.type === "html" ? this.#htmlBlock(component, token, width, next) : undefined;
+    const html = token.type === "html" ? this.#htmlBlock(b) : undefined;
     if (html) return html;
     if (isPictureParagraph(token)) {
       return spaceAfter(
@@ -103,14 +104,14 @@ export class BlockRenderer {
     return whole ? lines : this.#native(b, { inlineWidth: 0 });
   }
 
-  /** Draws text in a place of its own within its block. */
+  /** Draws something in a place of its own within its block. */
   #within<T>(frame: Frame, place: Partial<Place>, draw: () => T): T {
-    const { inlineWidth, inlineFlush, inlineLed } = frame;
+    const { depth, html, inlineWidth, inlineFlush, inlineLed } = frame;
     Object.assign(frame, place);
     try {
       return draw();
     } finally {
-      Object.assign(frame, { inlineWidth, inlineFlush, inlineLed });
+      Object.assign(frame, { depth, html, inlineWidth, inlineFlush, inlineLed });
     }
   }
 
@@ -143,8 +144,8 @@ export class BlockRenderer {
       table(this.#host.tui, token, {
         width,
         theme: component.theme,
-        inline: (tokens, inlineWidth, inlineLed = false) =>
-          this.#within(frame, { inlineWidth, inlineFlush: true, inlineLed }, () =>
+        inline: (tokens, inlineWidth) =>
+          this.#within(frame, { inlineWidth, inlineFlush: true, inlineLed: false }, () =>
             component.renderInlineTokens(tokens, style),
           ),
         open: this.#host.options.frames?.() === "open",
@@ -154,20 +155,26 @@ export class BlockRenderer {
     );
   }
 
-  #htmlBlock(component: NativeMarkdown, token: Token, width: number, next?: string): string[] | undefined {
-    if (this.#host.options.html?.() === false || this.#htmlDepth >= MAX_HTML_DEPTH) return undefined;
-    const markdown = htmlToMarkdown(token.raw);
-    if (!markdown) return spaceAfter([], next);
-    const nested = new this.#host.tui.Markdown(markdown, 0, 0, component.theme, component.defaultTextStyle, {
-      ...component.options,
-      transform: undefined,
-    });
-    this.#htmlDepth++;
-    try {
-      return spaceAfter([...nested.render(width)], next);
-    } finally {
-      this.#htmlDepth--;
-    }
+  /** The blocks an HTML block stands for, where it stands. They belong to its component like all others there. */
+  #htmlBlock({ component, frame, token, width, next, style, topLevel }: BlockRender): string[] | undefined {
+    if (this.#host.options.html?.() === false || frame.html !== undefined) return undefined;
+    const blocks = this.#blocksOf(component, htmlToMarkdown(token.raw));
+    if (!blocks) return undefined;
+    if (!topLevel) for (const block of blocks) numberEquations(component, frame, block);
+    const place = { depth: frame.depth - 1, html: { raw: token.raw, convert: htmlToMarkdown } };
+    const rows = this.#within(frame, place, () =>
+      blocks.flatMap((block, index) => component.renderToken(block, width, blocks[index + 1]?.type, style)),
+    );
+    return rows.length ? spaceAfter(rows, next) : rows;
+  }
+
+  /** What Pi's lexer finds in a text. It only reads what a component draws, so this one draws nothing. */
+  #blocksOf({ theme }: NativeMarkdown, markdown: string): Token[] | undefined {
+    if (!markdown) return [];
+    const reader = new this.#host.tui.Markdown(markdown, 0, 0, theme) as unknown as NativeMarkdown;
+    reader.renderToken = () => [];
+    this.#host.native.render.call(reader, 1);
+    return reader.cachedTokens?.deref()?.tokens;
   }
 
   /** `render.images off` keeps answer images as labeled references. */
@@ -299,43 +306,33 @@ export class BlockRenderer {
     );
   }
 
-  // Pi expands tabs before lexing, and can reuse a single drawing for equal blocks. Only an unambiguous
-  // fenced block can carry its original tabs in the normal copy roles.
-  #codeRows({ component, token }: BlockRender): true | string[] {
-    if (!component.text.includes("\t")) return true;
-    const lexed = component.cachedTokens?.deref();
-    if (!lexed || lexed.source !== component.text.replaceAll("\t", "   ")) return true;
-    const at = lexed.tokens.indexOf(token);
-    if (at < 0 || lexed.tokens.some((other) => other !== token && other.raw === token.raw)) return true;
-    const prefix = lexed.tokens
-      .slice(0, at)
-      .map((part) => part.raw)
-      .join("");
-    if (!lexed.source.startsWith(prefix + token.raw) || !/^ {0,3}(?:`{3,}|~{3,})/.test(token.raw)) return true;
-    return component.text.split("\n").slice(prefix.split("\n").length);
+  /** Code in the colors of the theme, which Pi keeps with the block. */
+  #highlighted({ blockHighlightedCode: kept, theme }: NativeMarkdown, { lang, text = "" }: Token): string[] {
+    const key = `${lang ?? ""}\0${text}`;
+    const known: unknown = kept instanceof Map ? kept.get(key) : undefined;
+    if (Array.isArray(known)) return known;
+    const lines = theme.highlightCode?.(text, lang) ?? text.split("\n").map((line) => theme.codeBlock(line));
+    if (kept instanceof Map) kept.set(key, lines);
+    return lines;
   }
 
   #codeBlock(b: BlockRender): string[] {
-    const { component, token, width, next } = b;
+    const { component, frame, token, width, next } = b;
     const lang = token.lang?.split(/\s+/)[0] || "code";
+    const [, title] = TITLE.exec(token.lang ?? "") ?? [];
     const isMermaid = lang.toLowerCase() === "mermaid";
     const complete = isMermaid && codeFence(token.raw) === "closed";
     const preview = complete ? this.#mermaidPreview(b) : undefined;
     if (preview) return preview;
     const drawing = complete ? this.#mermaidDrawing(b) : undefined;
     if (drawing?.lines) return this.#drawingLines(b, drawing.label, drawing.lines);
-    const label = drawing?.label ?? (isMermaid ? "Mermaid · source" : lang);
-    const theme = component.theme;
-    const code = token.text ?? "";
-    const highlighted =
-      theme.highlightCode?.(code, token.lang) ?? code.split("\n").map((line) => theme.codeBlock(line));
     return spaceAfter(
       panel(this.#host.tui, {
         width,
-        label,
-        content: highlighted,
+        label: drawing?.label ?? (isMermaid ? "Mermaid · source" : [lang, title].filter(Boolean).join(" · ")),
+        content: this.#highlighted(component, token),
         paint: this.#host.paint(component),
-        code: this.#codeRows(b),
+        code: { raw: token.raw, within: frame.html },
       }),
       next,
     );

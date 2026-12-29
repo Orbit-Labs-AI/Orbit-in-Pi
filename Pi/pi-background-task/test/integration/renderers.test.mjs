@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import { recordingPi, recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
+import { plainTheme, recordingPi, recordingContext } from "../../../../scripts/pi/testkit/extension-api.mjs";
 import { tempDir, setEnv } from "../../../../scripts/pi/testkit/files.mjs";
+import { COMPLETION_MESSAGE } from "../../src/transcript/entries.ts";
+import { registerRenderers } from "../../src/transcript/render.ts";
 
 test("headless sessions register all six tools without importing the terminal widgets", async (t) => {
   const seen = [];
@@ -27,4 +29,28 @@ test("headless sessions register all six tools without importing the terminal wi
     else assert.deepEqual(seen, []);
     await api.emit("session_shutdown", { reason: "quit" }, ctx);
   }
+});
+
+test("the news of a task says how it ended and how long it took; its ID comes when the message is unfolded", async () => {
+  const api = recordingPi();
+  await registerRenderers(api.pi);
+  const draw = (tasks, expanded = false) => {
+    const component = api.renderers.get(COMPLETION_MESSAGE)({ details: { tasks } }, { expanded }, plainTheme);
+    return component
+      .render(60)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(1);
+  };
+  const [done, failed, old] = [
+    { taskId: "bg_1", name: "build", status: "completed", exitCode: 0, durationMs: 100_000 },
+    { taskId: "bg_2", name: "tests", status: "failed", exitCode: 1, durationMs: 12_000 },
+    { taskId: "bg_3", name: "lint", status: "completed" },
+  ];
+  assert.deepEqual(draw([done, failed, old]), [
+    "completed build · 1m 40s",
+    "failed tests · exit 1 · 12s",
+    "completed lint",
+  ]);
+  assert.deepEqual(draw([done], true), ["completed build · 1m 40s · bg_1"]);
 });

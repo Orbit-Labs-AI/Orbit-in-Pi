@@ -3,8 +3,7 @@ import { isRecord } from "./kit/json.ts";
 import { absolutePath, choice, count, shortcut, toggle } from "./kit/settings/setting.ts";
 import { SettingsStore, type SettingsSchema } from "./kit/settings/store.ts";
 
-/** Written into config.json since 0.0.23, where the master switch moved into its group. */
-const REVISION = 4;
+const REVISION = 5;
 
 const about = (group: string) => (label: string, description: string) => ({ group, label, description });
 const general = about("General");
@@ -152,7 +151,7 @@ const SCHEMA = {
     true,
     replies(
       "Bar beside a selection",
-      "Show Reply and Ask aside beside a selection in the chat, a page or a document. Their shortcuts work either way.",
+      "Show Reply, Ask aside and Select beside a selection in the chat, a page or a document. Their shortcuts work either way.",
     ),
   ),
   "artifacts.enabled": toggle(true, {
@@ -160,11 +159,11 @@ const SCHEMA = {
     reload: true,
   }),
   "viewer.place": choice(
-    "auto",
-    ["auto", "pane", "dock", "window"],
+    "pane",
+    ["pane", "dock", "window"],
     artifacts(
       "Viewer",
-      "auto prefers a separate terminal pane, then a dock in fullscreen Pi, then a private browser window.",
+      "Move the open viewer between a terminal pane and fullscreen Pi’s dock. If neither works, use a private browser window.",
     ),
   ),
   "artifacts.open": choice(
@@ -193,7 +192,14 @@ const SCHEMA = {
     { mac: "ctrl+shift+v", other: "ctrl+alt+v" },
     shortcuts(
       "Viewer",
-      "Toggle the viewer. A waiting artifact comes first. In Rex, tmux and the dock, hiding it keeps your place for ten minutes. Empty disables the shortcut.",
+      "Toggle the viewer. A waiting artifact comes first. Hiding the terminal viewer keeps your place for ten minutes. Empty disables the shortcut.",
+    ),
+  ),
+  "keys.place": shortcut(
+    { mac: "ctrl+shift+e", other: "ctrl+alt+e" },
+    shortcuts(
+      "Move the viewer",
+      "Move the viewer between a separate pane and fullscreen Pi. Empty disables the shortcut.",
     ),
   ),
   "keys.approve": shortcut(
@@ -210,6 +216,10 @@ const SCHEMA = {
   "keys.attachments": shortcut(
     { mac: "ctrl+shift+a", other: "ctrl+alt+p" },
     shortcuts("Attachments", "Open the attachments in the viewer. Empty disables it."),
+  ),
+  "keys.select": shortcut(
+    { mac: "ctrl+shift+x", other: "ctrl+alt+x" },
+    shortcuts("Select blocks", "Choose one or more blocks in the chat or viewer. Empty disables the shortcut."),
   ),
   "keys.reply": shortcut(
     { mac: "ctrl+shift+r", other: "ctrl+alt+r" },
@@ -241,6 +251,10 @@ export const createSettings = (agentDir: string): Settings =>
     identity: IDENTITY,
     revision: REVISION,
     migrate(record) {
+      if (isRecord(record.viewer) && record.viewer.place === "auto") {
+        delete record.viewer.place;
+        if (!Object.keys(record.viewer).length) delete record.viewer;
+      }
       if (!Object.hasOwn(record, "enabled")) return;
       const current = record.general ?? {};
       if (!isRecord(current)) return;

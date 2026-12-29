@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { takeExitCode } from "./fixtures/exit-code.mjs";
 
 let sdkPath = process.env.PI_SDK_PATH;
 if (!sdkPath) {
@@ -187,9 +188,11 @@ async function fixture(t, { outputEnabled = false, mode = "print", ui = false } 
     const cancel = async () => {
       const extension = services.resourceLoader
         .getExtensions()
-        .extensions.find((entry) => entry.shortcuts.has("ctrl+alt+c"));
+        .extensions.find((entry) => entry.shortcuts.has(process.platform === "darwin" ? "ctrl+shift+k" : "ctrl+alt+c"));
       assert.deepEqual([...extension.commands.keys()], ["translator"]);
-      await extension.shortcuts.get("ctrl+alt+c").handler(result.session.extensionRunner.createContext());
+      await extension.shortcuts
+        .get(process.platform === "darwin" ? "ctrl+shift+k" : "ctrl+alt+c")
+        .handler(result.session.extensionRunner.createContext());
     };
     return { ...result, manager, services, cancel, diagnostics: services.diagnostics };
   };
@@ -340,7 +343,7 @@ test(
 );
 
 test(
-  "real SDK registered Ctrl+Alt+C aborts input translation and blocks the pending main request",
+  "real SDK registered cancellation shortcut aborts input translation and blocks the pending main request",
   options,
   async (t) => {
     const f = await fixture(t);
@@ -359,6 +362,7 @@ test(
     assert.equal(f.requests.length, 1);
     assert.equal(session.messages.length, 0);
     assert.equal(previews(manager).at(-1).data.status, "cancelled");
+    assert.equal(takeExitCode(), 1);
     f.release.resolve();
     await session.prompt("An independent English prompt after cancellation.");
     assert.equal(f.requests.length, 2, "Cancellation must not poison the next prompt");
@@ -367,7 +371,7 @@ test(
 );
 
 test(
-  "real SDK registered Ctrl+Alt+C cancels output translation while retaining the completed answer",
+  "real SDK registered cancellation shortcut cancels output translation while retaining the completed answer",
   options,
   async (t) => {
     const f = await fixture(t, { outputEnabled: true });
@@ -435,6 +439,7 @@ test(
     await cancel();
     assert.equal(await pendingInput, "handled");
     await pendingOutput;
+    assert.equal(takeExitCode(), 1);
     assert.equal(f.requests.length, 3, "Cancelled input never reaches the main model");
     assert.equal(previews(manager).at(-1).data.status, "cancelled");
     assert.equal(

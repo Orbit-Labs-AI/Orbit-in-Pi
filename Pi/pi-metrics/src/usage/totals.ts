@@ -112,9 +112,20 @@ export function cacheHit(prompt: Prompt): number | null {
   return tokens > 0 ? (prompt.cacheRead / tokens) * 100 : null;
 }
 
-export function equivalentNote({ cost, equivalentCost = 0 }: Pick<Totals, "cost" | "equivalentCost">): string {
+type Price = Pick<Totals, "cost" | "equivalentCost">;
+
+const dollars = (value: number): string => "$" + Number(value.toFixed(6));
+
+/** The value at API rates includes the work covered by a plan. Only the rest is metered. */
+export function formatCost({ cost, equivalentCost = 0 }: Price, money = dollars): string {
+  if (!(equivalentCost > 0)) return money(cost);
+  return `${money(Math.max(0, cost - equivalentCost))} · PLAN ≈${money(equivalentCost)}`;
+}
+
+/** Alongside a dashboard value that includes both parts. */
+export function equivalentNote({ cost, equivalentCost = 0 }: Price): string {
   if (!(equivalentCost > 0)) return "";
-  return equivalentCost >= cost - 1e-9 ? " API-eq" : ` (incl. $${equivalentCost.toFixed(3)} API-eq)`;
+  return equivalentCost >= cost - 1e-9 ? " on plan" : ` (COST ${formatCost({ cost, equivalentCost })})`;
 }
 
 export function shareOf(tokens: number | null, contextWindow: number): ContextUsage {

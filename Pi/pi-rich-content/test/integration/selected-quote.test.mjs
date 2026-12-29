@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ChatPassages } from "../../src/replies/chat-passages.ts";
+import { AnswerParts } from "../../src/replies/answer-parts.ts";
+import { ChatPassages, saidIn } from "../../src/replies/chat-passages.ts";
+import { gistOf } from "../../src/replies/reply.ts";
 import { answers } from "../support/answers.mjs";
 import { answered } from "../support/chat.mjs";
 import { sdk, styledTheme, tui } from "../support/host.mjs";
+import { ANSWER } from "../support/replies.mjs";
 
 /** A chat in which a drag gives what Pi copies and what is quoted. */
 function chat(t, sources, options) {
   const shown = answered(t, sources, options);
-  const passages = new ChatPassages({ pressed: () => {}, made: () => {} }, "test");
+  const events = { pressed: () => {}, made: () => {}, clicked: () => false };
+  const passages = new ChatPassages(events, () => shown.screen);
   t.after(() => passages.dispose());
   return {
     ...shown,
@@ -37,28 +41,218 @@ function cells(rows, wanted, [left, top] = [0, 0]) {
   return assert.fail(`${wanted} is not in\n${rows.join("\n")}`);
 }
 
-function select(chatOf, from, to = from) {
+function select(chatOf, from, to = from, expected) {
   const rows = chatOf.rows();
   const [start] = cells(rows, from);
   const { copied, quote } = chatOf.drag(start, cells(rows, to === from ? to.replace(/ #\d$/, "") : to, start)[1]);
-  if (copied.length <= 6000) assert.equal(quote.text, copied);
+  if (copied.length <= 6000) {
+    assert.equal(quote.text, expected ?? copied);
+    assert.equal(letters(quote.text), letters(copied));
+  }
   return quote;
 }
 
 const LONG = "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.";
+test("whole blocks quote their own words and the same cell is found after reflow", (t) => {
+  const source = [
+    "# Report",
+    "A **short** note.",
+    "- First\n- Second",
+    "> Quote.",
+    "| A | B |\n|---|---|\n| East | " + LONG + " |",
+    "~~" + "~js\n\tcall();\n~~~",
+    "## More",
+    "Yet more.",
+    "# Next",
+    "Other.",
+  ].join("\n\n");
+  const { passages, rows, terminal, screen } = chat(t, [source, "Another reply."], { columns: 40 });
+  const { blocks } = passages;
+  function at(needle) {
+    const [[column, row]] = cells(rows(), needle);
+    return blocks.at({ row, column });
+  }
+  const select = (needle) => blocks.quote(at(needle));
+  assert.equal(select("short").text, "A short note.");
+  assert.equal(select("Second").text, "• Second");
+  assert.equal(select("Quote").text, "Quote.");
+  assert.equal(select("call").text, "\tcall();");
+  const cell = select("seven");
+  assert.equal(cell.text, LONG);
+  assert.equal(cell.source.place, "cell “B” of “East” under “Report”");
+  assert.equal(blocks.words(blocks.step(at("East"), "left")), "East\t" + LONG);
+  const section = select("Report");
+  assert.match(section.text, /Report[^]*First[^]*Yet more\./);
+  assert.doesNotMatch(section.text, /Next/);
+  assert.equal(saidIn(select("Another")), 1001);
+  for (const columns of [80, 160, 40]) {
+    terminal.columns = columns;
+    screen.renderNow(true);
+    const { spans } = passages.find(cell.source.anchor);
+    assert.equal(
+      spans
+        .map(({ letters }) => letters)
+        .join("")
+        .replace(/\s+/g, ""),
+      LONG.replace(/\s+/g, ""),
+    );
+    assert.ok(passages.show(section.source.anchor));
+  }
+});
+
+const CHINESE = "队列认为这条订单还没有处理，于是交给下一个进程再写一遍。这个问题只在负载较高时出现。";
+const MIXED = "Read **the report** on [orders](https://example.org), call `retry()` and check $x^2$ before leaving.";
+const WORDS = "Read the report on orders, call retry() and check $x^2$ before leaving.";
+for (const columns of [40, 160])
+  test(`Select keeps the answer's lines, not its margins or wraps, at ${columns} columns`, (t) => {
+    const source = [
+      "## A heading about orders that spans several lines in a narrow chat",
+      CHINESE,
+      MIXED + "  \n" + LONG,
+      "- First\n  - Nested " + LONG + "\n- Last",
+      "> " + CHINESE + "\n> " + LONG,
+    ];
+    const { passages, rows } = chat(t, source.join("\n\n"), { columns, margin: 2 });
+    const { blocks } = passages;
+    const at = (word) => {
+      const [[column, row]] = cells(rows(), word);
+      return blocks.spot({ row, column });
+    };
+    const quote = (block) => {
+      const { text } = blocks.quote(block);
+      assert.equal(blocks.words(block), text);
+      return text;
+    };
+    const title = source[0].slice(3);
+    const list = "• First\n  ◦ Nested " + LONG + "\n• Last";
+    const lines = WORDS + "\n" + LONG;
+    const said = CHINESE + "\n" + LONG;
+    assert.equal(quote(at("队列")), CHINESE);
+    assert.equal(quote(at("Read")), lines);
+    assert.equal(gistOf(quote(at("Read"))), WORDS + " · " + LONG);
+    assert.equal(quote(at("heading")), title);
+    assert.equal(quote(at("Nested")), "  ◦ Nested " + LONG);
+    assert.equal(quote(at("队列 #2")), said);
+    assert.equal(quote(blocks.step(at("heading"), "left")), [title, CHINESE, lines, list, said].join("\n\n"));
+  });
+
+test("a title is quoted and named without the mark that is drawn for its level", (t) => {
+  const source = "## 结论\n\n### 原因分析\n\n甲。\n\n#### · 细节\n\n乙。\n\n### 原因分析\n\n丙。";
+  const { passages, rows, terminal, screen } = chat(t, source);
+  for (const columns of [60, 14]) {
+    terminal.columns = columns;
+    screen.renderNow(true);
+    const { blocks } = passages;
+    const at = (word) => {
+      const [[column, row]] = cells(rows(), word);
+      return blocks.spot({ row, column });
+    };
+    const read = (word) => {
+      const { source, text } = blocks.quote(at(word));
+      return [text, source.place, blocks.name(at(word))];
+    };
+    assert.deepEqual(read("原因"), [
+      "原因分析",
+      "heading “原因分析” under “结论”, after “结论”",
+      "结论 · heading “原因分析”",
+    ]);
+    assert.match(read("原因 #2")[1], /^heading “原因分析” under “结论”, after “乙。”$/);
+    assert.deepEqual(read("· 细节")[0], "· 细节", "what somebody wrote stays");
+    assert.deepEqual(read("甲。"), ["甲。", "paragraph under “原因分析”", "原因分析 · paragraph"]);
+    const section = blocks.quote(blocks.step(at("原因 #2"), "left"));
+    assert.equal(section.text, "原因分析\n\n丙。");
+  }
+});
+
+test("a quote can wrap around code and a table without changing either", (t) => {
+  const source = [LONG, "~~~js\n\tread();\n  write();\n~~~", "| Key | Value |\n| --- | --- |\n| A | B |", CHINESE]
+    .join("\n\n")
+    .split("\n")
+    .map((line) => "> " + line)
+    .join("\n");
+  const {
+    passages: { blocks },
+  } = chat(t, source, { columns: 40 });
+  assert.equal(
+    blocks.words(blocks.first(0, 40)),
+    [LONG, "\tread();\n  write();", "Key\tValue\nA\tB", CHINESE].join("\n\n"),
+  );
+});
+
+test("Select keeps a blank at a wrap only if it was written, even in a task and a quotation", async (t) => {
+  const joined = "注文番号".repeat(8) + "번호".repeat(8) + " 长订单" + "id_".repeat(30);
+  for (const [source, expected] of [
+    [joined, joined],
+    ["- [x] " + joined + "\n- [ ] " + LONG, "☑ " + joined + "\n☐ " + LONG],
+    ["> > " + joined, joined],
+    ["- > " + joined, "• " + joined],
+    ["- " + LONG + "  \n  " + joined, "• " + LONG + "\n  " + joined],
+    ["> " + LONG + "\n>\n> " + joined, LONG + "\n\n" + joined],
+    ["- A\n\n  " + LONG, "• A\n\n  " + LONG],
+  ])
+    await t.test(source.slice(0, 8), (t) => {
+      const {
+        passages: { blocks },
+      } = chat(t, source, { columns: 40 });
+      const first = blocks.first(0, 40);
+      assert.equal(blocks.words(source.startsWith("- ") ? blocks.step(first, "left") : first), expected);
+    });
+});
+
+test("a wrapped row that begins like an entry belongs to its item, at every width", (t) => {
+  const own = "版本从 1.4 升到 2026 之后，两处的差是 CPU 时间 - 5 毫秒，写入次数 + 1 次，见表 3. 其余不变。";
+  const source = `- ${own}\n  - 第一条 - 说明\n  - 第二条\n- 最后一项`;
+  const { passages, screen, terminal } = chat(t, source, { columns: 160 });
+  const { blocks } = passages;
+  const [outer, item, nested] = ["0/0", "0/0/0", "0/0/1"];
+  const read = (id) => {
+    const [text] = passages.texts();
+    const part = AnswerParts.of(text).find(id);
+    return part && blocks.quote({ index: 0, text, part });
+  };
+  const anchors = [outer, item, nested].map((id) => read(id).source.anchor);
+  for (let columns = 24; columns <= 110; columns++) {
+    terminal.columns = columns;
+    screen.renderNow(true);
+    assert.equal(read(item)?.text, "• " + own, `${columns} columns`);
+    assert.equal(read(nested)?.text, "  ◦ 第一条 - 说明\n  ◦ 第二条", `${columns} columns`);
+    for (const anchor of anchors) assert.ok(passages.find(anchor), `${columns} columns`);
+  }
+});
+
+test("a break behind the last words does not bring the wraps back", async (t) => {
+  for (const mark of ["> ", "## "])
+    await t.test(mark, (t) => {
+      const { blocks } = chat(t, mark + CHINESE + "<br>", { columns: 40 }).passages;
+      assert.equal(blocks.words(blocks.spot({ row: 1, column: 4 })), CHINESE);
+    });
+});
+
+test("a reply to dragged words drops only wraps; Pi still copies the rows", (t) => {
+  const { drag, rows, passages } = chat(t, LONG, { columns: 40 });
+  const { copied, quote } = drag(cells(rows(), "two")[0], cells(rows(), "fourteen")[1]);
+  assert.match(copied, /\n/);
+  assert.equal(quote.text, LONG.slice(4, LONG.indexOf(" fifteen")));
+  assert.ok(passages.show(quote.source.anchor));
+});
+
+test("a streaming answer offers only finished blocks", (t) => {
+  const { passages, rows } = chat(t, "Done.\n\nNot done.", { streaming: true });
+  const get = (word) => {
+    const [[column, row]] = cells(rows(), word);
+    return passages.blocks.at({ row, column });
+  };
+  assert.equal(get("Not"), undefined);
+  assert.equal(passages.blocks.words(get("Done.")), "Done.");
+});
+
+const REPEATED = "策略梯度方法直接优化期望回报，".repeat(6);
+const TALL = "Here $\\frac{\\sum_{i=1}^{n} a_i}{\\sum_{i=1}^{n} b_i}$, then more.";
 const CASES = [
   ["some words", "The quick brown fox jumps.", ["quick", "brown"]],
   ["one word between two prices", "I own $5 and gained $8.", ["gained"]],
-  [
-    "a paragraph the terminal wrapped, as one line",
-    "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.",
-    ["One", "sixteen."],
-  ],
-  [
-    "words on both sides of such a break",
-    "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.",
-    ["ten", "thirteen"],
-  ],
+  ["a paragraph the terminal wrapped, as one line", LONG, ["One", "sixteen."], LONG],
+  ["words on both sides of such a break", LONG, ["ten", "thirteen"], "ten eleven twelve thirteen"],
   ["marks at both ends", "It holds (see below). Next.", ["(see", "below)."]],
   ["a sign and a unit", "It fell by -10 %, not 10 %.", ["-10 %"]],
   ["a bold label", "**Note:** the rest", ["Note:"]],
@@ -84,11 +278,7 @@ const CASES = [
   ["a heading as one", "Intro.\n\n## The result\n\nText.", ["The result"]],
   ["a part of a heading as text", "## The final result", ["result"]],
   ["Chinese without spaces", "策略梯度方法直接优化期望回报，方差往往很大。", ["方法", "回报，"]],
-  [
-    "Chinese that is wrapped",
-    "策略梯度方法直接优化期望回报，策略梯度方法直接优化期望回报，策略梯度方法直接优化期望回报，策略梯度方法直接优化期望回报，策略梯度方法直接优化期望回报，策略梯度方法直接优化期望回报，",
-    ["策略", "回报， #4"],
-  ],
+  ["Chinese that is wrapped", REPEATED, ["策略", "回报， #4"], REPEATED],
   ["wide characters and emoji", "状态 👩‍💻 正常，继续。", ["👩‍💻", "正常"]],
   ["blocks with what is between them", "One.\n\nTwo **bold**.\n\n---\n\nThree and more.", ["Two", "Three"]],
   ["words up to the middle of a rule", "Two **bold**.\n\n---\n\nThree.", ["bold", "──"]],
@@ -106,11 +296,7 @@ const CASES = [
   ],
   ["a list the terminal numbers", "1. One\n1. Two\n1. Three", ["Two", "Three"]],
   ["a quotation", "> Said the fox.\n> And left.", ["Said", "left."]],
-  [
-    "words of a wrapped quotation",
-    "> One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen.",
-    ["eight", "twelve"],
-  ],
+  ["words of a wrapped quotation", "> " + LONG, ["eight", "twelve"], "eight nine ten eleven twelve"],
   [
     "a whole code block",
     "Do:\n\n```python\nfor p, g in zip(params, grads):\n    p -= lr * g\nreturn params\n```\n\nDone.",
@@ -163,32 +349,46 @@ const CASES = [
   ["a formula, whole however much of it", "Then $\\alpha + \\beta$ is small.", ["Then", "is"]],
   [
     "a formula in rows of its own, with the comma behind it",
-    "Here $\\frac{\\sum_{i=1}^{n} a_i}{\\sum_{i=1}^{n} b_i}$, then more.",
+    TALL,
     ["Here", "then"],
+    (pictures) => (pictures ? TALL.slice(0, -6) : undefined),
   ],
   ["a formula on its own", "Before.\n\n$\\int_0^1 x\\,dx$\n\nAfter.", ["Before.", "After."]],
 ];
 for (const pictures of [true, false])
-  test("every selection quotes the exact copy, formulas as " + (pictures ? "pictures" : "text"), async (t) => {
-    for (const [name, source, [from, to]] of CASES)
-      await t.test(name, (t) => {
-        const quote = select(chat(t, source, { pictures }), from, to);
-        assert.ok(quote.text.trim());
-        assert.equal(quote.source.title, "your answer");
-      });
-  });
+  test(
+    "a reply keeps the selected words without terminal wraps, formulas as " + (pictures ? "pictures" : "text"),
+    async (t) => {
+      for (const [name, source, [from, to], expected] of CASES)
+        await t.test(name, (t) => {
+          const quote = select(
+            chat(t, source, { pictures }),
+            from,
+            to,
+            typeof expected === "function" ? expected(pictures) : expected,
+          );
+          assert.ok(quote.text.trim());
+          assert.equal(quote.source.title, "your answer");
+        });
+    },
+  );
 
 for (const seed of [1, 2, 3, 4, 5, 6])
-  test("the copied rows, separators included, reach the quote in answer " + seed, (t) => {
+  test("a drag quotes exactly the copy or its unwrapped words in answer " + seed, (t) => {
     let state = seed * 11;
     const below = (limit) => Math.floor(((state = (state * 16807) % 2147483647) / 2147483647) * limit);
-    const { drag, rows, terminal } = chat(t, answers(seed)(700), { frames: seed % 2 ? "open" : "boxed", columns: 110 });
+    const source = answers(seed)(700);
+    const { drag, rows, terminal } = chat(t, source, { frames: seed % 2 ? "open" : "boxed", columns: 110 });
     const visible = Math.min(rows().length, terminal.rows);
     let compared = 0;
     for (let n = 0; n < 80; n++) {
       const { copied, quote } = drag([below(110), below(visible)], [below(110), below(visible)]);
       if (!copied?.trim()) continue;
-      assert.equal(quote?.text, copied);
+      if (copied !== quote?.text) {
+        assert.match(copied, /\n/);
+        assert.equal(letters(quote.text), letters(copied));
+        assert.ok(source.includes(quote.text), quote.text);
+      }
       compared++;
     }
     assert.ok(compared > 20);
@@ -211,7 +411,7 @@ test("a passage goes back to its own place: the answer it is from, not one that 
     ["blue", "blue #2", "blue #3"].map((word) => cells(shown.rows(), word)[0][1]),
   );
   // In a narrow chat the same words stand elsewhere, and may be broken.
-  const { source } = select(shown, "ten", "thirteen");
+  const { source } = select(shown, "ten", "thirteen", "ten eleven twelve thirteen");
   terminal.columns = 24;
   screen.renderNow(true);
   assert.ok(passages.show(source.anchor));
@@ -226,6 +426,106 @@ test("a passage goes back to its own place: the answer it is from, not one that 
   messages[0].updateContent({ ...messages[0].lastMessage, timestamp: 8 });
   screen.renderNow(true);
   assert.equal(passages.show(quotes[2].source.anchor), false, "its answer is gone, and no other is taken for it");
+});
+
+test("a numeric cell in a resumed answer can still be selected after Pi released the parsed blocks", (t) => {
+  const before = chat(t, ANSWER, { columns: 100, pictures: false });
+  const [[column, row]] = cells(before.rows(), "42");
+  const { blocks } = before.passages;
+  const quote = blocks.quote(blocks.at({ row, column }));
+  before.passages.dispose();
+  before.adapter.dispose();
+  const after = chat(t, [ANSWER, "Received both."], { columns: 80, pictures: false });
+  const md = after.messages[0].markdownSlots[0].markdown;
+  md.invalidate();
+  md.cachedTokens = undefined;
+  const spot = after.passages.find(quote.source.anchor);
+  assert.deepEqual(
+    spot?.spans.map((span) => span.letters),
+    ["42"],
+  );
+  assert.ok(after.passages.show(quote.source.anchor));
+  assert.equal(after.passages.take().text, "42");
+});
+
+test("after /tree a block follows the same session entry and never a duplicate on a sibling branch", (t) => {
+  const c = chat(t, "Same answer.");
+  const manager = sdk.SessionManager.inMemory("/work");
+  const prompt = manager.appendMessage({ role: "user", content: "Which?", timestamp: 900 });
+  const message = c.messages[0].lastMessage;
+  const original = manager.appendMessage(message);
+  manager.branch(prompt);
+  const other = manager.appendMessage({ ...message });
+  const show = (leaf) => {
+    manager.branch(leaf);
+    const { id, message } = manager.getBranch().at(-1);
+    const answer = new sdk.AssistantMessageComponent(
+      message,
+      false,
+      styledTheme,
+      "Thinking",
+      1,
+      [c.adapter.transform.bind(c.adapter)],
+      id,
+    );
+    c.root.clear();
+    c.root.addChild(answer);
+    c.screen.renderNow(true);
+  };
+  show(original);
+  const { blocks } = c.passages;
+  const quote = blocks.quote(blocks.at({ row: 1, column: 1 }));
+  show(other);
+  assert.equal(c.passages.find(quote.source.anchor), undefined);
+  show(original);
+  assert.ok(c.passages.show(quote.source.anchor));
+  assert.equal(c.screen.getActiveSelectionText(), "Same answer.");
+});
+
+test("record titles and values keep the same block identity as the wide table", (t) => {
+  const table =
+    "| Region | Orders | Remark |\n|---|---|---|\n| North | 14 | counted again after the returns |\n| West | 987654321 | fine |";
+  const c = chat(t, table, { columns: 100 });
+  const { blocks } = c.passages;
+  const at = (word) => {
+    const [[column, row]] = cells(c.rows(), word);
+    return blocks.at({ row, column });
+  };
+  const refs = ["Orders", "14", "987654321"].map((word) => blocks.quote(at(word)));
+  for (const columns of [24, 80]) {
+    c.terminal.columns = columns;
+    c.screen.renderNow(true);
+    for (const ref of refs) {
+      const found = c.passages.find(ref.source.anchor);
+      assert.equal(found?.spans.map((span) => span.letters).join(""), ref.text, ref.text + " at " + columns);
+      assert.equal(blocks.quote(at(ref.text)).source.anchor, ref.source.anchor);
+    }
+    assert.equal(blocks.words(blocks.step(at("North"), "left")), "North\t14\tcounted again after the returns");
+  }
+});
+
+test("a passage in a table and one below it are found again where the chat has room for records only", (t) => {
+  const table =
+    "| Region | Orders | Remark |\n|---|---|---|\n| North | 14 | counted again after the returns |\n| West | 987654321 | fine |";
+  const shown = chat(t, `Before.\n\n${table}\n\nThe sky is blue.`);
+  const { passages, screen, terminal } = shown;
+  const places = [
+    ["West", "987654321"],
+    ["Orders", "North"],
+    ["is blue", "is blue"],
+  ].map(([from, to]) => select(shown, from, to));
+  assert.equal(places[0].text, "West\t987654321");
+  for (const columns of [24, 100]) {
+    terminal.columns = columns;
+    screen.renderNow(true);
+    const isRecord = shown.rows().some((row) => /Orders +14/.test(row));
+    assert.equal(isRecord, columns === 24);
+    for (const { source, text } of places) {
+      assert.ok(passages.show(source.anchor), `${text} at ${columns}`);
+      const again = screen.getActiveSelectionText().trim();
+      assert.ok(again.includes(text.split(/\s/).at(-1)), again);
+    }
+  }
 });
 
 test("a passage of an answer that is still written has its place when the answer is complete", (t) => {
@@ -330,7 +630,7 @@ test("identical ends after reflow cannot turn a gain into a loss", (t) => {
   assert.match(a.screen.getActiveSelectionText(), /\+10%/);
   a.terminal.columns = 19;
   a.screen.renderNow(true);
-  assert.equal(a.passages.take(), undefined);
+  assert.match(a.passages.take().text, /\+10%/);
   assert.equal(a.screen.hasActiveSelection(), false);
 });
 test("a table header which arrived as plain text cannot lead to a value", (t) => {
@@ -380,11 +680,147 @@ test("a cell with several lines is quoted whole, and words of one line are those
   assert.equal(select(shown, "seven").text, "seven");
 });
 
+test("what is only drawn is never copied, and what somebody wrote always is", async (t) => {
+  const fence = "`".repeat(3);
+  const [heading, code, table] = [
+    "# Title\n\nText.",
+    `${fence}txt\nabcdef\n  gh\n${fence}`,
+    "| A | B |\n|---|---|\n| one | two |",
+  ];
+  for (const frames of ["open", "boxed"]) {
+    for (const [source, row] of [
+      [heading, /═/],
+      [code, /txt/],
+      [table, /─/],
+    ])
+      await t.test(`${row}, ${frames}`, (t) => {
+        const shown = chat(t, source, { frames });
+        const at = shown.rows().findIndex((line) => row.test(line));
+        const { copied, quote } = shown.drag([0, at], [59, at]);
+        assert.deepEqual([copied, quote], [undefined, undefined]);
+        assert.equal(shown.passages.place, undefined, "and there is no bar for it");
+      });
+    for (const [source, from, columns, text] of [
+      [code, "cdef", 50, "cdef"],
+      [code, "abc", 50, "abcdef"],
+      [code, "bcd", 3, "bcd"],
+      ["> │ was drawn by hand", "│ │", 40, "│ was drawn by hand"],
+      ["> │ was drawn by hand", "│ was", 5, "│ was"],
+      ["> Said\n>\n> > and answered │ so", "│ │ and", 40, "and answered │ so"],
+      ["- > said in a list", "• │", 40, "• said in a list"],
+      ["> - One\n>   - Two", "│   ◦", 40, "  ◦ Two"],
+    ])
+      await t.test(`${from} of ${source}, ${frames}`, (t) => {
+        const shown = chat(t, source, { frames });
+        const [[x, y]] = cells(shown.rows(), from);
+        const { copied, quote } = shown.drag([x, y], [Math.min(59, x + columns - 1), y]);
+        assert.deepEqual([copied, quote.text], [text, text]);
+      });
+  }
+});
+
 test("the line drawn under a heading is no text", (t) => {
   assert.equal(
     select(chat(t, "# One\n\nText.\n\n## Two\n\nMore."), "One", "More.").text,
     "One\n\n Text.\n\n Two\n\n More.",
   );
+});
+
+/** The letters of a text, whatever the width of the chat did to its blanks. */
+const letters = (text) => text.replace(/\s+/g, "");
+
+test("a passage of code, a quotation or a table leads back at any width, and is found without being selected", async (t) => {
+  const fence = "`".repeat(3);
+  const code = `Do:\n\n${fence}python\n  if ok:\n      print(1)\n  else:\n      print(2)\n${fence}\n\nDone.`;
+  const table = `| Name | Note | Rate |\n|---|---|---:|\n| Pi | ${LONG} | 42 |\n| Rex | short | 7 |`;
+  for (const frames of ["open", "boxed"])
+    for (const [name, source, from, to] of [
+      ["code", code, "if ok", "print(2)"],
+      ["words behind code", code, "Done.", "Done."],
+      ["a heading", "# The title\n\nText.\n\n## The next\n\nMore.", "title", "next"],
+      ["a quotation", `> ${LONG}\n>\n> > And its answer.`, "nine", "its"],
+      ["a cell", table, "thirteen", "thirteen"],
+      ["the end of a cell", table, "sixteen.", "sixteen."],
+      ["words behind a long cell", table, "42", "42"],
+      ["rows", table, "Pi", "short"],
+    ])
+      await t.test(`${name}, ${frames}`, (t) => {
+        const shown = chat(t, source, { frames, columns: 200 });
+        const { passages, screen, terminal } = shown;
+        const { source: known, text } = select(shown, from, to);
+        for (const columns of [70, 38, 120, 200]) {
+          terminal.columns = columns;
+          screen.renderNow(true);
+          screen.resetTextSelection();
+          const place = passages.find(known.anchor);
+          assert.ok(place, `${columns} columns`);
+          assert.equal(screen.hasActiveSelection(), false);
+          assert.ok(passages.show(known.anchor), `${columns} columns`);
+          assert.equal(letters(screen.getActiveSelectionText()), letters(text), `${columns} columns`);
+          const { start, end } = screen.getSelectionBounds();
+          assert.deepEqual([start.row, end.row], [place.from.row, place.to.row]);
+        }
+      });
+});
+
+test("words of a cell that is broken into lines are found, although a terminal can only select more", (t) => {
+  const table = `| Name | Note |\n|---|---|\n| Pi | ${LONG} |\n| Rex | short |`;
+  const shown = chat(t, table, { columns: 200 });
+  const { passages, screen, terminal } = shown;
+  const { source, text } = select(shown, "three", "fourteen");
+  terminal.columns = 40;
+  screen.renderNow(true);
+  const { spans } = passages.find(source.anchor);
+  const rows = shown.rows();
+  const drawn = spans.map(({ row, from, to }) => tui.sliceByColumn(rows[row], from, to - from));
+  assert.ok(spans.length > 2, "it takes several lines");
+  assert.equal(letters(drawn.join("")), letters(text), "and none of the other cells");
+  assert.ok(passages.show(source.anchor));
+  assert.ok(letters(screen.getActiveSelectionText()).includes(letters(text)));
+});
+
+for (const seed of [1, 2, 3, 4])
+  test("wherever a passage begins and ends, it is found at every other width, in answer " + seed, (t) => {
+    let state = seed * 5;
+    const below = (limit) => Math.floor(((state = (state * 16807) % 2147483647) / 2147483647) * limit);
+    const shown = chat(t, answers(seed)(1500), { frames: seed % 2 ? "open" : "boxed", columns: 110 });
+    const { drag, passages, rows, screen, terminal } = shown;
+    const visible = Math.min(rows().length, terminal.rows);
+    const quotes = Array.from({ length: 80 }, () =>
+      drag([below(110), below(visible)], [below(110), below(visible)]),
+    ).flatMap(({ quote }) => (quote?.source.anchor ? [quote] : []));
+    assert.ok(quotes.length > 50, String(quotes.length));
+    for (const columns of [110, 64, 44]) {
+      terminal.columns = columns;
+      screen.renderNow(true);
+      for (const { source, text } of quotes) {
+        assert.ok(passages.find(source.anchor), `${columns} columns: ${text}`);
+        assert.ok(passages.show(source.anchor));
+        const again = letters(screen.getActiveSelectionText());
+        assert.ok(again.includes(letters(text)) || text.length > 5000, `${columns} columns: ${text}\n---\n${again}`);
+      }
+    }
+  });
+
+test("an anchor that is none leads nowhere, and its passage is as new as one can be", (t) => {
+  const { passages } = chat(t, "It is blue.");
+  for (const anchor of [
+    "",
+    "{",
+    "null",
+    "[]",
+    "[[1,2],[3,4]]",
+    '{"part":"pageIndex","first":1}',
+    "[[1,0,0,0],[1,0,0,4]]",
+  ]) {
+    assert.equal(passages.find(anchor), undefined, anchor);
+    assert.equal(passages.show(anchor), false, anchor);
+  }
+  for (const anchor of [undefined, "{", '{"sheet":0}', "[[1],2]"])
+    assert.equal(
+      saidIn({ text: "x", source: { kind: "answer", title: "your answer", anchor } }),
+      Number.POSITIVE_INFINITY,
+    );
 });
 
 test("a passage without spaces leads back however the chat breaks it", (t) => {

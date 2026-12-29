@@ -1,10 +1,18 @@
 import { watch, type FSWatcher } from "node:fs";
 import { orUndefined } from "../async.ts";
 import { FILES } from "../protocol.mjs";
+import type { Inspection } from "../terminal/terminal.ts";
 import type { RunningTask } from "./running.ts";
+
+interface Following {
+  readonly expiresAt?: number | undefined;
+  /** Writes its record again. */
+  restore(): Promise<unknown>;
+}
 
 interface Followed {
   readonly task: RunningTask;
+  readonly restore: Following["restore"];
   files?: FSWatcher | undefined;
   timeout?: NodeJS.Timeout;
 }
@@ -15,7 +23,7 @@ interface SupervisorOptions {
   ended(task: RunningTask): Promise<unknown>;
   lost(taskId: string): void;
   /** Its runner is not there: records the end when its terminal is gone too. */
-  examine(task: RunningTask): Promise<unknown>;
+  examine(task: RunningTask, inspection: Inspection): Promise<unknown>;
 }
 
 /** Follows the tasks this process runs until they end. It looks at them once a second while there are any. */
@@ -42,11 +50,11 @@ export class Supervisor {
     return this.#followed.get(taskId)?.task;
   }
 
-  add(task: RunningTask, expiresAt?: number): void {
+  add(task: RunningTask, { expiresAt, restore }: Following): void {
     // Its start can outlast the session it was made in.
     if (this.#disposed) return;
     const { taskId } = task.record;
-    const followed: Followed = { task };
+    const followed: Followed = { task, restore };
     this.#followed.set(taskId, followed);
     if (expiresAt !== undefined) {
       const expire = (): void => void orUndefined(this.#options.expired(taskId));
@@ -79,20 +87,23 @@ export class Supervisor {
     if (this.#checking) return;
     this.#checking = true;
     try {
-      for (const taskId of this.taskIds) await this.#checkTask(taskId);
+      const inspection: Inspection = new Map();
+      for (const taskId of this.taskIds) await this.#checkTask(taskId, inspection);
     } finally {
       this.#checking = false;
     }
   }
 
-  async #checkTask(taskId: string): Promise<void> {
+  async #checkTask(taskId: string, inspection: Inspection): Promise<void> {
     const followed = this.#followed.get(taskId);
     if (!followed) return;
     const { task } = followed;
     if (!task.record.ended) {
       this.#watch(followed);
+      // A `git clean -fdx` takes the records of running commands along, and nobody could read or stop those any more.
+      if (task.runnerSeen && !task.record.exists) await orUndefined(followed.restore());
       if (task.runnerSeen) return;
-      await orUndefined(this.#options.examine(task));
+      await orUndefined(this.#options.examine(task, inspection));
     }
     if (task.record.ended) await this.#end(task);
     else if (!task.record.exists && this.release(taskId)) this.#options.lost(taskId);

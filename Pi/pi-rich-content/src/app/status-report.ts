@@ -32,6 +32,8 @@ interface StatusSnapshot {
   /** What the terminal can do, whatever the user's preferences are. */
   readonly terminal: TerminalReport;
   readonly viewer: string;
+  /** What a restart of Rex means for the viewer; undefined elsewhere. */
+  readonly restart?: { readonly trusted: boolean; readonly says: string } | undefined;
   readonly renderer: (Renderer["status"] & { readonly inputReady: boolean }) | undefined;
   readonly attachments: { images: number; files: number; bytes: number; problem?: string | undefined };
   readonly settings: {
@@ -54,13 +56,14 @@ interface StatusSnapshot {
 
 export function statusOf(
   session: RichSession,
-  { mode, install, pi }: Pick<StatusSnapshot, "mode" | "install" | "pi">,
+  { mode, install, pi, restart }: Pick<StatusSnapshot, "mode" | "install" | "pi" | "restart">,
 ): StatusReport {
   const { settings, surface, enabled, agentDir } = session.scope;
   const { renderer, problem } = session;
   const viewer = session.viewerPlace ?? placeFor(session.scope);
   return reportOf({
     viewer: `${viewer.place} · ${viewer.reason}`,
+    restart,
     pi,
     mode,
     enabled,
@@ -134,6 +137,13 @@ function rendererRow({ enabled, renderer }: StatusSnapshot): Row {
   return enabled
     ? { label: "Renderer", value: `On · ${IDENTITY.product}`, tone: "success" }
     : { label: "Renderer", value: "Off · native Pi" };
+}
+
+function restartRow({ restart }: StatusSnapshot): Row[] {
+  if (!restart) return [];
+  const { says, trusted } = restart;
+  const value = trusted ? says : `${says} · ${command("setup rex")}`;
+  return [{ label: "Restart", value, tone: trusted ? "success" : "text" }];
 }
 
 const PROTOCOLS = { kitty: "Kitty", iterm2: "iTerm2" } as const;
@@ -269,6 +279,7 @@ export function reportOf(state: StatusSnapshot): StatusReport {
           { label: "Protocol", value: terminal.protocol ? PROTOCOLS[terminal.protocol] : "None detected" },
           { label: "Capability", value: CAPABILITIES[terminal.path] },
           { label: "Viewer", value: state.viewer },
+          ...restartRow(state),
         ],
       },
       {

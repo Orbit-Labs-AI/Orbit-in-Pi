@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { setEnv } from "../../../../scripts/pi/testkit/files.mjs";
+import { setEnv, tempDir } from "../../../../scripts/pi/testkit/files.mjs";
 import { FakeRex } from "../../../../scripts/pi/testkit/rex.mjs";
+import { Screen } from "../../../../scripts/pi/testkit/screen.mjs";
+import { Terminal } from "../../../../scripts/pi/testkit/terminal.mjs";
+import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { OverlayWindow } from "../../src/dashboard/overlay-window.ts";
 import { RexClient } from "../../src/kit/rex/client.ts";
 import { SideStrip } from "../../src/kit/rex/strip.ts";
 import { paleWords } from "../support/contrast.mjs";
+import { openEngine } from "../support/engine.mjs";
 import { agentFolder } from "../support/extension.mjs";
 import { metricsSession, plain, reply } from "../support/session.mjs";
 
@@ -49,6 +54,56 @@ test("in Rex the dashboard opens beside Pi, where and as wide as the settings sa
   assert.equal(rex.picture, "pi / pi-metrics", "for this session");
   await s.emit("session_shutdown");
   assert.equal(rex.picture, "pi", "the pane ends with the session");
+});
+
+/** Rex restarted under an open dashboard and left a shell; Pi's next session with the same Rex. */
+async function afterRestart(t) {
+  const rex = new FakeRex();
+  const s = await started(t, { rex });
+  await s.command("pane left");
+  const [old] = rex.panes;
+  const answer = rex.answer;
+  rex.answer = () => {
+    throw new Error("Rex stopped");
+  };
+  await s.emit("session_shutdown");
+  delete globalThis[Symbol.for("orbit.rex.side-strip.v1")];
+  rex.answer = answer;
+  const terminal = Terminal.start(t, { command: ["/bin/sh"], cwd: tempDir(t), env: process.env });
+  const pid = Number(terminal.tmux("display-message", "-p", "#{pane_pid}"));
+  rex.restart({ [old]: { foreground: { name: "sh", pid }, ancestors: [] } });
+  return { rex, old, next: await metricsSession(t, { pi: { exec: rex.exec() } }) };
+}
+
+test("the dashboard returns in place after Rex restarts and a second open reuses it", async (t) => {
+  const { rex, old, next } = await afterRestart(t);
+  await next.emit("session_start");
+  await until(() => rex.panes.length === 1 && rex.panes[0] !== old, "the dashboard to replace its shell");
+  assert.equal(rex.picture, "pi-metrics | pi");
+  assert.equal(rex.state.focused, FakeRex.PI);
+  const [again] = rex.panes;
+  await next.command("pane");
+  assert.deepEqual(rex.panes, [again]);
+  await next.command("pane close");
+  assert.equal(rex.picture, "pi");
+});
+
+test("a dashboard that cannot return leaves no empty shell and says why, unless its session is over", async (t) => {
+  for (const isOver of [false, true]) {
+    const { rex, next } = await afterRestart(t);
+    const answer = rex.answer.bind(rex);
+    rex.answer = (args) => {
+      if (!args.includes("session.new_split")) return answer(args);
+      if (isOver) next.expire();
+      throw new Error("no room");
+    };
+    await next.emit("session_start");
+    await until(() => rex.picture === "pi", "no empty shell");
+    // An error that nobody catches would end Pi, and this test with it.
+    await new Promise(setImmediate);
+    const told = next.notices.filter(({ message }) => message.includes("no room"));
+    assert.deepEqual([told.length, told[0]?.level], isOver ? [0, undefined] : [1, "warning"]);
+  }
 });
 
 test("it joins the panes other packages opened beside Pi, and its width is that of all of them", async (t) => {
@@ -105,11 +160,11 @@ test("without Rex it opens over Pi, takes keys as Pi's interface sends them, and
   send("4");
   assert.match(tab(s), /A visible answer\./);
   send("\x1b[63u");
-  assert.match(tab(s), /zoom into its calls/);
+  assert.match(tab(s), /zoom into the calls/);
   send("\x1b[27u");
   assert.match(tab(s), /A visible answer\./, "Escape closed the help alone");
   send("/", "\x1b[118u", "\x1b[105u", "\x1b[105;1:3u", "\x1b[115u", "\x1b[13u");
-  assert.match(tab(s), /\/vis\s[^]*A visible answer\./, "typed, where letting go of a key is no key");
+  assert.match(tab(s), /\/\s*vis\s[^]*A visible answer\./, "typed, where letting go of a key is no key");
   send("m");
   assert.ok(s.screen.overlay, "a plain m is a key of the dashboard");
   send("\x1b[98;6u");
@@ -134,7 +189,8 @@ test("the overlay follows the session, takes clicks and the wheel, and closes wi
   assert.match(plain(drawn), /now ≈[\d.]+ tok\/s/);
   const column = plain(drawn[1]).indexOf("5 Trajectory");
   const point = (fields) => overlay.handleMouse({ x: column + 2, y: 1, ...fields });
-  assert.deepEqual(point({ type: "press", button: "left" }), { handled: true, render: true });
+  assert.deepEqual(point({ type: "press", button: "left" }), { handled: true, render: false });
+  assert.deepEqual(point({ type: "click", button: "left" }), { handled: true, render: true });
   assert.match(tab(s), /No step yet/);
   assert.deepEqual(point({ type: "wheel", wheelDelta: 1, y: 9 }), { handled: true, render: true });
   assert.equal(point({ type: "press", button: "right" }), undefined);
@@ -144,6 +200,44 @@ test("the overlay follows the session, takes clicks and the wheel, and closes wi
   await s.command("pane");
   await s.emit("session_shutdown");
   assert.equal(s.screen.overlay, undefined);
+});
+
+test("a closed overlay listens to nothing any more, whoever closed it", async (t) => {
+  const { feed } = openEngine(t);
+  for (const close of [
+    (screen) => screen.press("q"),
+    (_screen, window) => window.close(),
+    (screen) => screen.replaceSession(),
+  ]) {
+    const screen = new Screen(t);
+    let listeners = 0;
+    const source = {
+      getSnapshot: () => feed.getSnapshot(),
+      answer: () => null,
+      subscribe: () => (listeners++, () => void listeners--),
+    };
+    const window = new OverlayWindow({ ui: screen.ui }, { source, pi: { appearance: "dark" }, closeKey: "alt+d" });
+    await screen.settled();
+    assert.deepEqual([listeners, window.closed], [1, false]);
+    close(screen, window);
+    await screen.settled();
+    assert.deepEqual([listeners, window.closed], [0, true], String(close));
+  }
+});
+
+test("on a phone Pi keeps the dashboard's controls visible when the terminal turns", async (t) => {
+  const s = await started(t);
+  const screen = new Screen(t, { columns: 32, rows: 10 });
+  s.ctx.ui.custom = screen.ui.custom;
+  await s.command("pane");
+  assert.match(screen.text, /Overview/);
+  screen.press("6");
+  assert.match(screen.text, /Codemode/);
+  assert.match(screen.text, /q close/);
+  screen.resize(100, 15);
+  assert.match(screen.text, /No script yet/);
+  screen.clickOn("close");
+  assert.doesNotMatch(screen.text, /Codemode/);
 });
 
 test("only a terminal with a user gets a dashboard, and a wrong word is told how it is meant", async (t) => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { tokenScale, tokensOf } from "../../src/dashboard-view/parts.ts";
 import { openEngine, text } from "../support/engine.mjs";
 
 const RULES =
@@ -17,7 +18,7 @@ const TOOLS = [
 ];
 const injected = (customType, content) => ({ role: "custom", customType, content, timestamp: 9 });
 
-const byKey = ({ context }) => Object.fromEntries(context.categories.map((category) => [category.key, category]));
+const byKey = ({ contents }) => Object.fromEntries(contents.categories.map((category) => [category.key, category]));
 const names = (category) => category.items.map(({ name }) => name);
 
 test("a request is broken down into what Pi, extensions, the user and the model put into it", (t) => {
@@ -32,6 +33,7 @@ test("a request is broken down into what Pi, extensions, the user and the model 
   const sections = {
     preamble: "You are Pi.",
     rules: "Be exact.",
+    model: "Selected model.",
     project_context: RULES,
     skills: SKILLS,
     codemode: "Namespaces: mcp__github",
@@ -45,7 +47,7 @@ test("a request is broken down into what Pi, extensions, the user and the model 
   ];
   s.request(messages);
   const parts = byKey(s.view);
-  assert.deepEqual(names(parts.system_prompt), ["System: preamble", "System: rules"]);
+  assert.deepEqual(names(parts.system_prompt), ["System: preamble", "System: rules", "System: model"]);
   assert.deepEqual(names(parts.rules_context), ["/global/AGENTS.md", "/project/AGENTS.md"]);
   assert.deepEqual(names(parts.skills), ["rex", "git"]);
   assert.deepEqual(
@@ -63,7 +65,7 @@ test("a request is broken down into what Pi, extensions, the user and the model 
     [false, false, true],
   );
   assert.deepEqual(
-    s.view.context.deferred.map(({ key, items }) => [key, names({ items })]),
+    s.view.contents.deferred.map(({ key, items }) => [key, names({ items })]),
     [
       ["inactive_tools", ["sleeper"]],
       ["deferred_skills", ["rex"]],
@@ -126,18 +128,20 @@ test("the parts add up to what the provider counted, and the cached prefix is ma
   const first = { role: "user", content: "u".repeat(4000), timestamp: 1 };
   s.user(first.content);
   s.request([system, first]);
-  assert.deepEqual([s.view.context.cacheBoundaryTokens, byKey(s.view).user_messages.cacheStatus], [null, "fresh"]);
+  assert.deepEqual([s.view.context.cacheBoundaryTokens, s.view.context.isEstimated], [null, true]);
   s.reply("a".repeat(4000), { input: 1000, output: 500, cacheRead: 2500 });
   const answer = { role: "assistant", content: text("a".repeat(4000)), timestamp: 2 };
   const second = { role: "user", content: "and now?", timestamp: 3 };
   s.user(second.content);
   s.request([system, first, answer, second]);
-  const { context } = s.view;
-  const sum = context.categories.reduce((total, { tokens }) => total + tokens, 0);
+  const view = s.view;
+  const { context } = view;
+  const scale = tokenScale(view);
+  const sum = view.contents.categories.reduce((total, { rawChars }) => total + tokensOf(rawChars, scale), 0);
   assert.ok(Math.abs(sum - context.usedTokens) <= 2, `${sum} of ${context.usedTokens}`);
-  assert.deepEqual([context.calibrated, context.cacheBoundaryTokens], [true, 2500]);
-  const { items, cacheStatus } = byKey(s.view).user_messages;
-  assert.deepEqual([...items.map((item) => item.cacheStatus), cacheStatus], ["cached", "fresh", "mixed"]);
+  assert.deepEqual([context.isEstimated, context.cacheBoundaryTokens], [false, 2500]);
+  const { items, shared } = byKey(s.view).user_messages;
+  assert.deepEqual([...items.map((item) => item.isShared), shared], [true, false, 1]);
 });
 
 test("what a context hook adds is told from the messages the session has by its text", (t) => {
@@ -261,8 +265,8 @@ test("while a reply streams, its provider's count is shown, with the room below 
   });
   assert.equal(s.engine.observeContext(20_000, 160_000), true);
   assert.equal(s.engine.observeContext(20_000, 160_000), false, "nothing new");
-  const { usedTokens, percent, compactionLimit, toCompactionTokens } = s.view.context;
-  assert.deepEqual([usedTokens, percent, compactionLimit, toCompactionTokens], [20_000, 12.5, 96_000, 76_000]);
+  const { usedTokens, percent, isEstimated, toCompactionTokens } = s.view.context;
+  assert.deepEqual([usedTokens, percent, isEstimated, toCompactionTokens], [20_000, 12.5, false, 76_000]);
   s.engine.refreshContext(s.ctx);
   assert.notEqual(s.view.context.usedTokens, 20_000);
 });

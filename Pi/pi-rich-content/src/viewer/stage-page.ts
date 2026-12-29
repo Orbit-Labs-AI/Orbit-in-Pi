@@ -20,6 +20,7 @@ import { KittySlot } from "../terminal/kitty-slot.ts";
 import { markCell } from "../terminal/kitty.ts";
 import type { Area } from "./camera.ts";
 import { cellPixels, pageScale } from "./cells.ts";
+import type { DrawingScreen } from "./display.ts";
 import { followFile } from "./follow-file.ts";
 import { PagePointer } from "./page-pointer.ts";
 import { messageRows, type Stage, type StageButton, type StageHost, type StageQuestion } from "./stage.ts";
@@ -38,7 +39,7 @@ const MAX_PIXELS = 6_000_000;
 const ZOOMS = [0.5, 0.67, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 2] as const;
 /** A terminal knows the cells of a page by numbers, and there are only so many. */
 const MAX_CELLS = 297;
-/** Who says yes with a key has had this long to read which address the page wants to open. */
+/** Who says yes has had this long to read which address the page wants to open: a second click comes sooner. */
 const READING_MS = 1000;
 
 const KEYS = { isKeyRelease, isKeyRepeat, parseKey, decodeKittyPrintable };
@@ -89,7 +90,8 @@ export class PageStage implements Stage {
   readonly takesKeys = true;
   readonly #host: StageHost;
   readonly #options: PageStageOptions;
-  readonly #slot: KittySlot;
+  #slot: KittySlot;
+  #terminal: PageStageOptions["terminal"];
   readonly #pointer: PagePointer;
   #zoom = 1;
   #fit: Fit | undefined;
@@ -118,12 +120,39 @@ export class PageStage implements Stage {
     this.#options = options;
     // A click can start Chrome before the terminal gives the stage its first layout.
     void options.pages.warm();
+    this.#terminal = options.terminal;
     this.#slot = new KittySlot(options.terminal, () => host.changed(), options.feedback);
     this.#pointer = new PagePointer(host);
   }
 
+  get selecting(): boolean {
+    return this.#page?.replies.selecting === true;
+  }
+
+  select(): void {
+    this.#opening = true;
+    const next = Promise.all([this.#answering, this.#pointer.released, this.#ready])
+      .then(async () => {
+        if (this.#disposed) return;
+        if (!this.#page || this.#page.closed) return this.#host.notice("This page isn't open.");
+        await this.#page.replies.select();
+        this.#host.changed();
+      })
+      .catch(() => {
+        if (!this.#disposed) this.#host.notice("Could not switch block selection.");
+      })
+      .finally(() => {
+        if (this.#answering === next) this.#opening = false;
+      });
+    this.#answering = next;
+  }
+
   get inUse(): boolean {
     return this.#page?.inUse === true;
+  }
+
+  get released(): Promise<unknown> {
+    return this.#pointer.released;
   }
 
   get editing(): boolean {
@@ -132,9 +161,13 @@ export class PageStage implements Stage {
 
   /** A document has its zoom in its own toolbar. */
   get buttons(): readonly StageButton[] {
-    const reload = { label: "Reload", run: () => this.reload() };
+    const reload = { label: "Reload", key: "ctrl+r", run: () => this.reload() };
     if (this.#page?.reader) return [reload];
-    return [{ label: "−", run: () => this.zoom(-1) }, { label: "+", run: () => this.zoom(1) }, reload];
+    return [
+      { label: "−", name: "Smaller", key: "ctrl+-", run: () => this.zoom(-1) },
+      { label: "+", name: "Larger", key: "ctrl+=", run: () => this.zoom(1) },
+      reload,
+    ];
   }
 
   render(area: Area): readonly string[] {
@@ -169,18 +202,23 @@ export class PageStage implements Stage {
   }
 
   hint(): string {
-    return this.question === undefined ? "" : "Enter yes · Esc no";
+    return "";
   }
 
   get question(): StageQuestion | undefined {
     const page = this.#page;
     const text = page?.question;
     if (!page || text === undefined) return undefined;
-    return { text, answer: (accept) => void page.answer(accept).catch(() => undefined) };
+    const answer = (accept: boolean): void => {
+      const { leaving } = page;
+      if (accept && leaving !== undefined && performance.now() - leaving < READING_MS) return;
+      void page.answer(accept).catch(() => undefined);
+    };
+    return { title: "The page asks", text, yes: "yes", wary: page.leaving !== undefined, answer };
   }
 
   get holdsEscape(): boolean {
-    return this.#opening || !!this.#documentKey || this.#page?.holdsEscape === true;
+    return this.selecting || this.#opening || !!this.#documentKey || this.#page?.holdsEscape === true;
   }
 
   reload(): void {
@@ -210,12 +248,12 @@ export class PageStage implements Stage {
   }
 
   key(data: string): boolean {
-    const { question } = this;
-    if (question) return this.#answerWith(data, question);
     const { keys } = this.#options;
     // SAFETY: the setting accepts only modifiers with one key, which is what a KeyId is.
     const answer = (["reply", "aside"] as const).find((what) => keys[what] && matchesKey(data, keys[what] as KeyId));
     if (answer) {
+      // Held down or let go, the same keys ask for nothing more.
+      if (isKeyRelease(data) || isKeyRepeat(data)) return true;
       const page = this.#page;
       this.#opening = true;
       // On a busy computer the key can be there before the page has heard that the button was let go.
@@ -230,7 +268,7 @@ export class PageStage implements Stage {
     }
     const own = OWN_KEYS.find((command) => command.keys.some((key) => matchesKey(data, key)));
     if (own) {
-      own.run(this);
+      if (!isKeyRelease(data)) own.run(this);
       return true;
     }
     const typed = this.#whole(data);
@@ -271,9 +309,15 @@ export class PageStage implements Stage {
     return QUIET;
   }
 
-  suspend(): void {
+  attach(screen: DrawingScreen | undefined): void {
+    this.#slot.dispose();
+    this.#cells = this.#fit = undefined;
+    if (screen) {
+      this.#terminal = screen.terminal;
+      this.#slot = new KittySlot(screen.terminal, () => this.#host.changed(), screen);
+      return;
+    }
     this.#placed();
-    this.#fit = undefined;
     this.#unwatch?.();
     this.#unwatch = undefined;
     void this.#page?.hide().catch(() => undefined);
@@ -282,9 +326,8 @@ export class PageStage implements Stage {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.suspend();
+    this.attach(undefined);
     this.#options.pages.use(this.#options.path, false);
-    this.#slot.dispose();
     this.#page = undefined;
   }
 
@@ -307,17 +350,6 @@ export class PageStage implements Stage {
     return rows.with(row, markCell(line, column, CURSOR_MARKER));
   }
 
-  #answerWith(data: string, { answer }: StageQuestion): true {
-    // The Enter that pressed the page's button is still held down, or let go, when the question is there.
-    if (isKeyRelease(data) || isKeyRepeat(data)) return true;
-    const leaving = this.#page?.leaving;
-    if (matchesKey(data, "enter") || data === "y") {
-      if (leaving === undefined || performance.now() - leaving > READING_MS) answer(true);
-      // Whoever types on has not seen that they are asked.
-    } else if (matchesKey(data, "escape") || data === "n" || leaving !== undefined) answer(false);
-    return true;
-  }
-
   /** Text once all of a character is there; undefined for its first half. */
   #whole(data: string): string | undefined {
     const typed = this.#half && /^[\udc00-\udfff]$/.test(data) ? this.#half + data : data;
@@ -337,7 +369,13 @@ export class PageStage implements Stage {
       const sent = ready
         .then(() => {
           if (this.#page !== page) return;
-          if (previous && value.kind === "key" && value.event === "down" && !page.holdsEscape)
+          if (
+            previous &&
+            value.kind === "key" &&
+            value.event === "down" &&
+            !page.holdsEscape &&
+            !page.replies.selecting
+          )
             return this.#host.leave();
           return page.controls.input(value);
         })
@@ -359,7 +397,7 @@ export class PageStage implements Stage {
     }
     send(input);
     // Terminals without the Kitty keyboard protocol never report that a key was let go.
-    if (input.event === "down" && !this.#options.terminal.kittyProtocolActive) send({ ...input, event: "up" });
+    if (input.event === "down" && !this.#terminal.kittyProtocolActive) send({ ...input, event: "up" });
     return true;
   }
 
@@ -367,6 +405,7 @@ export class PageStage implements Stage {
   async #copyOrLeave(page: FilePage): Promise<void> {
     const text = await page.controls.selection().catch(() => "");
     if (text) this.#host.copy(text);
+    else if (this.selecting) this.#host.notice("Choose a block first");
     else this.#host.leave();
   }
 

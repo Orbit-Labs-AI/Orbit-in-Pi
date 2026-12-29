@@ -1,5 +1,6 @@
 import { isRecord } from "../json.ts";
 
+export type PaneRole = "viewer" | "task";
 type Direction = "horizontal" | "vertical";
 
 interface Split {
@@ -17,7 +18,7 @@ interface LayoutNode {
 }
 
 export interface SessionView {
-  windows: { layers: { layout?: LayoutNode | null }[]; focused_block_id?: string }[];
+  windows: { layers: { layout?: LayoutNode | null }[]; focused_block_id?: string; zoomed_block_id?: string }[];
 }
 
 /** A pane beside Pi: on which side, and its share of the space of both, from 0 to 1. */
@@ -103,6 +104,12 @@ function layoutHolding(view: SessionView, block: string): LayoutNode | undefined
   return layoutsOf(view).find((layout) => leaves(layout).includes(block));
 }
 
+/** The user may have moved some of the panes to another tab. */
+export function panesBeside(view: SessionView, block: string, panes: readonly string[]): string[] {
+  const near = new Set(leaves(layoutHolding(view, block)));
+  return panes.filter((pane) => near.has(pane));
+}
+
 function splitsOf(node: LayoutNode, direction: Direction): Split[] {
   const { split } = node;
   if (!split) return [];
@@ -157,24 +164,41 @@ export function isWide({ columns = 0, rows = 0 }: PaneSize): boolean {
   return columns >= Math.max(SIDE_BY_SIDE_COLUMNS, 2 * rows);
 }
 
+/** A page above or below a task gets two rows to the task's one. Panes side by side still get equal columns. */
+function weights(strip: Strip, roles: ReadonlyMap<string, PaneRole>, joining?: PaneRole) {
+  const stacked = strip.direction === "vertical";
+  const withTask = joining === "task" || leaves(strip.node).some((id) => roles.get(id) === "task");
+  const weight = (role?: PaneRole) => (stacked && withTask && role === "viewer" ? 2 : 1);
+  const sum = (ids: string[]) => ids.reduce((n, id) => n + weight(roles.get(id)), 0);
+  return { sum, extra: weight(joining) };
+}
+
 /** Where a pane joins the open ones; undefined when none is open. */
-export function besidePanes(view: SessionView, panes: readonly string[]): Placement | undefined {
+export function besidePanes(
+  view: SessionView,
+  panes: readonly string[],
+  roles: ReadonlyMap<string, PaneRole>,
+  joining?: PaneRole,
+): Placement | undefined {
   const newest = panes.at(-1);
   if (!newest) return undefined;
   const strip = findStrip(view, panes);
   if (!strip) return { anchor: newest, direction: "vertical", side: "after", ratio: 0.5 };
-  const size = leaves(strip.node).length;
+  const { sum, extra } = weights(strip, roles, joining);
+  const size = sum(leaves(strip.node));
   const anchor = strip.node.split?.split_id ?? newest;
-  return { anchor, direction: strip.direction, side: "after", ratio: size / (size + 1) };
+  return { anchor, direction: strip.direction, side: "after", ratio: size / (size + extra) };
 }
 
-export function equalize(view: SessionView, panes: readonly string[]): Resize[] {
+export function balance(view: SessionView, panes: readonly string[], roles: ReadonlyMap<string, PaneRole>): Resize[] {
   const strip = findStrip(view, panes);
   if (!strip) return [];
+  const { sum } = weights(strip, roles);
   return splitsOf(strip.node, strip.direction).flatMap((split) => {
     const before = leaves(split.before);
     const after = leaves(split.after);
-    const ratio = before.length / (before.length + after.length);
+    const size = sum(before);
+    const ratio = size / (size + sum(after));
     const [last, first] = [before.at(-1), after.at(0)];
     if (!last || !first || Math.abs(split.ratio - ratio) < RATIO_TOLERANCE) return [];
     return [{ before_block_id: last, after_block_id: first, direction: split.direction, ratio }];

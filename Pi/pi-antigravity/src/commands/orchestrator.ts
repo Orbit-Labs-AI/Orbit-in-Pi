@@ -4,6 +4,7 @@ import { UsageError } from "../kit/command/hub.ts";
 import { modelOn } from "../models/choice.ts";
 import { orchestratorChoices } from "../models/orchestrator.ts";
 import type { CommandCall } from "./call.ts";
+import { report, section, type Row } from "./report.ts";
 
 const ROLES: readonly Role[] = ["planner", "executor"];
 
@@ -12,30 +13,28 @@ const labelOf = ({ model, effort }: RoleModel): string => (effort ? `${model} ($
 export async function orchestrator(call: CommandCall): Promise<void> {
   const [action = "status", model = "", effort = ""] = call.words.map((word) => word.toLowerCase());
   const role = ROLES.find((name) => name === action);
-  if (action === "status") showStatus(call);
+  if (action === "status") await showStatus(call);
   else if (role) setRole(call, role, model, effort);
   else await usePreset(call, action);
 }
 
-function showStatus(call: CommandCall): void {
+async function showStatus(call: CommandCall): Promise<void> {
   const { account, runtime, ctx } = call;
   const { models, presets } = orchestratorChoices(runtime.catalog.entries);
   const own = new AgyOwnSettings(account.appDataDir);
-  const roles = ROLES.map((role) => {
-    const chosen = own.role(role);
-    return `  ${`${role}:`.padEnd(16)} ${chosen ? labelOf(chosen) : "(AGY preset default)"}`;
-  });
-  call.say(
-    [
-      "AGY Orchestrator Configuration:",
-      `  active Pi model: ${ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "(none)"}`,
-      ...roles,
-      `  presets:         /agy orchestrator [${[...presets.keys()].join(" | ")}]`,
-      ...ROLES.map(
-        (role) => `  ${`${role}s:`.padEnd(16)} /agy orchestrator ${role} <${models[role].join("|")}> [effort]`,
-      ),
-    ].join("\n"),
-  );
+  await report(call, "AGY Orchestrator", [
+    section("Now", [
+      ["model in Pi", ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "none"],
+      ...ROLES.map((role): Row => {
+        const chosen = own.role(role);
+        return [role, chosen ? labelOf(chosen) : "as AGY's preset has it"];
+      }),
+    ]),
+    section("Change it", [
+      ["/agy orchestrator <preset>", [...presets.keys()].join(", ")],
+      ...ROLES.map((role): Row => [`/agy orchestrator ${role} <model> [effort]`, models[role].join(", ")]),
+    ]),
+  ]);
 }
 
 function setRole(call: CommandCall, role: Role, model: string, effort: string): void {

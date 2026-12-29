@@ -14,6 +14,7 @@ export { markCell, imageIdAt } from "./kitty-wire.ts";
 export type SequenceSink = (text: string) => void;
 
 interface KittyTransportOptions {
+  /** Asked when something is about to be sent. Whoever lays pictures out has to know it already. */
   enabled(): boolean;
   write?: SequenceSink;
   // Only a fullscreen TUI knows which rows remain visible. A native scrollback cannot ask for images again.
@@ -123,6 +124,7 @@ export class KittyTransport {
       pixels: () => this.sentPixels,
       cleared: () => {
         for (const placement of this.placements.values()) this.unsend(placement);
+        if (this.renewing) this.schedule();
       },
     });
     this.write = binding.write;
@@ -150,7 +152,7 @@ export class KittyTransport {
 
   placed(id: number): { columns: number; rows: number } | undefined {
     const known = this.placements.get(id);
-    if (!known || this.disposed || !this.options.enabled()) return undefined;
+    if (!known) return undefined;
     this.ask(id, known);
     return { columns: known.columns, rows: known.rows };
   }
@@ -161,13 +163,7 @@ export class KittyTransport {
 
   // Upload on the write or the next microtask, never during render: Pi can erase the screen before the frame.
   transmit(id: number, data: string | DeflatedPixels, columns: number, rows: number): boolean {
-    if (
-      this.disposed ||
-      !this.options.enabled() ||
-      !validId(id) ||
-      this.past.has(id) ||
-      !KittyTransport.supportedDimension(columns, rows)
-    )
+    if (this.disposed || !validId(id) || this.past.has(id) || !KittyTransport.supportedDimension(columns, rows))
       return false;
     const known = this.placements.get(id);
     if (known) {
@@ -189,9 +185,8 @@ export class KittyTransport {
 
   private ask(id: number, placement: Placement): void {
     placement.asked = true;
-    if (placement.sent) return;
-    this.pending.add(id);
-    this.schedule();
+    if (!placement.sent) this.pending.add(id);
+    if (!placement.sent || this.renewing) this.schedule();
   }
 
   private schedule(): void {
@@ -216,7 +211,6 @@ export class KittyTransport {
   }
 
   private draw(ids: ReadonlySet<number>): void {
-    if (!this.options.enabled()) return;
     const fresh = new Map<number, Placement>();
     for (const id of ids) {
       const placement = this.placements.get(id);
@@ -224,13 +218,14 @@ export class KittyTransport {
       placement.asked = true;
       this.placements.delete(id);
       this.placements.set(id, placement);
-      if (placement.sent) continue;
+      if (!placement.sent) fresh.set(id, placement);
+    }
+    if (!fresh.size || !this.options.enabled()) return;
+    for (const placement of fresh.values()) {
       placement.sent = true;
       this.sent++;
       this.sentPixels += placement.pixels;
-      fresh.set(id, placement);
     }
-    if (!fresh.size) return;
     const room = Math.min(LAYER_PIXELS, SCREEN_PIXELS - (this.otherPixels?.() ?? 0));
     if (this.sent > MAX_SENT || this.sentPixels > room) this.makeRoom(ids, fresh, room);
     for (const [id, placement] of fresh) if (placement.sent) this.send(id, placement);
@@ -344,9 +339,12 @@ export class KittyTransport {
 
   // Only after the new frame do we know which old widths were not reused.
   private finishResize(visible: ReadonlySet<number> | undefined): void {
+    // A separate preview can see the new width before the chat does. An unasked picture still on screen
+    // belongs to the old frame: wait for the chat to ask, even if it only needs pictures already sent.
+    if (visible) for (const id of visible) if (this.placements.get(id)?.asked === false) return;
     this.renewing = false;
     for (const [id, placement] of this.placements) {
-      if (placement.asked || visible?.has(id)) continue;
+      if (placement.asked) continue;
       if (placement.sent) this.expired.add(id);
       this.remove(id, placement);
     }

@@ -1,5 +1,5 @@
-import { accessSync, constants, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Imports that load a module; those of types are gone once Node has stripped the types. */
@@ -41,26 +41,3 @@ export class ProgramFiles {
  * the dashboard of the release it runs. It runs from a copy also because Node strips no types below node_modules.
  */
 export const PANE_PROGRAM = new ProgramFiles(fileURLToPath(new URL("./pane-program.ts", import.meta.url)));
-
-function isProgram(file: string): boolean {
-  try {
-    accessSync(file, constants.X_OK);
-    return statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** The Node that Pi runs on; when Pi is the binary built with Bun, the first one on PATH. */
-export function nodeProgram(
-  { execPath, bun, path } = {
-    execPath: process.execPath,
-    bun: "bun" in process.versions,
-    path: process.env.PATH ?? "",
-  },
-): string | undefined {
-  if (!bun) return execPath;
-  const name = process.platform === "win32" ? "node.exe" : "node";
-  const folders = path.split(delimiter).filter(Boolean);
-  return folders.map((folder) => join(folder, name)).find(isProgram);
-}

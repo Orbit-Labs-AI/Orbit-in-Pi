@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { ownedFolder } from "../files/temporary.ts";
 import { discoverBrowser, privateChrome } from "../host/browser-path.mjs";
 import { DevTools } from "../host/devtools.mjs";
+import { whenLeftBehind } from "../host/processes.ts";
 export type { Params } from "../host/devtools.mjs";
 
 interface LaunchOptions {
@@ -109,13 +110,14 @@ function chromeEnvironment(profile: string, { hosts, window }: LaunchOptions): N
 export class Chrome extends DevTools {
   /** Where pages' downloads arrive, each named by its ID; it goes with the browser. */
   readonly downloads: string;
-  readonly #child: ChildProcess;
+  readonly #kill: () => boolean;
   readonly #profile: string;
   #closing: Promise<void> | undefined;
 
   private constructor(child: ChildProcess, profile: string) {
     super(child);
-    this.#child = child;
+    this.#kill = () => child.kill("SIGKILL");
+    whenLeftBehind(child, this.#kill);
     this.#profile = profile;
     this.downloads = join(profile, "Saved");
   }
@@ -151,11 +153,9 @@ export class Chrome extends DevTools {
 
   async #stop(): Promise<void> {
     if (this.running) void this.call("Browser.close").catch(() => undefined);
-    const timer = setTimeout(() => {
-      this.#child.kill("SIGKILL");
-    }, CLOSE_MS);
+    const timer = setTimeout(this.#kill, CLOSE_MS);
     try {
-      if (this.#child.pid !== undefined) await this.exited;
+      await this.exited;
     } finally {
       clearTimeout(timer);
     }

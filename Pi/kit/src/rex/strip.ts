@@ -1,18 +1,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { writeSync } from "node:fs";
 import { JobQueue, processState } from "../process-state.ts";
 import type { PaneProgram, RexClient } from "./client.ts";
 import {
   besidePanes,
-  equalize,
+  balance,
   isWide,
+  panesBeside,
   presentBlocks,
   resizeBetween,
-  sideOf,
   type Beside,
   type Placement,
+  type PaneRole,
   type SessionView,
 } from "./layout.ts";
-import { registry } from "./registry.ts";
+import { isLeftOver } from "./leftover.ts";
+import { registry, type PaneMark } from "./registry.ts";
 
 type Transaction = { active: boolean; queue: JobQueue };
 const transaction = processState(
@@ -33,14 +36,40 @@ function mutate<T>(job: () => Promise<T>): Promise<T> {
   return current?.active ? current.queue.run(job) : enqueue(job);
 }
 
-/** How a pane was when it was taken out of the layout. */
-interface Detached {
-  readonly place: Beside | undefined;
-  readonly focused: boolean;
+const roles = () => (registry().roles ??= new Map<string, PaneRole>());
+
+function remember(block: string, { role, mark }: Pick<PaneProgram, "role" | "mark">): string {
+  registry().blocks.add(block);
+  if (role) roles().set(block, role);
+  if (mark) {
+    mark.save(block);
+    (registry().marks ??= new Map()).set(block, mark);
+  }
+  return block;
+}
+
+function forget(block: string): void {
+  registry().blocks.delete(block);
+  registry().roles?.delete(block);
+  const { marks } = registry();
+  marks?.get(block)?.forget(block);
+  marks?.delete(block);
+}
+
+/** A terminal that hung up refuses even an empty write. `isatty` still takes it for one. */
+function hasTerminal(): boolean {
+  try {
+    writeSync(1, "");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The share of Pi's space a first pane takes when nobody chose one. */
 const DEFAULT_SHARE = 0.4;
+/** What the old pane keeps of its place while the new one opens in it. */
+const SLIVER = 0.01;
 
 /**
  * The panes the Orbit packages of a Pi process open beside it. They form one strip and change the layout one after
@@ -48,7 +77,6 @@ const DEFAULT_SHARE = 0.4;
  */
 export class SideStrip {
   readonly #rex: RexClient;
-  readonly #detached = new Set<string>();
 
   constructor(rex: RexClient) {
     this.#rex = rex;
@@ -81,60 +109,69 @@ export class SideStrip {
     });
   }
 
+  /** An open pane goes along into another session, which brings it back from now on. */
+  mark(block: string, mark: PaneMark): void {
+    registry().marks?.get(block)?.forget(block);
+    remember(block, { mark });
+  }
+
   #refresh(view: SessionView): string[] {
     const present = presentBlocks(view);
     const { blocks } = registry();
-    for (const id of blocks) if (!present.has(id)) blocks.delete(id);
-    return [...blocks];
+    for (const id of blocks) if (!present.has(id)) forget(id);
+    return panesBeside(view, this.#rex.block, [...blocks]);
   }
 
   /** An empty strip needs no layout query: the split itself checks its anchor. */
-  open(program: PaneProgram | string, first?: Beside): Promise<string> {
+  open(program: PaneProgram, first?: Beside): Promise<string> {
     return mutate(async () => {
       const view = registry().blocks.size ? await this.#rex.view() : undefined;
       const panes = view ? this.#refresh(view) : [];
-      const place = (view && besidePanes(view, panes)) ?? (await this.#besidePi(first));
-      let block: string;
-      if (typeof program === "string") {
-        block = program;
-        if (!this.#detached.has(block)) throw new Error("Not a detached pane of this strip.");
-        // Unlike new_split, move_block accepts only a block as its anchor.
-        const { anchor, ...split } = place;
-        await this.#rex.call("session.move_block", {
-          block_id: block,
-          anchor_block_id: anchor.startsWith("split:") ? panes.at(-1) : anchor,
-          ...split,
-        });
-        this.#detached.delete(block);
-      } else block = await this.#rex.open(place, program);
-      registry().blocks.add(block);
-      if (panes.length) await this.#balance();
+      const custom = view && this.#custom(view, panes, program.role);
+      const place = (view && besidePanes(view, panes, roles(), program.role)) ?? (await this.#besidePi(first));
+      const block = remember(await this.#rex.open(place, program), program);
+      if (panes.length && !custom) await this.#balance();
       return block;
     });
   }
 
-  /** Its program goes on. The user may have moved the pane, so where it stood is known only now. */
-  detach(block: string): Promise<Detached> {
+  /** Opens a pane in the exact place of one that a restart of Rex left behind, and closes that one. */
+  replace(old: string, program: PaneProgram, waiting?: string): Promise<string> {
     return mutate(async () => {
-      if (!this.#rex.owns(block)) throw new Error("Not a pane of this strip.");
-      const view = await this.#rex.view();
-      await this.#rex.call("session.detach_block", { block_id: block });
-      registry().blocks.delete(block);
-      this.#detached.add(block);
-      await this.#balance();
-      const focused = view.windows.some((window) => window.focused_block_id === block);
-      return { place: sideOf(view, block, this.#rex.block), focused };
+      const isIdle = async (look: "again" | "squeezed") => {
+        if (!(await isLeftOver(this.#rex, old, waiting, look))) throw new Error("The old pane is no longer idle.");
+      };
+      await isIdle("again");
+      const split = { anchor: old, direction: "horizontal", side: "after", ratio: SLIVER } as const;
+      const block = await this.#rex.open(split, program);
+      try {
+        await isIdle("squeezed");
+        await this.#rex.run(["block", "close", old]);
+      } catch (error) {
+        // The waiting pane can have closed itself in the meantime.
+        const view = await this.#rex.view().catch(() => undefined);
+        if (view && !presentBlocks(view).has(old)) return remember(block, program);
+        registry().blocks.add(block);
+        if (await this.#rex.close(block)) forget(block);
+        throw error;
+      }
+      return remember(block, program);
     });
   }
 
+  /**
+   * True once it is closed. One that Rex did not close stays the strip's own until it is gone. A Pi whose terminal hung up
+   * can still be ending when Rex is back: the panes have the same IDs then and wait for the Pi that is resumed there.
+   */
   close(block: string | undefined): Promise<boolean> {
     return mutate(async () => {
-      const detached = block && this.#detached.delete(block);
-      if (detached && block) registry().blocks.add(block);
-      if (!this.#rex.owns(block)) return false;
+      if (!this.#rex.owns(block) || (!hasTerminal() && (await this.#rex.hasEnded()))) return false;
+      const view =
+        registry().blocks.size > 2 && roles().size ? await this.#rex.view().catch(() => undefined) : undefined;
+      const custom = view && this.#custom(view, this.#refresh(view));
       const closed = await this.#rex.close(block);
-      if (closed || detached) registry().blocks.delete(block);
-      await this.#balance();
+      if (closed) forget(block);
+      if (!custom) await this.#balance();
       return closed;
     });
   }
@@ -167,12 +204,18 @@ export class SideStrip {
     };
   }
 
+  /** A divider that already differs from our proportions was set by the user. */
+  #custom(view: SessionView, panes: string[], joining?: PaneRole): boolean {
+    const page = joining === "viewer" || panes.some((id) => roles().get(id) === "viewer");
+    return page && balance(view, panes, roles()).length > 0;
+  }
+
   /** Unequal panes are a blemish, not a failure. */
   async #balance(): Promise<void> {
     if (!registry().blocks.size) return;
     try {
       const view = await this.#rex.view();
-      for (const resize of equalize(view, this.#refresh(view))) await this.#rex.resize(resize);
+      for (const resize of balance(view, this.#refresh(view), roles())) await this.#rex.resize(resize);
     } catch {
       // The pane is open all the same.
     }

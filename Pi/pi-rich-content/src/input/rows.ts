@@ -1,13 +1,12 @@
 import { imageName } from "../pictures/references.ts";
 import type { Block } from "./block.ts";
-import { breaks, roomFor } from "./breaks.ts";
+import { breaks, roomFor, type RowStart } from "./breaks.ts";
 import type { Construct, Span, Style } from "./inline.ts";
 import { between, visible, widthOf, type Piece, type Ruler } from "./pieces.ts";
 
 /** Where a row lies in its block. It never depends on the cursor, so nothing moves up or down when marks show. */
-export interface Row {
+export interface Row extends RowStart {
   readonly line: number;
-  readonly from: number;
   readonly to: number;
   /** What is drawn on the row while the cursor is elsewhere. */
   readonly picture?: string;
@@ -92,7 +91,12 @@ export class BlockRows {
     const rows = block.lines.flatMap((source, line): Row[] => {
       const pieces = this.#lines[line] ?? [];
       const starts = breaks(this.#canvas, pieces, this.width, widthOf(this.#canvas, this.#hang(line)));
-      const own = starts.map((from, index) => ({ line, from, to: starts[index + 1] ?? source.text.length }));
+      const own = starts.map(({ from, label }, index) => ({
+        line,
+        from,
+        label,
+        to: starts[index + 1]?.from ?? source.text.length,
+      }));
       return [...own, ...this.#images(source, line)];
     });
     if (!block.picture) return rows;

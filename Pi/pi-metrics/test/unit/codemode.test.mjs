@@ -24,7 +24,7 @@ const result = (n, more = {}) => ({
 
 test("a running script counts its tools and models as they overlap, and ends with what they took", () => {
   const tracker = new CodemodeTracker(() => undefined);
-  tracker.start("s", 3, { code: "await …" }, 1000);
+  tracker.start("s", { code: "await …" }, 1000);
   tracker.startTool("s", "t1", "read", { path: "a" }, 1100);
   tracker.startTool("s", "t2", "bash", undefined, 1200);
   const asked = {
@@ -63,15 +63,12 @@ test("a running script counts its tools and models as they overlap, and ends wit
     modelUsageTokens: { input: 70, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 70 },
     spanTimings: [[300, 550, 0.004, null], [100, 500, 0.002, 50], null],
     wallMs: 1000,
-    totalWorkMs: 400 + 250 + 800,
     peakConcurrency: 3,
-    toolCount: 2,
-    modelCallCount: 1,
     costUsd: 0.004,
-    status: "ok",
   });
   const [run] = tracker.view().executions;
-  assert.deepEqual([run.turnIndex, run.status, run.spans.map(({ status }) => status)], [3, "ok", ["ok", "ok", "ok"]]);
+  assert.deepEqual([run.totalWorkMs, run.toolCount, run.modelCallCount], [1450, 2, 1]);
+  assert.deepEqual([run.status, run.spans.map(({ status }) => status)], ["ok", ["ok", "ok", "ok"]]);
   assert.equal(tracker.inspect("s", "t1").resultPreview, "contents");
   assert.equal(tracker.inspect("s", "t2").error, "exit 1");
   assert.equal(tracker.view().totalModelCallCostUsd, 0.004);
@@ -80,7 +77,7 @@ test("a running script counts its tools and models as they overlap, and ends wit
 
 test("a model call that was over before anybody saw it began its duration ago", () => {
   const tracker = new CodemodeTracker(() => undefined);
-  tracker.start("s", 0, undefined, 0);
+  tracker.start("s", undefined, 0);
   tracker.update("s", { calls: [call("m", "models.classify", { durationMs: 300 }), call("t", "read")] }, 1000);
   const [run] = tracker.view().executions;
   assert.deepEqual(
@@ -92,7 +89,7 @@ test("a model call that was over before anybody saw it began its duration ago", 
 
 test("previews of a script and of its arguments are bounded", () => {
   const tracker = new CodemodeTracker(() => undefined);
-  tracker.start("s", 0, { code: "x".repeat(100_000) });
+  tracker.start("s", { code: "x".repeat(100_000) });
   tracker.startTool("s", "w", "write", { path: "big.txt", content: "y".repeat(1_000_000) });
   const { argsText, scriptCode } = tracker.inspect("s", "w");
   assert.ok(argsText.length < 4200 && scriptCode.length < 16_500);
@@ -102,15 +99,15 @@ test("previews of a script and of its arguments are bounded", () => {
 test("a live view carries the scripts that run, and the full one the finished too", () => {
   const tracker = new CodemodeTracker(() => undefined);
   for (let n = 0; n < 10; n++) {
-    tracker.start(`done-${n}`, 0, {});
+    tracker.start(`done-${n}`, {});
     tracker.finish(`done-${n}`, {}, false);
   }
-  tracker.start("live", 0, {});
+  tracker.start("live", {});
   assert.deepEqual(
-    tracker.view(true).executions.map(({ callId }) => callId),
+    tracker.view("running").executions.map(({ callId }) => callId),
     ["live"],
   );
-  assert.deepEqual([tracker.view(true).totalExecutions, tracker.view().executions.length], [11, 11]);
+  assert.deepEqual([tracker.view("running").totalExecutions, tracker.view().executions.length], [11, 11]);
 });
 
 test("scripts that left memory are read from the session again, a page at a time", () => {
@@ -119,15 +116,12 @@ test("scripts that left memory are read from the session again, a page at a time
   const tracker = new CodemodeTracker((id) => (loads.push(id), stored.get(id)));
   for (let n = 0; n < 200; n++) {
     stored.set(`entry-${n}`, result(n));
-    tracker.restore(result(n), `entry-${n}`, n);
+    tracker.restore(result(n), `entry-${n}`);
   }
   const { executions, totalExecutions, firstRun } = tracker.view();
   assert.deepEqual([executions.length, totalExecutions, firstRun, tracker.count], [64, 200, 136, 200]);
   const page = tracker.page(0, 64);
-  assert.deepEqual(
-    [page.length, page[0].callId, page[63].callId, page[5].turnIndex, page[0].spans.length],
-    [64, "run-0", "run-63", 5, 2],
-  );
+  assert.deepEqual([page.length, page[0].callId, page[63].callId, page[0].spans.length], [64, "run-0", "run-63", 2]);
   assert.equal(loads.length, 64);
   assert.match(tracker.inspect("run-0", "run-0/0").argsText, /file-0\.ts/);
   assert.equal(tracker.page(190, 64).length, 10);
@@ -138,14 +132,14 @@ test("scripts that left memory are read from the session again, a page at a time
 
 test("the result of a script that was followed here adds only its entry, and a call id can come again", () => {
   const tracker = new CodemodeTracker(() => undefined);
-  tracker.start("run-1", 0, {});
+  tracker.start("run-1", {});
   tracker.finish("run-1", {}, false);
-  tracker.restore(result(1), "entry-1", 0);
+  tracker.restore(result(1), "entry-1");
   assert.equal(tracker.count, 1);
-  tracker.restore(result(1, { isError: true }), "entry-2", 4);
+  tracker.restore(result(1, { isError: true }), "entry-2");
   assert.equal(tracker.count, 2);
   assert.deepEqual(
-    tracker.view().executions.map(({ callId }) => tracker.inspect(callId).status),
+    tracker.view().executions.map(({ status }) => status),
     ["ok", "error"],
   );
 });
@@ -163,8 +157,7 @@ test("a stored script shows its times only when its summary kept them", () => {
     status: "error",
   };
   const timed = new CodemodeTracker(() => undefined);
-  timed.restoreSummary(readSummary(JSON.parse(JSON.stringify(trace))));
-  timed.restore(result(1), "e", 0);
+  timed.restore(result(1), "e", readSummary(JSON.parse(JSON.stringify(trace)), true));
   const [run] = timed.view().executions;
   assert.deepEqual(
     [
@@ -186,7 +179,7 @@ test("a stored script shows its times only when its summary kept them", () => {
   );
 
   const plain = new CodemodeTracker(() => undefined);
-  plain.restore(result(1), "e", 0);
+  plain.restore(result(1), "e");
   const [bare] = plain.view().executions;
   assert.deepEqual(
     [bare.wallMs, bare.modelUsageTokens, bare.inclusiveUsageTokens.input, bare.costUsd],
@@ -216,4 +209,25 @@ test("what the models of a script used is known from its summary, or when it cal
     totals,
   );
   assert.deepEqual([input, cost], [9, 0.1]);
+});
+
+test("changes and ticks never bring an older script back into the latest window", () => {
+  const tracker = new CodemodeTracker(() => undefined);
+  tracker.start("early", {});
+  for (let n = 0; n < 80; n++) {
+    tracker.start("done-" + n, {});
+    tracker.finish("done-" + n, {}, false);
+  }
+  const current = tracker.view("changed");
+  assert.deepEqual(
+    current.executions.map(({ callId }) => callId),
+    tracker.view().executions.map(({ callId }) => callId),
+  );
+  assert.equal(current.executions.length, 64);
+  tracker.startTool("early", "c", "read", {});
+  const tick = tracker.view("running");
+  assert.equal(tick.activeCount, 1);
+  assert.deepEqual(tick.executions, []);
+  assert.deepEqual(tracker.view("changed").executions, []);
+  assert.equal(tracker.page(0, 1)[0].spans[0].name, "read");
 });

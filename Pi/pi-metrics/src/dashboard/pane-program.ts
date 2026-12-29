@@ -1,12 +1,13 @@
 import { createConnection } from "node:net";
+import { Colors } from "../dashboard-view/colors.ts";
 import { DashboardView, type DashboardHost } from "../dashboard-view/view.ts";
-import type { DashboardDelta } from "../protocol/delta.ts";
+import { Panel } from "../kit/layout/panel.ts";
 import { createNdjsonParser, encodeFrame, type ClientMessage, type ServerMessage } from "../protocol/messages.ts";
 import type { AnswerTo, Question } from "../protocol/questions.ts";
 import type { Appearance } from "../protocol/snapshot.ts";
 import { PaneScreen } from "./pane-screen.ts";
 import { SocketFolder } from "./socket-folder.ts";
-import { feed } from "./terminal-keys.ts";
+import { feed, type InputTarget } from "./terminal-keys.ts";
 
 const FRAME_MS = 16;
 /** An answer that takes longer is lost, and the dashboard shows that there is none. */
@@ -21,18 +22,25 @@ interface Waiting {
  * The program in a Rex pane: it draws the dashboard of the Pi whose socket it is given. The connection is its life, so
  * it ends with Pi, however Pi ends. It runs without npm packages; whatever it imports is copied with it.
  */
-class PaneProgram implements DashboardHost {
+class PaneProgram implements DashboardHost, InputTarget {
   readonly #path: string;
   readonly #socket;
   readonly #screen = new PaneScreen(process.stdout, process.stdin);
+  readonly #panel: Panel;
   readonly #view: DashboardView;
   readonly #waiting = new Map<number, Waiting>();
   #lastQuestion = 0;
   #frame: ReturnType<typeof setTimeout> | undefined;
+  /** The last frame as high as the screen, which a lower menu stands on, and the rows above that. */
+  #full: readonly string[] = [];
+  #above = 0;
 
   constructor(path: string, theme: Appearance) {
     this.#path = path;
-    this.#view = new DashboardView(this, { theme, truecolor: true });
+    const colors = new Colors(theme, true);
+    this.#panel = new Panel({ look: colors, quit: "q", close: () => this.#end(0), redraw: () => this.#schedule() });
+    this.#view = new DashboardView(this.#panel, this, colors);
+    this.#panel.open(this.#view);
     this.#socket = createConnection(path);
     this.#socket.on("connect", () => this.refresh());
     this.#socket.on(
@@ -42,15 +50,18 @@ class PaneProgram implements DashboardHost {
     // "close" follows every error.
     this.#socket.on("error", () => undefined);
     this.#socket.on("close", () => this.#abandoned());
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => this.close());
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(signal, () => this.#end(0));
     process.once("uncaughtException", () => this.#end(1));
     this.#screen.enter(
       "Pi Metrics",
       (data) => {
-        feed(this.#view, data);
+        feed(this, data);
         this.#paint();
       },
-      () => this.#paint(),
+      () => {
+        this.#full = [];
+        this.#paint();
+      },
     );
     this.#paint();
   }
@@ -67,8 +78,16 @@ class PaneProgram implements DashboardHost {
     this.#send({ type: "refresh" });
   }
 
-  close(): void {
-    this.#end(0);
+  press(key: string, text: string): void {
+    this.#panel.press(key, text);
+  }
+
+  click(column: number, row: number): void {
+    this.#panel.at(column, row - this.#above)?.();
+  }
+
+  scroll(rows: number): void {
+    this.#panel.scroll(rows);
   }
 
   #send(message: ClientMessage): void {
@@ -77,15 +96,12 @@ class PaneProgram implements DashboardHost {
 
   #take(message: ServerMessage): void {
     if (message.type === "answer") this.#answered(message.id, message.answer);
-    else this.#receive(message.delta);
-    this.#frame ??= setTimeout(() => this.#paint(), FRAME_MS);
+    else if (!this.#view.receive(message.delta)) return;
+    this.#schedule();
   }
 
-  #receive(delta: DashboardDelta): void {
-    this.#view.receive(delta);
-    if (delta.type === "live_tick") return;
-    const { session } = delta.type === "snapshot" ? delta.snapshot : delta;
-    if (session) this.#view.appearance(session.appearance);
+  #schedule(): void {
+    this.#frame ??= setTimeout(() => this.#paint(), FRAME_MS);
   }
 
   #answered(id: number, answer: AnswerTo<Question>): void {
@@ -99,13 +115,17 @@ class PaneProgram implements DashboardHost {
   #paint(): void {
     clearTimeout(this.#frame);
     this.#frame = undefined;
-    this.#screen.paint(this.#view.render(this.#screen.columns, this.#screen.rows));
+    const { columns, rows } = this.#screen;
+    const drawn = this.#panel.draw(columns, rows);
+    this.#above = rows - drawn.length;
+    if (!this.#above) this.#full = drawn;
+    this.#screen.paint([...Array.from({ length: this.#above }, (_, row) => this.#full[row] ?? ""), ...drawn]);
   }
 
   /** Pi closed the dashboard, or died. */
   #abandoned(): void {
     SocketFolder.removeOf(this.#path);
-    this.close();
+    this.#end(0);
   }
 
   #end(code: number): never {

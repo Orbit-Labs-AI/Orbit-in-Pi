@@ -14,11 +14,7 @@ import type { MediaItem, PageItem } from "../viewer/media.ts";
 import { exec } from "./exec.ts";
 import type { Preferences, RunningDisplay } from "./protocol.ts";
 
-async function fileFor(
-  item: Exclude<MediaItem, { kind: "picture" }>,
-  files: TemporaryFiles,
-  cwd: string,
-): Promise<string> {
+async function fileFor(item: Exclude<MediaItem, { kind: "picture" }>, files: TemporaryFiles): Promise<string> {
   switch (item.kind) {
     case "page":
       return item.path;
@@ -26,16 +22,8 @@ async function fileFor(
       return files.write("diagram.md", "\x60\x60\x60mermaid\n" + item.source + "\n\x60\x60\x60");
     case "card":
       throw new Error(item.detail);
-    case "link": {
-      const { loadPicture } = await import("../pictures/visuals.ts");
-      const data = await loadPicture(item.href, {
-        cwd,
-        signal: AbortSignal.timeout(10_000),
-        allow: async () => false,
-      });
-      if (!data) throw new Error("The picture is outside the working directory.");
-      return files.write("picture.html", '<img style="max-width:100%" src="' + data + '">');
-    }
+    case "link":
+      throw new Error("The linked picture did not arrive from Pi.");
   }
 }
 
@@ -49,14 +37,16 @@ export function start(
 ): RunningDisplay {
   const visible = browsers.window;
   const files = new TemporaryFiles();
-  const open = new Map<string, { title: string; unwatch?: (() => void) | undefined; picture?: string | undefined }>();
+  const open = new Map<string, { unwatch?: (() => void) | undefined; picture?: string | undefined }>();
+  /** A comment can come from a page that has just gone. */
+  const titles = new Map<string, string>();
   const pictures = new Map<string, Promise<string>>();
   let lastNotice = -Infinity;
   const keyOf = (file: string, generated: boolean): string => (generated ? "html:" : "file:") + file;
-  const titleOf = (file: string, generated: boolean): string =>
-    open.get(keyOf(file, generated))?.title ?? basename(file);
+  const titleOf = (file: string, generated: boolean): string => titles.get(keyOf(file, generated)) ?? basename(file);
   const quotes = new PageQuotes({
     quote: (quote, aside) => chat.quote(quote, aside),
+    writing: (page, draft) => chat.writing?.(page, draft),
     // The keys are the browser's own here.
     bar: () => ({ shown: preferences.bar, reply: "", aside: "" }),
     marked: () => browsers.refreshMarks(),
@@ -66,11 +56,9 @@ export function start(
       chat.notice(path ? "Saved to " + path : "Could not save the file. Check folder permissions and disk space."),
     events: (file, generated) => ({
       ...quotes.events(file, () => titleOf(file, generated)),
+      moved: (spot) => visible && open.has(keyOf(file, generated)) && chat.moved?.(file, spot),
       send: (text) => chat.send(text, titleOf(file, generated)),
-      copy: (text) =>
-        void import("@earendil-works/pi-coding-agent")
-          .then((sdk) => sdk.copyToClipboard(text))
-          .catch(() => chat.notice("The clipboard is unavailable.")),
+      copy: chat.copy,
       open: (address) =>
         void openAddress(exec, address).then((opened) =>
           chat.notice(opened ? "Opened " + address : "Could not open " + address + " in your browser."),
@@ -115,7 +103,8 @@ export function start(
           .then((page) => page.refresh())
           .catch(() => chat.notice("Could not reload the file. Reopen it from Pi."));
       });
-      open.set(key, { title, unwatch, picture: source ?? prior?.picture });
+      open.set(key, { unwatch, picture: source ?? prior?.picture });
+      titles.set(key, title);
     }
     const place = (): ArtifactReport["place"] =>
       visible
@@ -146,7 +135,7 @@ export function start(
     warm(generated) {
       void browser(generated).warm();
     },
-    async show({ passage, start }) {
+    async show({ passage, start, spot }) {
       const generated = start.kind === "page" && !!start.generated;
       let path: Promise<string>;
       let source: string | undefined;
@@ -157,11 +146,11 @@ export function start(
           pictures.get(source) ??
           files.write("picture." + start.mimeType.split("/")[1], Buffer.from(start.data, "base64"));
         pictures.set(source, path);
-      } else path = fileFor(start, files, preferences.cwd);
+      } else path = fileFor(start, files);
       await path
         .then((file) => {
           const shown = show(file, start.title, generated, undefined, source);
-          if (passage) browsers.reveal({ path: file, generated }, passage);
+          browsers.goTo({ path: file, generated }, passage, spot);
           return shown;
         })
         .catch((error) => {

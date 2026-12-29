@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { createBashTool } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
-import { plainTheme } from "../../../../scripts/pi/testkit/extension-api.mjs";
+import { plainTheme, recordingPi } from "../../../../scripts/pi/testkit/extension-api.mjs";
+import { setEnv } from "../../../../scripts/pi/testkit/files.mjs";
+import { registerTools } from "../../src/tools/register.ts";
 import { STARTED_ENTRY } from "../../src/transcript/entries.ts";
 import { loaded, session } from "../support/session.mjs";
 import { TASK_A, TASK_B, taskId } from "../support/tasks.mjs";
@@ -63,6 +66,68 @@ test("a task from its start to its end: short text for the model, declared value
   assert.deepEqual(value, { taskId: id, name: "asker", status: "failed", exitCode: 2 });
   assert.ok(durationMs > 0);
   assert.doesNotMatch([started, log].join(), /run_|\.pi|socket/, "nothing internal reaches the model");
+});
+
+test("a call that the user stops ends within about a second, also when tmux never answers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answer = Promise.withResolvers();
+  const { pi, tools } = recordingPi();
+  registerTools(pi, () => answer.promise);
+  const call = (signal) => {
+    let state = "open";
+    const running = tools.get("task_status").execute("call", {}, signal, undefined, {});
+    running.then(
+      () => (state = "done"),
+      (error) => (state = error.message),
+    );
+    return async (ms) => {
+      t.mock.timers.tick(ms);
+      await new Promise((resolve) => setImmediate(resolve));
+      return state;
+    };
+  };
+  const abort = new AbortController();
+  const [stopped, undisturbed] = [call(abort.signal), call(new AbortController().signal)];
+  assert.equal(await stopped(60_000), "open", "nobody has stopped it yet");
+  abort.abort();
+  assert.equal(await stopped(900), "open", "what is under way may still end");
+  assert.match(await stopped(200), /stopped/i);
+  const list = t.mock.fn(async () => []);
+  answer.resolve({ list });
+  assert.equal(await undisturbed(0), "done");
+  assert.equal(list.mock.callCount(), 1, "the stopped call does not start when the registry finally opens");
+});
+
+test("a task has the shell, prefix and variables that Pi's bash tool has now, also on a tmux server from before", async (t) => {
+  const settings = {};
+  const app = await session(t, { env: { SHELL: "/bin/sh", GONE: "yes" }, getSettings: () => settings });
+  const held = await app.call("task_start", { command: "read -r line" });
+  const path = process.env.PATH;
+  const command = `printf "%s\\n" "$0" "$prefix" "$VIRTUAL_ENV" "$PATH" "$DATABASE_URL" "\${GONE-unset}"
+    command -v python3; echo http://localhost/?q=1`;
+  for (const name of ["env one", "env two"]) {
+    const venv = join(app.project, name);
+    const bin = join(venv, "bin");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(process.execPath, join(bin, "python3"));
+    setEnv(t, { VIRTUAL_ENV: venv, PATH: `${bin}:${path}`, DATABASE_URL: `db://${name}`, GONE: undefined });
+    const bash = createBashTool(app.project, {
+      shellPath: settings.shellPath,
+      commandPrefix: settings.shellCommandPrefix,
+    });
+    const expected = await bash.execute("direct", { command });
+    const {
+      details: { taskId },
+    } = await app.call("task_start", { command });
+    await app.call("task_wait", { taskIds: [taskId], timeoutSeconds: 5 });
+    const log = await app.call("task_logs", { taskId });
+    assert.equal(log.details.text.trim(), expected.content[0].text.trim());
+    settings.shellPath = "/bin/sh";
+    settings.shellCommandPrefix = 'prefix="from Pi"';
+  }
+  await app.call("task_kill", { taskId: held.details.taskId });
+  settings.shellPath = "/missing/custom-shell";
+  await assert.rejects(app.call("task_start", { command: "true" }), /Custom shell path not found/);
 });
 
 test("a task runs where it is told to, also through a link; elsewhere it says why not", async (t) => {

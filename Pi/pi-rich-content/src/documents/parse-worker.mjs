@@ -109,7 +109,7 @@ async function configuration() {
     const { parse } = await import("smol-toml");
     return parse(source, { maxDepth: 64, integersAsBigInt: "asNeeded" });
   }
-  const { parseAllDocuments } = await import("yaml");
+  const { parseAllDocuments } = (await import("yaml")).default;
   const documents = parseAllDocuments(source, {
     schema: "core",
     intAsBigInt: true,

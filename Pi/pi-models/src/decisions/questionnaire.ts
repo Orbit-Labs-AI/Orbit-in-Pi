@@ -10,7 +10,7 @@ interface Codec<K extends Kind> {
   readonly type: string;
   readonly answers: string;
   criteria(question: Questions[K]): unknown;
-  read(answer: JsonRecord, number: (name: string) => number): Answers[K];
+  read(answer: JsonRecord, question: Questions[K]): Answers[K];
 }
 
 const CODECS: { readonly [K in Kind]: Codec<K> } = {
@@ -24,30 +24,49 @@ const CODECS: { readonly [K in Kind]: Codec<K> } = {
       };
       return Object.keys(given).length ? given : undefined;
     },
-    read: (_answer, number) => ({ type: "bool", probability: number("noul") }),
+    read: ({ noul, confidence }) => {
+      if (confidence !== undefined) bounded(confidence, "confidence");
+      return { type: "bool", probability: bounded(noul, "noul") };
+    },
   },
   choice: {
     type: "choice",
     answers: "a choice",
     criteria: ({ criteria }) => criteria,
-    read: ({ choice, probabilities }, number) => {
-      if (typeof choice !== "string" || !choice || !isRecord(probabilities))
+    read: ({ choice, probabilities, confidence }, { criteria }) => {
+      if (typeof choice !== "string" || !choice || !Object.hasOwn(criteria, choice))
+        throw new Error("its choice is not one of the options");
+      const labels = Object.keys(criteria);
+      if (!isRecord(probabilities) || Object.keys(probabilities).length !== labels.length)
         throw new Error("its choice is incomplete");
-      const known = Object.entries(probabilities).map(([label, value]) => [label, finite(value, label)] as const);
-      return { type: "choice", choice, probabilities: Object.fromEntries(known), confidence: number("confidence") };
+      const known = labels.map((label) => {
+        if (!Object.hasOwn(probabilities, label)) throw new Error("its choice is incomplete");
+        return [label, bounded(probabilities[label], label)] as const;
+      });
+      return {
+        type: "choice",
+        choice,
+        probabilities: Object.fromEntries(known),
+        confidence: bounded(confidence, "confidence"),
+      };
     },
   },
   score: {
     type: "score",
     answers: "a score",
     criteria: ({ criteria }) => criteria,
-    read: (_answer, number) => ({ type: "score", score: number("score"), confidence: number("confidence") }),
+    read: ({ score, confidence }, { criteria }) => ({
+      type: "score",
+      score: bounded(score, "score", criteria.length - 1),
+      confidence: bounded(confidence, "confidence"),
+    }),
   },
 };
 
-function finite(value: unknown, name: string): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  throw new Error(`its ${name} is no number`);
+function bounded(value: unknown, name: string, high = 1): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`its ${name} is no number`);
+  if (value < 0 || value > high) throw new Error(`its ${name} is outside 0 to ${high}`);
+  return value;
 }
 
 function encode<K extends Kind>(kind: K, question: Questions[K]): object {
@@ -55,12 +74,12 @@ function encode<K extends Kind>(kind: K, question: Questions[K]): object {
   return { type, instructions: question.instructions, criteria: criteria(question) };
 }
 
-function decode(kind: Kind, id: string, answer: unknown): ClassifierAnswer {
+function decode<K extends Kind>(kind: K, question: Questions[K], id: string, answer: unknown): ClassifierAnswer {
   if (!isRecord(answer)) throw new Error(`Gemini Decisions did not answer ${id}`);
   const { type, answers, read } = CODECS[kind];
   if (answer.type !== type) throw new Error(`Gemini Decisions did not return ${answers} for ${id}`);
   try {
-    return read(answer, (name) => finite(answer[name], name));
+    return read(answer, question);
   } catch (error) {
     throw new Error(`Gemini Decisions returned an invalid answer for ${id}: ${(error as Error).message}`);
   }
@@ -98,7 +117,7 @@ export class Questionnaire {
     return Object.fromEntries(
       this.#entries.map(({ id, name, question }) => [
         id,
-        decode(question.type, id, Object.hasOwn(answers, name) ? answers[name] : undefined),
+        decode(question.type, question, id, Object.hasOwn(answers, name) ? answers[name] : undefined),
       ]),
     );
   }

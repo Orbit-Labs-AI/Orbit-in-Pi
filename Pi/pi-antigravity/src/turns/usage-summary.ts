@@ -1,10 +1,13 @@
 import type { Usage } from "@earendil-works/pi-ai";
-import type { OrbitUsagePart, ProviderTiming } from "../metrics/contract.ts";
+import { MAX_USAGE_PARTS, type UsagePart } from "../kit/metrics/contract.ts";
 import { canonicalResponseModelSlug } from "../models/pricing.ts";
 import type { StepTelemetry } from "../telemetry/types.ts";
 import { NO_TOKENS, plus, stepTokens } from "./billing.ts";
 
-const MAX_PARTS = 64;
+export interface ProviderTiming {
+  ttftMs?: number;
+  streamMs?: number;
+}
 
 const sumOf = (steps: readonly StepTelemetry[], count: (step: StepTelemetry) => number): number =>
   steps.reduce((sum, step) => sum + count(step), 0);
@@ -59,7 +62,7 @@ export function timingOf(steps: readonly StepTelemetry[]): { durationMs?: number
   };
 }
 
-function partOf(steps: readonly StepTelemetry[], provider: string, model: string, role: string | null): OrbitUsagePart {
+function partOf(steps: readonly StepTelemetry[], provider: string, model: string, role: string | null): UsagePart {
   return {
     provider,
     model,
@@ -81,17 +84,17 @@ export function usageParts(
   steps: readonly StepTelemetry[],
   usage: Usage,
   { planner, provider }: { readonly planner: string | undefined; readonly provider: string },
-): OrbitUsagePart[] | undefined {
+): UsagePart[] | undefined {
   const roleOf = ({ modelSlug }: StepTelemetry): string | null =>
     planner === undefined ? null : modelSlug === planner ? "planner" : "executor";
   if (!steps.every(modelOf)) return undefined;
   const groups = [...Map.groupBy(steps, (step) => `${modelOf(step)} ${roleOf(step)}`).values()];
-  if (groups.length < 2 || groups.length > MAX_PARTS) return undefined;
+  if (groups.length < 2 || groups.length > MAX_USAGE_PARTS) return undefined;
   const parts = groups.flatMap((group) => {
     const [first] = group;
     return first ? [partOf(group, provider, modelOf(first), roleOf(first))] : [];
   });
-  const size = ({ input, output, cacheRead }: OrbitUsagePart): number => input + output + cacheRead;
+  const size = ({ input, output, cacheRead }: UsagePart): number => input + output + cacheRead;
   const largest = parts.reduce((a, b) => (size(b) > size(a) ? b : a));
   for (const kind of ["input", "output", "cacheRead", "cacheWrite"] as const) {
     largest[kind] += usage[kind] - parts.reduce((sum, part) => sum + part[kind], 0);

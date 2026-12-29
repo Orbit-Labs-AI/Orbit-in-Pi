@@ -1,13 +1,7 @@
-import {
-  isIdentifier,
-  isSessionPath,
-  isToolCallId,
-  MODE_LABELS,
-  modeOf,
-  namedMode,
-  type AgentMode,
-} from "../contract/observation.ts";
+import { MODE_LABELS, modeOf, namedMode } from "../contract/observation.ts";
 import { isRecord, type JsonRecord } from "../kit/json.ts";
+import type { AgentMode } from "../kit/metrics/contract.ts";
+import { isIdentifier, isSessionPath, isToolCallId } from "../kit/metrics/observation.ts";
 import { isCount, isMeasure } from "../numbers.ts";
 import type { AgentStatus } from "../protocol/snapshot.ts";
 import { emptyTotals, hasUsage, promptTokens, type Totals } from "../usage/totals.ts";
@@ -23,7 +17,7 @@ export function label(value: unknown): string | undefined {
 }
 
 /** A model as programs write it: with its provider beside it, or before it as in `google/gemini`. */
-export function modelRef(rawProvider: unknown, rawModel: unknown): { provider: string | null; model: string | null } {
+function modelRef(rawProvider: unknown, rawModel: unknown): { provider: string | null; model: string | null } {
   const provider = label(rawProvider) ?? null;
   const model = label(rawModel) ?? null;
   const [, named, rest] = (provider === null && /^([^/]+)\/(.+)$/.exec(model ?? "")) || [];
@@ -119,7 +113,7 @@ export function exitCodeOf(value: unknown): number | null | undefined {
   return value === null || Number.isSafeInteger(value) ? (value as number | null) : undefined;
 }
 
-export function costOf(value: unknown): number | null {
+function costOf(value: unknown): number | null {
   const cost = isRecord(value) ? value.total : value;
   return isMeasure(cost) ? cost : null;
 }

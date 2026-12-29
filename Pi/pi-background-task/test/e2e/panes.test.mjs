@@ -31,11 +31,28 @@ test(
         () => rex().picture,
       );
     const program = (label) => Object.values(rex().state.programs).find((pane) => pane.label === label);
-    const ui = pi.terminal(t);
+    const ui = pi.terminal(t, { columns: 40, rows: 24 });
     await ui.see("fixture");
     ui.send("one");
+    await ui.see("● one");
+    ui.send("/bg panes status");
+    await ui.see(/Automatic panes on/);
+    assert.equal(rex().picture, "pi", "a phone keeps the whole window");
+    ui.clickOn("● one");
+    await ui.see(/─ ● one[^]*one is up/, "a tap opens the output inside Pi");
+    assert.equal(rex().picture, "pi");
+    ui.key("Escape");
+    await ui.see((view) => !view.includes("─ ● one") && view.includes("● one"));
+    ui.resize(100, 48);
+    await ui.see("Automatic panes on, read-only; 0 task panes open.");
+    ui.clickOn("● one");
     await shows("pi | bg: one");
     assert.equal(rex().state.focused, FakeRex.PI, "the user goes on typing in Pi");
+    await ui.see("● one");
+    ui.clickOn("● one");
+    await shows("pi");
+    ui.clickOn("● one");
+    await shows("pi | bg: one");
 
     const { command, env } = program("bg: one");
     assert.deepEqual([command.includes("read-only"), env], [true, { TMUX_TMPDIR: pi.env.TMUX_TMPDIR }]);
@@ -55,7 +72,7 @@ test(
     ui.send("/bg panes off");
     await ui.see("Automatic task panes are off.");
     ui.send("three");
-    await ui.see(/^3 bg tasks$/m);
+    await ui.see(/● three +● two +● one/);
     ui.send("/bg panes status");
     await ui.see("Automatic panes off, interactive; 2 task panes open.");
     ui.send("/bg panes");
@@ -63,7 +80,9 @@ test(
     ui.send("/bg panes close");
     await ui.see("Closed 3 task panes; the tasks keep running.");
     await shows("pi");
-    await ui.see(/^3 bg tasks$/m);
+    await ui.see(/● three +● two +● one/);
+    ui.type(process.platform === "darwin" ? "\x1b[116;6u" : "\x1b[98;7u");
+    await shows("pi | bg: three");
     await ui.exit();
   },
 );

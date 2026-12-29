@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Where North is heading</title>
+<style>
+:root { color-scheme: light dark; --page: #fff; --ink: #1b2a2e; --soft: #5a6b70; --line: #dbe3e4; --past: #1f6f78; --next: #d98a3d; }
+@media (prefers-color-scheme: dark) { :root { --page: #14191b; --ink: #e8eeee; --soft: #9fb0b3; --line: #2c3639; --past: #6fc3c9; --next: #eba75c; } }
+* { box-sizing: border-box; margin: 0; }
+body { padding: 26px 30px; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+h1 { font-size: 27px; line-height: 1.25; letter-spacing: -.01em; }
+p { margin-top: 6px; color: var(--soft); }
+svg { display: block; width: 100%; margin: 20px 0 22px; overflow: visible; }
+text { fill: var(--soft); font-size: 15px; text-anchor: middle; }
+.value { fill: var(--ink); font-size: 17px; font-weight: 600; }
+label { display: flex; justify-content: space-between; font-weight: 600; }
+output { font-variant-numeric: tabular-nums; }
+input { width: 100%; margin: 10px 0 4px; accent-color: var(--past); }
+button { margin-top: 18px; padding: 9px 18px; border: 0; border-radius: 7px; background: var(--past); color: var(--page); font: 600 16px/1.4 system-ui, sans-serif; }
+</style>
+<h1 id="title"></h1>
+<p>Million euros. The last three bars follow the growth you set.</p>
+<svg id="chart" viewBox="0 0 490 296" role="img" aria-label="Revenue of North by quarter"></svg>
+<label for="growth">Growth in each quarter <output id="shown" for="growth"></output></label>
+<input id="growth" type="range" min="0" max="25" step="0.1" value="19.8">
+<p id="end"></p>
+<button>Use this in the report</button>
+<script>
+const PAST = [4.3, 5.1, 6.2, 7.4];
+const NAMES = ["Q1", "Q2", "Q3", "Q4", "Q1 27", "Q2 27", "Q3 27"];
+const find = (id) => document.getElementById(id);
+function draw() {
+  const growth = Number(find("growth").value);
+  const values = [...PAST];
+  while (values.length < NAMES.length) values.push(values.at(-1) * (1 + growth / 100));
+  const top = Math.max(13, ...values);
+  find("chart").innerHTML = values.map((value, index) => {
+    const [x, height] = [index * 70 + 8, (value / top) * 236];
+    return `<rect x="${x}" y="${266 - height}" width="54" height="${height}" rx="3" fill="var(${index < 4 ? "--past" : "--next"})"/>
+      <text class="value" x="${x + 27}" y="${257 - height}">${value.toFixed(1)}</text><text x="${x + 27}" y="290">${NAMES[index]}</text>`;
+  }).join("") + '<path d="M0 266.5H490" stroke="var(--line)"/>';
+  const passed = values.findIndex((value) => value >= 10);
+  find("title").textContent = passed < 0 ? "North stays below 10 million this year" : `North passes 10 million in ${NAMES[passed].replace("27", "2027")}`;
+  find("shown").textContent = `${growth.toFixed(1)} %`;
+  find("end").textContent = `At this pace North earns ${values.at(-1).toFixed(1)} million in Q3 2027.`;
+}
+find("growth").addEventListener("input", draw);
+document.querySelector("button").addEventListener("click", () => artifact.send(`Use ${find("shown").textContent} in the report.`));
+draw();
+</script>
+</html>

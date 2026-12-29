@@ -21,11 +21,13 @@ export function askToUninstall(ctx: ExtensionContext, parts: PackageParts, ui: S
   if (asked.before) return false;
   asked.before = true;
   // An event's context cannot reload Pi, so the core says to restart it.
-  parts.lifecycle.uninstall(ctx as ExtensionCommandContext, planFor(parts)).catch((error: unknown) => {
-    // Nobody was asked if Pi replaced the session meanwhile.
-    asked.before = false;
-    ui.notify(`Pi Models could not be uninstalled: ${errorMessage(error)}`, "error");
-  });
+  parts.lifecycle
+    .uninstall(ctx as ExtensionCommandContext, () => planFor(parts))
+    .catch((error: unknown) => {
+      // Nobody was asked if Pi replaced the session meanwhile.
+      asked.before = false;
+      ui.notify(`Pi Models could not be uninstalled: ${errorMessage(error)}`, "error");
+    });
   return true;
 }
 

@@ -97,8 +97,13 @@ export function explainAgyError(raw: string, accountId: string): ExplainedError 
   const said = raw.trim() || "Antigravity turn failed";
   const trouble = TROUBLES.find(({ kind, pattern }) => pattern.test(said) && !(kind === "auth" && isRefusal(said)));
   const named = trouble?.status ?? Number(/\b[45]\d\d\b/.exec(said)?.[0] ?? 0);
+  const message = !trouble || trouble.advised.test(said) ? said : `${said} — ${trouble.advice(accountId)}`;
+  // Pi retries a transient 429, but not "quota exceeded". A connection reset is not a quota reset.
+  const reset =
+    trouble?.kind === "quota" &&
+    /\b(?:quota|(?:usage|weekly|daily|5-?hour) limit) (?:will (?:be )?)?resets? (?:at|in|after|on)\b/i.test(said);
   return {
-    message: !trouble || trouble.advised.test(said) ? said : `${said} — ${trouble.advice(accountId)}`,
+    message: reset && !/quota exceeded/i.test(said) ? `Quota exceeded: ${message}` : message,
     ...(trouble ? { kind: trouble.kind } : {}),
     ...(named ? { status: named } : {}),
   };

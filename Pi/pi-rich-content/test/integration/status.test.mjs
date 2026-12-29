@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { stripVTControlCharacters as strip } from "node:util";
 import { reportOf } from "../../src/app/status-report.ts";
-import { StatusScreen } from "../../src/app/status-screen.ts";
+import { showStatus } from "../../src/app/status-screen.ts";
 import { MathCache } from "../../src/pictures/math-cache.ts";
 import { terminalReport } from "../../src/terminal/terminal.ts";
 import { tui, sdkFile } from "../support/host.mjs";
@@ -81,18 +81,21 @@ function fixture(initial = state(), bindings = {}) {
       repaints++;
     },
   };
-  const screen = new StatusScreen({
-    host,
-    keybindings: new KeybindingsManager(bindings),
-    theme: () => theme,
-    read: () => {
+  let screen;
+  void showStatus(
+    {
+      get theme() {
+        return theme;
+      },
+      async custom(build) {
+        screen = build(host, theme, new KeybindingsManager(bindings), () => closes++);
+      },
+    },
+    () => {
       reads++;
       return current;
     },
-    done() {
-      closes++;
-    },
-  });
+  );
   return {
     host,
     screen,
@@ -147,6 +150,21 @@ test("compact summary groups real rendering, terminal capability, preferences an
   assert.match(text, /d diagnostics/);
   assert.doesNotMatch(text, /Formulas · local worker|Last job|Completed|Failed jobs/);
   assert.equal(f.reads, 1);
+});
+
+test("in Rex the summary says what becomes of the viewer after a restart, and what would change that", () => {
+  const says = "A shell keeps the viewer's place until Pi is back";
+  const f = fixture(state({ restart: { trusted: false, says } }));
+  f.host.terminal.rows = 24;
+  const lines = f.screen.render(80);
+  assert.ok(lines.length <= 24, "also in a standard terminal");
+  assert.match(
+    plain(f.screen.render(120)),
+    /Restart\s+A shell keeps the viewer's place until Pi is back · \/rich setup rex/,
+  );
+  const trusted = fixture(state({ restart: { trusted: true, says: "Rex brings the viewer's pane back" } }));
+  assert.match(plain(trusted.screen.render(120)), /Restart\s+Rex brings the viewer's pane back *$/m);
+  assert.doesNotMatch(plain(fixture().screen.render(120)), /Restart/);
 });
 
 test("status explains native or text math instead of advertising pictures when rendering cannot use them", () => {
@@ -232,6 +250,31 @@ test("Unicode widths, unbroken values, control data, resize and very short termi
   assert.match(allText(f.screen), /Synthetic 中文 é 👩‍💻/);
 });
 
+test("status at 32 columns offers diagnostics, scrolling and a way out without a keyboard", () => {
+  const f = fixture(state({ problem: "Start " + "detail ".repeat(360) + "last detail", renderer: null }));
+  f.host.terminal.columns = 32;
+  f.host.terminal.rows = 10;
+  const draw = () => f.screen.render(32).map(strip);
+  const tap = (label) => {
+    const lines = draw();
+    const y = lines.findIndex((row) => row.includes(label));
+    assert.notEqual(y, -1, label + " in " + lines.join("\n"));
+    const at = { button: "left", y, x: lines[y].indexOf(label) };
+    f.screen.handleMouse({ ...at, type: "press" });
+    assert.ok(f.screen.handleMouse({ ...at, type: "click" }).handled);
+  };
+  tap("diagnostics");
+  assert.match(draw()[0], /Diagnostics/);
+  const top = draw().join("\n");
+  tap("PgDn");
+  assert.notEqual(draw().join("\n"), top);
+  tap("PgUp");
+  assert.equal(draw().join("\n"), top);
+  assert.match(allText(f.screen, 32).replaceAll(/\s/g, ""), /lastdetail/);
+  tap("close");
+  assert.equal(f.closes, 1);
+});
+
 test("navigation, detail reset, custom keybindings and close/disposal use the host callbacks", () => {
   const f = fixture(state(), { "tui.select.cancel": "ctrl+x", "tui.select.up": "k", "tui.select.down": "j" });
   f.host.terminal.rows = 10;
@@ -269,12 +312,11 @@ test("navigation, detail reset, custom keybindings and close/disposal use the ho
   }
 });
 
-test("theme changes repaint real SDK colors and full-width backgrounds without stale ANSI", async () => {
+test("status uses Pi's normal panel background and honors changes of theme", async () => {
   const f = fixture();
   const first = f.screen.render(80);
   const cells = await renderedCells(first, 80);
-  const background = cells[0][0].bg;
-  assert.ok(cells.every((row) => row.every((cell) => !cell.bgDefault && cell.bg === background)));
+  assert.ok(cells.every((row) => row.every((cell) => cell.bgDefault)));
   assert.notEqual(cells[1][2].fg, cells[2][2].fg, "section headings and secondary labels use distinct theme roles");
   f.setTheme(light);
   f.screen.invalidate();
@@ -282,8 +324,8 @@ test("theme changes repaint real SDK colors and full-width backgrounds without s
   assert.equal(plain(first), plain(next));
   assert.notDeepEqual(first, next);
   const lightCells = await renderedCells(next, 80);
-  assert.notEqual(lightCells[0][0].bg, background);
-  assert.ok(lightCells.every((row) => row.every((cell) => cell.bg === lightCells[0][0].bg)));
+  assert.notEqual(lightCells[2][2].fg, cells[2][2].fg);
+  assert.ok(lightCells.every((row) => row.every((cell) => cell.bgDefault)));
 });
 
 for (const mode of ["regular", "fullscreen"]) {
@@ -308,19 +350,20 @@ for (const mode of ["regular", "fullscreen"]) {
     host.start();
     let handle;
     let closes = 0;
-    const screen = new StatusScreen({
-      host,
-      theme: () => dark,
-      keybindings: new KeybindingsManager(),
-      read: () => state({ mode }),
-      done() {
-        closes++;
-        handle.hide();
-        screen.dispose();
+    void showStatus(
+      {
+        theme: dark,
+        async custom(build, { overlayOptions }) {
+          const screen = build(host, dark, new KeybindingsManager(), () => {
+            closes++;
+            handle.hide();
+            screen.dispose();
+          });
+          handle = host.showOverlay(screen, overlayOptions);
+        },
       },
-    });
-    // This handle is owned by the direct TUI test, not by ctx.ui.custom().
-    handle = host.showOverlay(screen, { anchor: "center", width: 86, maxHeight: "100%" });
+      () => state({ mode }),
+    );
     t.after(() => {
       host.stop();
       tui.setCapabilities(oldCaps);
@@ -344,7 +387,8 @@ for (const mode of ["regular", "fullscreen"]) {
       host.invalidate();
       host.renderNow(true);
       const bounds = handle.getBounds();
-      assert.ok(bounds.width <= columns && bounds.height <= rows);
+      assert.equal(bounds.width, columns);
+      assert.equal(bounds.row + bounds.height, rows);
       terminal.input(keys.pageDown);
       host.renderNow();
       assert.equal(handle.isFocused(), true);

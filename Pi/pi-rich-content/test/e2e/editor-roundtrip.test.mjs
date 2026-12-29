@@ -40,6 +40,35 @@ test(
   },
 );
 
+test(
+  "Pi's Show images changes a formula in an earlier answer as soon as the editor returns",
+  { timeout: 45000 },
+  async (t) => {
+    const pi = await PiSandbox.create(t, {
+      tools: [plugin],
+      env: { PI_IMAGE_PROTOCOL: "kitty", TERM_PROGRAM: "ghostty" },
+      respond: () => "Formula: $x^2$.",
+    });
+    const ui = pi.terminal(t, { mode: "fullscreen", columns: 120, rows: 40, session: "images" });
+    await ui.see(/fixture/i);
+    ui.send("Show the formula");
+    const picture = /Formula: [^\n]*\u{10eeee}/u;
+    await ui.see(picture);
+    for (const enabled of [false, true]) {
+      ui.send("/settings");
+      await ui.see("Show images");
+      ui.clickOn("Show images");
+      await ui.see(new RegExp("Show images\\s+" + enabled));
+      ui.key("Escape");
+      await ui.see(
+        (text) => !text.includes("Show images") && (enabled ? picture : /Formula: x/).test(text),
+        enabled ? "the picture again" : "the formula as text",
+      );
+    }
+    await ui.exit();
+  },
+);
+
 test("reload and undo never commit an offered bracket", { timeout: 30000 }, async (t) => {
   const reload = fileURLToPath(new URL("../support/editor-reload.ts", import.meta.url));
   const pi = await PiSandbox.create(t, { tools: [plugin], extensions: [reload], respond: () => "Received." });

@@ -27,6 +27,10 @@ class ProviderSet {
     return this.#registered.size;
   }
 
+  matches(wanted: readonly Registration[]): boolean {
+    return wanted.length === this.size && wanted.every(({ id, signature }) => this.#registered.get(id) === signature);
+  }
+
   /** Returns what could not be registered. */
   apply(wanted: readonly Registration[]): string[] {
     const ids = new Set(wanted.map(({ id }) => id));
@@ -70,7 +74,8 @@ export abstract class ProviderFeature {
     this.#providers = new ProviderSet(pi);
   }
 
-  protected abstract wanted(): readonly Registration[] | Promise<readonly Registration[]>;
+  /** Undefined leaves the current registrations in place. */
+  protected abstract wanted(): readonly Registration[] | Promise<readonly Registration[] | undefined>;
 
   get problems(): readonly string[] {
     return this.#problems;
@@ -85,6 +90,10 @@ export abstract class ProviderFeature {
     return !this.#disposed && this.#providers.size > 0;
   }
 
+  protected unchanged(wanted: readonly Registration[]): boolean {
+    return this.#providers.matches(wanted);
+  }
+
   /** Makes Pi's providers match the settings and sign-ins as they are now. */
   apply(): Promise<void> {
     return this.#queue.run(async () => {
@@ -92,7 +101,7 @@ export abstract class ProviderFeature {
       try {
         const replaced = this.enabled && existsSync(this.#standalone);
         const wanted = this.enabled && !replaced && !this.#disposed ? await this.wanted() : [];
-        if (this.#disposed) return;
+        if (this.#disposed || !wanted) return;
         const problems = this.#providers.apply(wanted);
         this.#problems = replaced
           ? [`${this.#standalone} registers ${title} itself: delete it and run /reload to let Pi Models do it.`]

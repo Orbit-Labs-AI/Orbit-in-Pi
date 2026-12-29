@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { json } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { cleanUp } from "./cleanup.mjs";
 
@@ -11,7 +12,7 @@ const USAGE = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
 /**
  * A model on this machine that speaks the OpenAI completions format, so a test runs the real Pi without a paid call.
  * `respond` gets each request and returns what the model does: text, `{ tool, args }`, or steps such as
- * `[{ thinking }, { wait: 500 }, { text }, { usage }]`.
+ * `[{ thinking }, { wait: 500 }, { text }, { usage }]`. `{ status: 429, error: "rate limit" }` refuses the request.
  */
 export class LoopbackModel {
   static PROVIDER = "loopback";
@@ -65,10 +66,14 @@ export class LoopbackModel {
   }
 
   async #serve(request, response) {
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    this.requests.push(JSON.parse(body));
+    this.requests.push(await json(request));
     const steps = [await this.respond(this.requests.at(-1), this.requests.length)].flat();
+    const [{ status, error: message } = {}] = steps;
+    if (status) {
+      response.writeHead(status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: { message } }));
+      return;
+    }
     response.writeHead(200, { "Content-Type": "text/event-stream" });
     response.flushHeaders();
     const send = (record) => {

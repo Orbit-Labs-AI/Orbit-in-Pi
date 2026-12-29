@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createUsageAccounting, usageReceipts, USAGE_ENTRY_TYPE } from "../pi/usage.mjs";
+import { takeExitCode } from "./fixtures/exit-code.mjs";
 
 let sdkPath = process.env.PI_SDK_PATH;
 if (!sdkPath) {
@@ -26,8 +26,16 @@ const options = {
   timeout: 30000,
 };
 const entry = fileURLToPath(new URL("../pi/index.ts", import.meta.url));
-const receipts = (manager) => usageReceipts(manager.getEntries());
-const summary = (manager) => createUsageAccounting({}).summary({ sessionManager: manager });
+/** The fixture's model costs $2 and $3 for a million tokens, and every reply uses 10 and 3. */
+const COST = (10 * 2 + 3 * 3) / 1e6;
+const bills = (manager) => manager.getEntries().filter(({ type, kind }) => type === "usage" && kind === "translator");
+/** What Pi itself says the session cost, in replies of the fixture's model. */
+function repliesOnTheBill(session) {
+  const { cost, tokens } = session.getSessionStats();
+  assert.equal(tokens.total % 13, 0);
+  assert.ok(Math.abs(cost - (tokens.total / 13) * COST) < 1e-12);
+  return tokens.total / 13;
+}
 const textOf = (row) =>
   typeof row.content === "string"
     ? row.content
@@ -54,8 +62,6 @@ async function fixture(t, { outputEnabled = false, memory = false } = {}) {
     requests: [],
     errors: [],
     fail: false,
-    hold: undefined,
-    started: Promise.withResolvers(),
   };
   const server = createServer(async (req, res) => {
     let body = "";
@@ -68,11 +74,6 @@ async function fixture(t, { outputEnabled = false, memory = false } = {}) {
         ? "output"
         : "main";
     f.requests.push({ direction, request });
-    if (direction === "input" && f.hold) {
-      f.started.resolve();
-      await f.hold.promise;
-    }
-    if (res.destroyed) return;
     const text =
       direction === "main"
         ? "Public fixture answer."
@@ -94,7 +95,6 @@ async function fixture(t, { outputEnabled = false, memory = false } = {}) {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => {
-    f.hold?.resolve();
     for (const runtime of f.runtimes) await runtime.dispose();
     for (const session of f.sessions) session.dispose();
     server.closeAllConnections();
@@ -128,6 +128,7 @@ async function fixture(t, { outputEnabled = false, memory = false } = {}) {
       },
     ],
   });
+  f.modelRuntime = modelRuntime;
   f.create = async (
     manager = memory ? sdk.SessionManager.inMemory(dir) : sdk.SessionManager.create(dir, join(dir, "sessions")),
   ) => {
@@ -170,103 +171,69 @@ async function fixture(t, { outputEnabled = false, memory = false } = {}) {
 }
 
 test(
-  "real Pi: auxiliary receipts survive reload/resume/cache/tree but never alter native totals or context",
+  "real Pi: a translation is on Pi's bill once, also after a reload, a move in the tree and a resume",
   options,
   async (t) => {
     const f = await fixture(t, { outputEnabled: true });
     let { session, manager } = await f.create();
-    // ReadonlySessionManager is a type-level API contract, not a runtime sandbox.
-    // Do not use write methods even if the underlying object happens to expose them.
-    assert.doesNotMatch(
-      readFileSync(new URL("../pi/usage.mjs", import.meta.url), "utf8"),
-      /appendUsage|appendCustomEntry|writeFile|appendFile/,
-    );
     await session.prompt("请检查 `fixture.ts`");
     assert.deepEqual(
-      receipts(manager).map((row) => [row.direction, row.usage.totalTokens]),
+      bills(manager).map(({ provider, model, note, usage }) => [provider, model, note, usage.totalTokens]),
       [
-        ["input", 13],
-        ["output", 13],
+        ["usage-fixture", "local", "input", 13],
+        ["usage-fixture", "local", "output", 13],
       ],
     );
-    const stats = session.getSessionStats();
-    assert.equal(stats.tokens.total, 13, "Native totals include only the main assistant");
-    assert.ok(Math.abs(stats.cost - 0.000029) < 1e-12);
-    assert.equal(manager.getEntries().filter((row) => row.type === "usage").length, 0);
-    const firstAssistant = manager
-      .getEntries()
-      .find((row) => row.type === "message" && row.message.role === "assistant").id;
+    assert.equal(repliesOnTheBill(session), 3);
+    const firstAnswer = manager.getEntries().find((row) => row.message?.role === "assistant").id;
     await session.reload();
-    assert.equal(receipts(manager).length, 2);
+    assert.equal(repliesOnTheBill(session), 3);
     await session.prompt("请检查 `fixture.ts`");
-    assert.equal(f.requests.filter((r) => r.direction === "input").length, 1, "Cache reuse has no attempt");
-    assert.equal(receipts(manager).length, 3);
-    await session.navigateTree(firstAssistant);
-    assert.ok(manager.getBranch().filter((row) => row.customType === USAGE_ENTRY_TYPE).length < 3);
-    assert.match(summary(manager), /output: 2 attempts · 26 reported tokens/);
+    assert.equal(f.requests.filter(({ direction }) => direction === "input").length, 1, "the cache costs nothing");
+    assert.equal(repliesOnTheBill(session), 5);
+    await session.navigateTree(firstAnswer);
+    assert.equal(repliesOnTheBill(session), 5, "a branch the user left was paid for too");
     const file = manager.getSessionFile();
     session.dispose();
     ({ session, manager } = await f.create(f.SessionManager.open(file)));
-    assert.equal(receipts(manager).length, 3);
-    assert.equal(
-      session.getSessionStats().tokens.total,
-      26,
-      "Native accounting is whole-session too, but excludes Translator",
-    );
+    assert.equal(repliesOnTheBill(session), 5);
     await session.prompt("Continue using the original public answer.");
     for (const { direction, request } of f.requests)
-      if (direction === "main") {
-        assert.ok(!/请检查|公开测试回答|orbit.translator.usage|nativeAccounting/.test(JSON.stringify(request)));
-      }
-    const stored = readFileSync(file, "utf8")
-      .trim()
-      .split("\n")
-      .map(JSON.parse)
-      .filter((row) => row.customType === USAGE_ENTRY_TYPE);
-    assert.equal(stored.length, 4);
-    assert.ok(stored.every((row) => row.type === "custom" && row.data.nativeAccounting === false));
+      if (direction === "main")
+        assert.doesNotMatch(JSON.stringify(request.messages.slice(1)), /请检查|公开测试回答|usage/);
     assert.deepEqual(f.errors, []);
   },
 );
 
 test(
-  "real Pi: failed first input receipts are memory-only until a conversation row flushes, without a usage sidecar",
+  "real Pi: a first prompt that fails is paid for, and its cost is saved with the first message that follows",
   options,
   async (t) => {
     const f = await fixture(t),
       { session, manager } = await f.create();
     f.fail = true;
     await session.prompt("请检查 `first.ts`");
+    assert.equal(takeExitCode(), 1);
     assert.equal(session.messages.length, 0);
-    assert.deepEqual(
-      receipts(manager).map((r) => [r.status, r.usage.totalTokens]),
-      [
-        ["incomplete", 13],
-        ["incomplete", 13],
-      ],
-    );
-    assert.equal(existsSync(manager.getSessionFile()), false, "appendEntry does not force first-input durability");
-    assert.match(summary(manager), /before the first conversation message/);
-    await session.reload();
-    assert.equal(receipts(manager).length, 2, "In-process reload retains the manager's buffered entries");
+    assert.equal(repliesOnTheBill(session), 2);
     assert.equal(existsSync(manager.getSessionFile()), false);
+    await session.reload();
+    assert.equal(repliesOnTheBill(session), 2);
     f.fail = false;
     await session.prompt("English prompt creates the first conversation row.");
-    const file = manager.getSessionFile();
-    assert.equal(existsSync(file), true);
-    assert.equal(receipts(f.SessionManager.open(file)).length, 2);
-    assert.equal(session.getSessionStats().tokens.total, 13);
+    assert.equal(repliesOnTheBill(session), 3);
+    assert.equal(bills(f.SessionManager.open(manager.getSessionFile())).length, 2);
     assert.deepEqual(f.errors, []);
   },
 );
 
-test("real Pi no-session: receipts reload in memory without session/cache files", options, async (t) => {
+test("real Pi no-session: a translation is on the bill without a session or cache file", options, async (t) => {
   const f = await fixture(t, { memory: true }),
     { session, manager } = await f.create();
   await session.prompt("请检查 `memory.ts`");
   await session.reload();
   await session.prompt("请检查 `memory.ts`");
-  assert.equal(receipts(manager).length, 1);
+  assert.equal(repliesOnTheBill(session), 3, "one translation, two answers");
   assert.equal(manager.getSessionFile(), undefined);
   assert.equal(existsSync(join(f.dir, "history")), false);
   assert.equal(existsSync(join(f.dir, "sessions")), false);
@@ -275,35 +242,75 @@ test("real Pi no-session: receipts reload in memory without session/cache files"
 
 // Pi holds the branch while input hooks run, so tree navigation waits for the attempt.
 for (const boundary of ["reload", "replacement"])
-  test(`real Pi ${boundary}: pending attempts seal once under their original owner`, options, async (t) => {
-    const f = await fixture(t);
-    const runtime = await f.createAgentSessionRuntime(async ({ sessionManager }) => f.create(sessionManager), {
-      cwd: f.dir,
-      agentDir: join(f.dir, "agent"),
-      sessionManager: f.SessionManager.create(f.dir, join(f.dir, "sessions")),
-    });
-    f.runtimes.push(runtime);
-    const session = runtime.session,
-      manager = session.sessionManager;
-    await session.prompt("Seed a conversation without input translation.");
-    const target = manager.getLeafId();
-    await session.prompt("A second fixture turn.");
-    const leaf = manager.getLeafId();
-    f.hold = Promise.withResolvers();
-    const pending = session.prompt("请检查 `late.ts`");
-    await f.started.promise;
-    await assert.rejects(session.navigateTree(target), /Wait for the current response to finish/);
-    if (boundary === "reload") await session.reload();
-    else await runtime.newSession();
-    f.hold.resolve();
-    await pending;
-    assert.deepEqual(
-      receipts(manager).map((row) => [row.status, row.usage]),
-      [["interrupted", null]],
-    );
-    assert.equal(manager.getEntries().find((row) => row.customType === USAGE_ENTRY_TYPE).parentId, leaf);
-    assert.equal(receipts(f.SessionManager.open(manager.getSessionFile())).length, 1);
-    if (boundary === "replacement") assert.equal(receipts(runtime.session.sessionManager).length, 0);
-    assert.equal(f.requests.filter((r) => r.direction === "main").length, 2);
-    assert.deepEqual(f.errors, []);
-  });
+  test(
+    `real Pi ${boundary}: a request that is cut off stays on its session's bill and writes nothing else`,
+    options,
+    async (t) => {
+      const f = await fixture(t),
+        asked = Promise.withResolvers();
+      const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+      // Its last word, with what the question has cost, comes only after it was cancelled.
+      f.modelRuntime.registerProvider("cut-off-fixture", {
+        baseUrl: "http://127.0.0.1:9",
+        api: "cut-off-fixture",
+        apiKey: "local-test-only",
+        models: [
+          {
+            id: "slow",
+            name: "Slow",
+            reasoning: false,
+            input: ["text"],
+            cost: { input: 2, output: 3, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 128000,
+            maxTokens: 4096,
+          },
+        ],
+        streamSimple: ({ api, provider, id: model }, _context, { signal }) => {
+          const stream = createAssistantMessageEventStream();
+          const cost = { input: 2e-5, output: 9e-6, cacheRead: 0, cacheWrite: 0, total: COST };
+          const usage = { input: 10, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 13, cost };
+          const error = {
+            role: "assistant",
+            content: [],
+            api,
+            provider,
+            model,
+            usage,
+            stopReason: "aborted",
+            timestamp: 0,
+          };
+          signal.addEventListener("abort", () =>
+            setTimeout(() => stream.push({ type: "error", reason: "aborted", error }), 20),
+          );
+          asked.resolve();
+          return stream;
+        },
+      });
+      writeFileSync(process.env.TRANSLATOR_CONFIG, JSON.stringify({ provider: "cut-off-fixture", model: "slow" }));
+      const runtime = await f.createAgentSessionRuntime(async ({ sessionManager }) => f.create(sessionManager), {
+        cwd: f.dir,
+        agentDir: join(f.dir, "agent"),
+        sessionManager: f.SessionManager.create(f.dir, join(f.dir, "sessions")),
+      });
+      f.runtimes.push(runtime);
+      const { session } = runtime,
+        manager = session.sessionManager;
+      await session.prompt("Seed a conversation without input translation.");
+      const target = manager.getLeafId();
+      await session.prompt("A second fixture turn.");
+      const pending = session.prompt("请检查 `late.ts`");
+      await asked.promise;
+      await assert.rejects(session.navigateTree(target), /Wait for the current response to finish/);
+      if (boundary === "reload") await session.reload();
+      else await runtime.newSession();
+      await pending;
+      assert.deepEqual(
+        bills(manager).map(({ provider, note }) => [provider, note]),
+        [["cut-off-fixture", "input"]],
+      );
+      if (boundary === "replacement") assert.deepEqual(bills(runtime.session.sessionManager), []);
+      assert.equal(manager.getEntries().filter(({ type }) => type === "custom").length, 0);
+      assert.equal(f.requests.length, 2);
+      assert.deepEqual(f.errors, []);
+    },
+  );

@@ -23,7 +23,7 @@ export class Inspector {
     turn: ({ entryId }) => this.#turn(entryId),
     context: ({ blockId }) => this.#session.context.inspect(blockId),
     codemode: ({ callId, spanId }) => this.#session.codemode.inspect(callId, spanId),
-    agent: ({ agentKey }) => this.#session.agents.inspect(agentKey, this.#engine.mainAgent),
+    agent: ({ agentKey }) => this.#session.agents.inspect(agentKey),
     page: (question) => this.#page(question),
   };
 

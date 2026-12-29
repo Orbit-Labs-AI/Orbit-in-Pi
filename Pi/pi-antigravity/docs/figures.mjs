@@ -5,7 +5,7 @@ import { FULL, split } from "../../../scripts/pi/figures/grid.mjs";
 const STEPS = split({ x: 48, width: 744 }, 3, 45);
 const ROW = { height: 144, card: 88 };
 
-function processes({ arrow, card, chip, meter, pal, text }) {
+function processes({ arrow, card, chip, pal, text }) {
   const row = (y, title, tone) => [
     card({ x: FULL.x, y, width: FULL.width, height: ROW.height, tone }),
     text({ x: STEPS[0].x, cy: y + 22, value: title, size: 13, color: pal.muted }),
@@ -41,7 +41,7 @@ function processes({ arrow, card, chip, meter, pal, text }) {
       { en: "or boost, teamwork, goal", zh: "或 boost、teamwork、goal" },
     ),
     step(1, workflow, profile("orchestration"), { en: "with its own prompt and tools", zh: "用它自己的提示词和工具" }),
-    step(2, workflow, { en: "Workers", zh: "多个工作代理" }),
+    step(2, workflow, { en: "Workers", zh: "多个子代理" }),
     text({
       x: STEPS[2].right - 16,
       cy: workflow + 70,
@@ -50,9 +50,11 @@ function processes({ arrow, card, chip, meter, pal, text }) {
       color: pal.muted,
       anchor: "end",
     }),
-    split({ x: STEPS[2].x + 16, width: STEPS[2].width - 32 }, 3, 8).map(({ width, x }, index) =>
-      meter({ x, cy: workflow + 100, width, share: [0.85, 0.5, 0.65][index] }),
-    ),
+    [
+      [16, "parser"],
+      [85, "tests"],
+      [146, "docs"],
+    ].map(([x, name]) => chip({ x: STEPS[2].x + x, cy: workflow + 100, value: name })),
     next(0, workflow),
     next(1, workflow, { color: pal.solid }),
   ];

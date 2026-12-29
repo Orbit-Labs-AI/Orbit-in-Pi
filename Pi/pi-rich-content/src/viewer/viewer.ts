@@ -1,34 +1,27 @@
 import {
   isKeyRelease,
+  isKeyRepeat,
   matchesKey,
   type Component,
   type KeyId,
-  type TUI,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { IDLE_MS } from "../browser/pages.ts";
-import { ViewerBars, type Segment } from "./bars.ts";
+import { displayPath } from "../files/names.ts";
+import { asked, everything, type Above } from "./above.ts";
+import { CLOSE, FRAMED, hintsFor, ViewerBars, type Gallery, type Segment } from "./bars.ts";
 import type { Area } from "./camera.ts";
 import type { ChatLink } from "./chat-link.ts";
-import {
-  MIN_CHAT_COLUMNS,
-  MIN_PANEL_COLUMNS,
-  showsSame,
-  type ViewHost,
-  type View,
-  type DisplayState,
-} from "./display.ts";
-import { dockBeside, type Dock } from "./dock.ts";
+import { showsSame, type ViewHost, type View, type DisplayState, type Layout, type Placement } from "./display.ts";
 import type { MediaItem } from "./media.ts";
 import type { Stage, StageButton, StageHost } from "./stage.ts";
-import { OVER_STAGE, UNDER_STAGE, type Command } from "./viewer-keys.ts";
-
-export type Placement = "side" | "full";
+import { OVER_STAGE, togglesViewer, UNDER_STAGE, type Command } from "./viewer-keys.ts";
 
 interface ViewerOptions {
   readonly scope: ViewHost;
   readonly chat: ChatLink;
+  readonly layout: Layout;
   stage(item: MediaItem, host: StageHost): Stage;
   external(item: MediaItem): StageButton | undefined;
   copy(text: string): void;
@@ -48,20 +41,15 @@ export class Viewer implements Component {
   #view: View | undefined;
   #item: MediaItem | undefined;
   #stage: Stage | undefined;
+  #above: Above | undefined;
+  /** The first row of what stands over the stage. */
+  #aboveFrom = 0;
   #placement: Placement = "side";
-  #dock: Dock | undefined;
-  #finishFull: (() => void) | undefined;
-  /** The share of the screen the panel takes; the user drags it. */
-  #share = 0.5;
-  #terminalColumns = 0;
   #focused = false;
-  /** Who had the keyboard before the viewer took it. */
-  #before: Component | null = null;
-  /** Who had it when the viewer went over the whole screen. */
-  #under: Component | null = null;
-  #dragging = false;
+  /** Where the button went down. A drag belongs to it until its end, also over the bars and beside the viewer. */
+  #pressed: Stage | undefined;
   /** Set while the user has put it away: when that ends, and whether it had the keyboard. */
-  #away: { readonly end: NodeJS.Timeout; readonly keyboard: boolean } | undefined;
+  #away: { readonly end: NodeJS.Timeout | undefined; readonly keyboard: boolean; next?: View } | undefined;
 
   constructor(options: ViewerOptions) {
     this.#options = options;
@@ -73,29 +61,50 @@ export class Viewer implements Component {
 
   get state(): DisplayState {
     if (this.#away) return "away";
-    return this.#item && this.#mounted ? "shown" : "closed";
+    return this.#item && this.#options.layout.mounted ? "shown" : "closed";
   }
 
   get isOpen(): boolean {
     return this.state === "shown";
   }
 
-  setVisible(shown: boolean, keyboard: boolean): void {
+  setVisible(shown: boolean, keyboard: boolean, temporary = false): void {
     const away = this.#away;
     if (shown === !away) return;
     if (away) {
       clearTimeout(away.end);
       this.#away = undefined;
-      const focus = keyboard && away.keyboard;
-      if (this.#view && this.#item)
-        this.show({ ...this.#view, start: this.#item }, { placement: this.#placement, focus });
+      if (!this.#view || !this.#item) return;
+      const next = away.next ?? { ...this.#view, start: this.#item };
+      if (showsSame(this.#item, next.start)) this.#stage?.attach?.(this.#options.scope.surface.screen);
+      this.show(next, { placement: this.#placement, focus: keyboard && away.keyboard });
       return;
     }
-    this.#away = { end: setTimeout(() => this.close(), IDLE_MS).unref(), keyboard: this.#focused };
-    this.#releaseFocus();
-    this.#stage?.suspend?.();
-    this.#unmount();
+    this.#away = {
+      end: temporary ? undefined : setTimeout(() => this.close(), IDLE_MS).unref(),
+      keyboard: this.#focused,
+    };
+    this.#stage?.attach?.(undefined);
+    this.#options.layout.unmount();
     this.#options.scope.requestRender();
+  }
+
+  get holdsEscape(): boolean {
+    return !!(this.#above || this.#stage?.question || this.#stage?.holdsEscape);
+  }
+
+  async takesText(): Promise<boolean> {
+    await this.#stage?.released;
+    return this.holdsEscape || !!this.#stage?.editing;
+  }
+
+  /** Screen changes replace the picture slot, not the page, camera or stage. */
+  moved(): void {
+    if (!this.#item || this.#away) return;
+    this.#stage?.attach?.(this.#options.scope.surface.screen);
+    this.#placement = this.#options.layout.placement;
+    this.#options.layout.mount(this, this.#placement, this.#focused);
+    this.#changed();
   }
 
   get item(): MediaItem | undefined {
@@ -123,36 +132,30 @@ export class Viewer implements Component {
 
   /** Whether something else than the input field waits for the user's keys, such as a dialog of Pi or an extension. */
   get dialogOpen(): boolean {
-    const owner = this.#keyboard();
-    // Every input field Pi can use has this method, and none of its dialogs.
-    return owner !== null && owner !== this && !("getText" in owner);
+    return this.#options.layout.dialogOpen;
   }
 
-  /** Whether the screen has room for the chat and a panel, and Pi is in fullscreen mode. */
   canDock(): boolean {
-    const screen = this.#screen;
-    return (
-      !this.#options.scope.pane &&
-      screen?.mode === "fullscreen" &&
-      screen.terminal.columns >= MIN_CHAT_COLUMNS + MIN_PANEL_COLUMNS
-    );
+    return this.#options.layout.canDock();
   }
 
   area(placement: Placement): Area {
-    const { columns, rows } = this.#screen?.terminal ?? { columns: 80, rows: 24 };
-    const width = placement === "side" ? this.#panelColumns(columns) - 1 : columns;
+    const { columns, rows } = this.#options.scope.surface.screen?.terminal ?? { columns: 80, rows: 24 };
+    const width = placement === "side" ? this.#options.layout.width(columns) - 1 : columns;
     return { columns: width, rows: Math.max(1, rows - 2) };
   }
 
   /** Shows an item. `focus` also takes the keyboard; over the whole screen the viewer always has it. */
   show(view: View, options: { placement: Placement; focus: boolean }): void {
+    // A click can arrive before the terminal has lent the replacement screen.
+    if (this.#away) {
+      this.#away.next = view;
+      return;
+    }
     this.#view = view;
     this.#enter(view.start);
-    if (this.#away) return;
-    const placement = options.placement === "side" && this.canDock() ? "side" : "full";
-    if (!this.#mounted || placement !== this.#placement) this.#mount(placement);
-    else this.#under = this.#keyboard();
-    if (options.focus) this.#focus();
+    this.#options.layout.mount(this, options.placement, options.focus);
+    this.#placement = this.#options.layout.placement;
     this.#changed();
   }
 
@@ -166,13 +169,14 @@ export class Viewer implements Component {
     if (!this.#item && !this.#away) return;
     clearTimeout(this.#away?.end);
     this.#away = undefined;
-    this.#releaseFocus();
+    this.#pressed = undefined;
+    this.#clearAbove();
     this.#stage?.dispose();
     this.#stage = undefined;
     this.#item = undefined;
     this.#view = undefined;
     this.#bars.clearNotice();
-    this.#unmount();
+    this.#options.layout.unmount();
     this.#options.closed(dismissed);
     this.#options.scope.requestRender();
   }
@@ -182,39 +186,38 @@ export class Viewer implements Component {
   }
 
   render(width: number): string[] {
-    const screen = this.#screen;
+    const screen = this.#options.scope.surface.screen;
     const stage = this.#stage;
     if (!screen || !stage || !this.#item || this.#away || width < 1) return [];
-    this.#followTerminal(screen.terminal.columns);
     const height = Math.max(1, screen.terminal.rows);
-    const edge = this.#edge;
-    const columns = Math.max(1, width - edge);
-    // Back over the whole screen after a dialog, whose place the input field took: the keys belong to what is seen.
-    if (!edge && !this.#focused) {
-      queueMicrotask(() => {
-        if (this.#finishFull && !this.#focused) screen.setFocus(this);
-      });
-    }
-    this.#bars.begin();
-    if (height < 4) return [...stage.render({ columns, rows: height })];
-    const place = { edge, columns, row: height - 1 };
+    const columns = width;
+    const over = this.#aboveOf(stage);
+    const above = over?.view.render(columns);
+    if (height < FRAMED) return above ?? [...stage.render({ columns, rows: height })];
+    // A question is answered before anything else is done here; only the way out stays.
+    const isAsked = over?.asks !== undefined;
     const rows = stage.render({ columns, rows: height - 2 });
-    const footer = this.#bars.footer(place, {
-      stage,
-      key: this.#shortcut,
+    const count = this.#view?.count() ?? 0;
+    const { title, footer } = this.#bars.draw(columns, height, {
+      title: this.#item.title,
+      segments: this.#segments(stage).filter(({ rank }) => !isAsked || !rank),
+      gallery: isAsked ? undefined : this.#gallery,
+      status: stage.status(),
+      selection: stage.selectionBar?.(columns),
+      hints: hintsFor({
+        stage,
+        beside: this.placement === "side",
+        key: this.#shortcut,
+        focused: this.#hasKeyboard,
+        pane: this.#options.scope.pane,
+        count,
+      }),
       focused: this.#hasKeyboard,
-      pane: this.#options.scope.pane,
-      count: this.#view?.count() ?? 0,
+      more: isAsked ? undefined : () => this.more(),
     });
-    const lines = [
-      this.#bars.title(place, this.#item.title, this.#segments(stage), this.#hasKeyboard),
-      ...Array.from({ length: height - 1 - footer.length }, (_, index) => rows[index] ?? ""),
-      ...footer,
-    ];
-    if (!edge) return lines;
-    const color = this.#focused || this.#dragging ? "accent" : "borderMuted";
-    const border = this.#options.scope.ctx.ui.theme.fg(color, "│");
-    return lines.map((line) => border + line);
+    const below = above ?? footer;
+    this.#aboveFrom = height - below.length;
+    return [title, ...Array.from({ length: height - 1 - below.length }, (_, index) => rows[index] ?? ""), ...below];
   }
 
   /** Every row is made from the current state, so nothing is kept here. */
@@ -226,12 +229,23 @@ export class Viewer implements Component {
     const stage = this.#stage;
     if (!stage) return;
     // Only a page wants to know that a key was let go.
-    if (isKeyRelease(data)) {
-      if (stage.takesKeys) stage.key(data);
+    const above = this.#aboveOf(stage);
+    const select = this.#options.scope.settings.get("keys.select");
+    if (!above && stage.select && select && matchesKey(data, select as KeyId)) {
+      if (!isKeyRelease(data) && !isKeyRepeat(data)) stage.select();
       return;
     }
-    if (this.#isShortcut(data)) this.#options.chat.toggle();
-    else if (stage.question !== undefined || (stage.holdsEscape && matchesKey(data, "escape"))) {
+    if (isKeyRelease(data)) {
+      if (stage.takesKeys && !above) stage.key(data);
+      return;
+    }
+    const place = this.#options.scope.settings.get("keys.place");
+    if (place && matchesKey(data, place as KeyId)) this.#options.chat.move?.();
+    else if (togglesViewer(data, this.#shortcut)) this.#options.chat.toggle();
+    else if (above) {
+      if (above.asks === undefined && matchesKey(data, "f1")) this.more();
+      else above.view.handleInput(data);
+    } else if (stage.holdsEscape && matchesKey(data, "escape")) {
       stage.key(data);
       this.#changed();
     } else if (!stage.editing && matchesKey(data, "q")) this.close();
@@ -244,25 +258,34 @@ export class Viewer implements Component {
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const stage = this.#stage;
     if (!stage) return undefined;
-    const edge = this.#edge;
-    if (this.#dragging || (edge && event.x === 0 && event.type === "press")) return this.#divide(event);
-    const button = this.#bars.at(event.x, event.y);
-    this.#bars.hover(button);
-    if (event.y === 0 || event.y === event.height - 1) {
-      if (event.type === "click" && event.button === "left") button?.run();
+    const { type } = event;
+    const above = this.#aboveOf(stage);
+    const goesOn = type === "drag" || type === "release";
+    const onBar = event.y === 0 || event.y >= Math.min(this.#aboveFrom || event.height - 1, event.height - 1);
+    if (type === "press") this.#pressed = onBar ? undefined : stage;
+    if (goesOn ? this.#pressed !== stage : onBar || above) {
+      if (above && event.y >= this.#aboveFrom)
+        return above.view.handleMouse({ ...event, y: event.y - this.#aboveFrom }) ?? HANDLED;
+      this.#bars.hover(event);
+      if (type === "click" && event.button === "left") {
+        const button = this.#bars.at(event.x, event.y);
+        if (button) button();
+        else if (above && above.asks === undefined) this.more();
+      }
       return HANDLED;
     }
-    const area = { columns: event.width - edge, rows: event.height - 2 };
-    if (event.type === "press" && !this.#focused) this.#rememberFocus();
-    const inside = { ...event, x: event.x - edge, y: event.y - 1, width: area.columns, height: area.rows };
-    return stage.mouse(inside, area) ?? HANDLED;
+    // A pointer that moves without a button was let go of where nobody heard it.
+    if (type === "release" || type === "move") this.#pressed = undefined;
+    this.#bars.hover(undefined);
+    const area = { columns: event.width, rows: event.height - 2 };
+    const within = (at: number, size: number): number => Math.max(0, Math.min(size - 1, at));
+    const place = { x: within(event.x, area.columns), y: within(event.y - 1, area.rows) };
+    return stage.mouse({ ...event, ...place, width: area.columns, height: area.rows }, area) ?? HANDLED;
   }
 
   /** Gives the keyboard back to the chat; over the whole screen that closes the viewer. */
   leave(): void {
-    if (this.#options.scope.pane) this.#options.scope.pane.focusChat();
-    else if (this.#placement === "full") this.close(false);
-    else this.#releaseFocus();
+    this.#options.layout.leave();
   }
 
   step(by: number): void {
@@ -274,24 +297,50 @@ export class Viewer implements Component {
     this.#view?.select(index, (item) => this.#go(item));
   }
 
+  /** Shows everything the bars left out or shortened, or puts it away again. */
+  more(): void {
+    const stage = this.#stage;
+    if (!stage || !this.#item || stage.question) return;
+    const wasOpen = this.#above !== undefined;
+    this.#clearAbove();
+    if (wasOpen) return this.#changed();
+    const said = this.#bars.last;
+    const gallery = this.#gallery;
+    const steps: Segment[] = gallery
+      ? [
+          { label: "›", name: "Next", key: "ctrl+n", run: () => gallery.step(1) },
+          { label: "‹", name: "Previous", key: "ctrl+p", run: () => gallery.step(-1) },
+        ]
+      : [];
+    const item = this.#item;
+    const status = stage.status();
+    const path = "path" in item && item.path ? displayPath(item.path) : undefined;
+    const link = item.kind === "link" && !/^data:/i.test(item.href) ? item.href : undefined;
+    const address = path ?? link;
+    const above = everything(this.#ground, {
+      about: [item.title, address && !status.includes(address) && address, status, said && `Last message: ${said}`]
+        .filter(Boolean)
+        .join("\n"),
+      commands: [...steps, ...this.#segments(stage)],
+      closed: () => {
+        if (this.#above === above) this.#clearAbove();
+        this.#changed();
+      },
+    });
+    this.#above = above;
+    this.#changed();
+  }
+
   openOutside(): void {
     this.#external?.run();
   }
 
   togglePlacement(): void {
+    if (this.#options.layout.toggle) return this.#options.layout.toggle();
     if (this.#placement === "full" && !this.canDock()) return;
-    this.#releaseFocus();
-    this.#mount(this.#placement === "full" ? "side" : "full");
-    this.#focus();
+    this.#options.layout.mount(this, this.#placement === "full" ? "side" : "full", true);
+    this.#placement = this.#options.layout.placement;
     this.#changed();
-  }
-
-  get #screen(): TUI | undefined {
-    return this.#options.scope.surface.screen;
-  }
-
-  get #mounted(): boolean {
-    return this.#placement === "side" ? this.#dock?.mounted === true : this.#finishFull !== undefined;
   }
 
   /** Whether what the user types arrives here. */
@@ -299,8 +348,33 @@ export class Viewer implements Component {
     return this.#options.scope.pane?.focused ?? this.#focused;
   }
 
-  get #edge(): number {
-    return this.#placement === "side" ? 1 : 0;
+  get #ground() {
+    const { scope } = this.#options;
+    return {
+      look: () => scope.ctx.ui.theme,
+      // The title stays where it is, as long as there is one.
+      rows: () => {
+        const rows = scope.surface.screen?.terminal.rows ?? FRAMED;
+        return Math.max(1, rows < FRAMED ? rows : rows - 1);
+      },
+      redraw: () => this.#changed(),
+    };
+  }
+
+  /** A question of the stage comes before everything else that stands over it, and goes with its answer. */
+  #aboveOf(stage: Stage): Above | undefined {
+    const { question } = stage;
+    if (question?.text !== this.#above?.asks) {
+      this.#clearAbove();
+      if (question) this.#above = asked(this.#ground, question);
+    }
+    return this.#above;
+  }
+
+  #clearAbove(): void {
+    const above = this.#above;
+    this.#above = undefined;
+    above?.dispose();
   }
 
   get #external(): StageButton | undefined {
@@ -309,11 +383,6 @@ export class Viewer implements Component {
 
   get #shortcut(): string {
     return this.#options.scope.settings.get("keys.viewer");
-  }
-
-  #isShortcut(data: string): boolean {
-    // SAFETY: the setting accepts only modifiers with one key, which is what a KeyId is.
-    return this.#shortcut !== "" && matchesKey(data, this.#shortcut as KeyId);
   }
 
   #command(data: string, commands: readonly Command[]): boolean {
@@ -332,6 +401,7 @@ export class Viewer implements Component {
     const same = this.#item !== undefined && this.#stage !== undefined && showsSame(this.#item, item);
     this.#item = item;
     if (same) return;
+    this.#clearAbove();
     this.#stage?.dispose();
     this.#stage = this.#options.stage(item, {
       theme: () => this.#options.scope.ctx.ui.theme,
@@ -354,130 +424,40 @@ export class Viewer implements Component {
     return this.#item ? (this.#view?.index(this.#item.key) ?? -1) : -1;
   }
 
-  #panelColumns(terminal: number): number {
-    return Math.max(MIN_PANEL_COLUMNS, Math.min(terminal - MIN_CHAT_COLUMNS, Math.round(terminal * this.#share)));
+  get #gallery(): Gallery | undefined {
+    const of = this.#view?.count() ?? 0;
+    return of > 1 ? { at: this.#index + 1, of, step: (by) => this.step(by) } : undefined;
   }
 
-  #mount(placement: Placement): void {
-    this.#unmount();
-    this.#placement = placement;
-    const screen = this.#screen;
-    if (!screen) return;
-    this.#terminalColumns = screen.terminal.columns;
-    if (placement === "side") {
-      this.#dock = dockBeside(screen, this, this.#panelColumns(screen.terminal.columns));
-      if (this.#dock) return;
-      this.#placement = "full";
-    }
-    this.#cover();
-  }
-
-  #cover(): void {
-    let finished = false;
-    let done: (() => void) | undefined;
-    const finish = (): void => {
-      finished = true;
-      if (this.#finishFull === finish) this.#finishFull = undefined;
-      done?.();
-    };
-    this.#finishFull = finish;
-    this.#under = this.#keyboard();
-    // A dialog opens below the viewer and would wait there unseen, so the viewer is out of its way until it is answered.
-    const visible = (): boolean => !this.dialogOpen || this.#keyboard() === this.#under;
-    const { scope } = this.#options;
-    if (scope.pane) {
-      const screen = this.#screen;
-      if (screen && "setLayoutRoot" in screen && typeof screen.setLayoutRoot === "function") {
-        screen.setLayoutRoot(this);
-        screen.setFocus(this);
-        done = () => screen.setFocus(null);
-      }
-      return;
-    }
-    void scope.ctx.ui
-      .custom<void>(
-        (_screen, _theme, _keys, close) => {
-          done = () => close();
-          if (finished) queueMicrotask(done);
-          return this;
-        },
-        { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-left", visible } },
-      )
-      .catch(() => {
-        // Pi showed no overlay, so there is nothing to finish either.
-        if (this.#finishFull === finish) this.#finishFull = undefined;
-        this.reconcile();
-      });
-  }
-
-  #unmount(): void {
-    this.#dock?.remove();
-    this.#dock = undefined;
-    this.#finishFull?.();
-  }
-
-  /** Keeps the panel's share when the window changes; without room for both, the viewer closes. */
-  #followTerminal(columns: number): void {
-    if (this.#placement !== "side" || columns === this.#terminalColumns) return;
-    this.#terminalColumns = columns;
-    const dock = this.#dock;
-    queueMicrotask(() => {
-      if (dock !== this.#dock) return;
-      if (this.canDock()) dock?.resize(this.#panelColumns(columns));
-      else this.close(false);
-    });
-  }
-
-  #keyboard(): Component | null {
-    // SAFETY: a method of Pi's screens that the TUI type does not name; it is checked by the optional call.
-    const screen = this.#screen as (TUI & { getFocusedComponent?(): Component | null }) | undefined;
-    return screen?.getFocusedComponent?.() ?? null;
-  }
-
-  #rememberFocus(): void {
-    const owner = this.#keyboard();
-    if (owner !== this) this.#before = owner;
-  }
-
-  #focus(): void {
-    if (this.#placement !== "side" || this.#focused) return;
-    this.#rememberFocus();
-    this.#screen?.setFocus(this);
-  }
-
-  #releaseFocus(): void {
-    if (this.#placement === "side" && this.#focused && this.#before) this.#screen?.setFocus(this.#before);
-    this.#before = null;
-  }
-
-  /** Dragging the panel's edge changes its share; the chat is laid out again once the button is let go. */
-  #divide(event: TuiMouseEvent): TuiMouseEventResult {
-    if (event.type === "press") this.#dragging = true;
-    else if (event.type === "release") {
-      this.#dragging = false;
-      const columns = this.#screen?.terminal.columns ?? 0;
-      if (columns) this.#share = Math.max(0.2, Math.min(0.8, (columns - event.screenX) / columns));
-      this.#dock?.resize(this.#panelColumns(columns));
-    }
-    return { handled: true, capture: event.type === "press", render: true };
-  }
-
+  /** What can be done here. A button that has no room in the title is found behind "More", with its key. */
   #segments(stage: Stage): Segment[] {
-    const count = this.#view?.count() ?? 0;
+    const { chat, scope } = this.#options;
     const external = this.#external;
-    const placement = this.#placement === "side" ? "Full" : "Side";
+    const isSide = this.#placement === "side";
+    const full = isSide ? { label: "Full", name: "Over the whole screen" } : { label: "Side", name: "Beside the chat" };
+    const place = scope.pane
+      ? { label: "Dock", name: "Into Pi's own window" }
+      : { label: "Pane", name: "Into a pane of its own" };
     return [
-      ...(count > 1
+      ...stage.buttons.map((button) => ({ ...button, rank: 4 })),
+      ...(stage.select
         ? [
-            { label: "‹", rank: 1, run: () => this.step(-1) },
-            { label: `${this.#index + 1}/${count}`, rank: 1 },
-            { label: "›", rank: 1, run: () => this.step(1) },
+            {
+              label: stage.selecting ? "Done" : "Select",
+              name: stage.selecting ? "Leave block selection" : "Select blocks",
+              key: scope.settings.get("keys.select"),
+              rank: 2,
+              run: () => {
+                if (!this.#hasKeyboard) this.#options.layout.focus();
+                stage.select?.();
+              },
+            },
           ]
         : []),
-      ...stage.buttons.map((button) => ({ label: button.label, rank: 4, run: () => button.run() })),
-      ...(this.#edge || this.canDock() ? [{ label: placement, rank: 3, run: () => this.togglePlacement() }] : []),
-      ...(external ? [{ label: external.label, rank: 2, run: () => external.run() }] : []),
-      { label: "Close", rank: 0, run: () => this.close() },
+      ...(isSide || this.canDock() ? [{ ...full, rank: 3, key: "alt+enter", run: () => this.togglePlacement() }] : []),
+      ...(external ? [{ ...external, rank: 2, key: "ctrl+o" }] : []),
+      ...(chat.move ? [{ ...place, rank: 1, key: scope.settings.get("keys.place"), run: chat.move }] : []),
+      { label: CLOSE, ...(stage.takesKeys ? {} : { key: "q" }), run: () => this.close() },
     ];
   }
 }

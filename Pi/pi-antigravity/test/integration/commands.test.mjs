@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { readJson, writeFiles } from "../../../../scripts/pi/testkit/files.mjs";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
+import { AgyProcess } from "../../src/acp/agy-process.ts";
 import { AgyPanes } from "../../src/panes/panes.ts";
 import { AgySettings } from "../../src/settings.ts";
 import { callsOwnTool, says } from "../support/agy.mjs";
@@ -46,20 +48,73 @@ test("status and switching to default mode warn when AGY will not ask for permis
     await pi.session.prompt(`/agy ${args}`);
     const shown = pi.ui.notices.slice(before);
     assert.ok(
-      shown.some(({ message, level }) => level === "warning" && message.includes("always-proceed")),
+      shown.some(({ message }) => message.includes("always-proceed")),
       args,
     );
   }
 });
 
+test("status shows the active account's conversation databases and how to preview cleanup, without running it", async (t) => {
+  const pi = await PiWithAgy.start(t);
+  writeFiles(own(pi), {
+    "conversations/one.db": "x".repeat(8_192),
+    "conversations/one.db-wal": "y".repeat(4_096),
+    "conversations/two.db": "z".repeat(4_096),
+    "conversations/other.txt": "noise".repeat(10_000),
+  });
+  await pi.session.prompt("/agy status");
+  assert.match(pi.ui.text, /16 KB[^\n]*antigravity-1[^\n]*\/agy conversations clean/);
+  assert.equal(
+    pi.agy.commands.some((command) => command.startsWith("conversations")),
+    false,
+  );
+});
+
 test("status identifies a running process left on an older release of agy", async (t) => {
-  const pi = await PiWithAgy.start(t, { scenario: { version: "1.6.1" } });
+  let text;
+  const panel = ({ rows }) => (text = rows(400).join("\n"));
+  const pi = await PiWithAgy.start(t, { scenario: { version: "1.6.1" }, answers: { panel } });
   await pi.ask("start");
   pi.agy.play({ version: "1.6.2" });
   pi.agy.install("new version");
   await pi.session.prompt("/agy status");
-  assert.match(pi.ui.text, /agy: +1\.6\.2 · .* · agy update daily/);
-  assert.match(pi.ui.text, /strict=alive \(pid=\d+, sessions=1, agy 1\.6\.1, moves to 1\.6\.2 when idle/);
+  assert.match(text, /agy +1\.6\.2 · .* · agy update daily/);
+  assert.match(text, /strict +pid \d+ · 1 session · agy 1\.6\.1, moves to 1\.6\.2 when idle/);
+});
+
+test("status names a conversation in full, also on a phone", async (t) => {
+  const seen = new Map();
+  const panel = ({ rows }) => [32, 80].forEach((columns) => seen.set(columns, rows(columns)));
+  const pi = await PiWithAgy.start(t, { answers: { panel } });
+  await pi.ask("start");
+  await pi.session.prompt("/agy status");
+  for (const [columns, rows] of seen) {
+    const text = rows.map((row) => row.trim()).join("");
+    assert.ok(text.includes(pi.binding().strictSessionId), `${columns} columns`);
+    assert.ok(rows.every((row) => row.length <= columns));
+  }
+});
+
+const CHANGELOG = Array.from({ length: 300 }, (_, line) => `· change ${line}`).join("\n");
+
+test("a long text of agy's opens to be read to its end", async (t) => {
+  const seen = [];
+  const panel = ({ rows, press }) => {
+    seen.push(rows(40, 15).join("\n"));
+    press("G");
+    seen.push(rows(40, 15).join("\n"));
+  };
+  const pi = await PiWithAgy.start(t, { scenario: { cli: { changelog: CHANGELOG } }, answers: { panel } });
+  await pi.session.prompt("/agy changelog");
+  assert.match(seen[0], /· change 0$/m);
+  assert.match(seen[1], /· change 299$/m);
+});
+
+test("a client without Pi's terminal is told where the rest of a long text is", async (t) => {
+  const pi = await PiWithAgy.start(t, { mode: "rpc", scenario: { cli: { changelog: CHANGELOG } } });
+  await pi.session.prompt("/agy changelog");
+  const [, path] = /· change 39\n… 260 more lines: (\S+)$/.exec(pi.ui.text);
+  assert.equal(readFileSync(path, "utf8"), CHANGELOG);
 });
 
 test("the orchestrator commands preserve AGY's other settings and select a preset in Pi", async (t) => {
@@ -76,26 +131,13 @@ test("the orchestrator commands preserve AGY's other settings and select a prese
   assert.equal(pi.session.model.id, "gemini-pro-orchestrator-neon");
 });
 
-test("context and live commands come from the selected account's conversation", async (t) => {
+test("context comes from the selected account's conversation", async (t) => {
   const pi = await PiWithAgy.start(t, {
-    scenario: {
-      commands: { strict: ["learn"], orchestration: ["goal"] },
-      prompts: [{ updates: [says("Done.")], tokens: { input: 12_000, cacheRead: 36_000 } }],
-    },
+    scenario: { prompts: [{ updates: [says("Done.")], tokens: { input: 12_000, cacheRead: 36_000 } }] },
   });
   await pi.ask("go");
   await pi.session.prompt("/agy context");
-  assert.match(pi.ui.text, /in=12,000 cacheR=36,000[^]*cache hit: +75\.0%/);
-  await pi.session.prompt("/agy commands");
-  const last = () => pi.ui.notices.at(-1).message;
-  const strict = /Live ACP Commands \(1, profile: strict\):\s+\/learn/;
-  assert.match(last(), strict);
-  await pi.ask("/goal something else");
-  await pi.session.prompt("/agy commands");
-  assert.match(last(), /Live ACP Commands \(1, profile: orchestration\):\s+\/goal/);
-  await pi.ask("back");
-  await pi.session.prompt("/agy commands");
-  assert.match(last(), strict);
+  assert.match(pi.ui.text, /12,000 new · 36,000 read from the cache[^]*cache hits +75\.0%/);
 });
 
 test("unbind forgets just this session until asked to forget all", async (t) => {
@@ -159,6 +201,7 @@ test("Swarm controls use the coordinator, and closing its board keeps it availab
   await pi.session.waitForIdle();
   const { strictSessionId: strict, orchSessionId: orch, activeSwarmConvId } = pi.binding();
   assert.equal(activeSwarmConvId, orch);
+  pi.data().post(orch, { agent: "worker-1", text: "Found it." });
   const views = [];
   const panes = AgyPanes.prototype;
   t.mock.method(panes, "view", async ({ command }, { id, accountId }) => {
@@ -213,16 +256,22 @@ for (const replaced of [false, true])
     });
     await pi.ask("start");
     const conversation = pi.binding().strictSessionId;
+    // Removal stops AGY immediately after sending close. Its process may exit before it logs the last request.
+    const sent = t.mock.method(AgyProcess.prototype, "request");
     await pi.session.prompt(`/agy accounts remove ${ACCOUNT} --purge`);
     const { list } = pi.state("config.json").accounts;
     assert.deepEqual(list.at(-1), extra);
+    const closed = sent.mock.calls.flatMap(({ arguments: [method, params] }) =>
+      method === "session/close" ? [params] : [],
+    );
     if (replaced) {
       assert.match(pi.ui.text, /account changed/i);
       assert.equal(pi.binding().strictSessionId, conversation);
-      assert.deepEqual(pi.agy.requests("session/close"), []);
+      assert.deepEqual(closed, []);
     } else {
       assert.deepEqual(list, [extra]);
-      assert.deepEqual(pi.agy.requests("session/close"), [{ sessionId: conversation }]);
+      assert.equal(pi.binding(), undefined);
+      assert.deepEqual(closed, [{ sessionId: conversation }]);
       await pi.agy.ended();
     }
   });

@@ -1,4 +1,4 @@
-import { SettingsManager, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord, type JsonRecord } from "../json.ts";
 
 type Storage = Parameters<typeof SettingsManager.fromStorage>[0];
@@ -15,7 +15,7 @@ interface Internals {
  * Pi replaces changed arrays whole, so a write from an older copy would undo what another session changed. This manager
  * refuses such a write inside Pi's own lock.
  */
-export function guardedSettings(ctx: ExtensionCommandContext, agentDir: string): SettingsManager {
+export function guardedSettings(ctx: ExtensionContext, agentDir: string): SettingsManager {
   const options = { projectTrusted: ctx.isProjectTrusted() };
   const settings = SettingsManager.create(ctx.cwd, agentDir, options);
   const { storage } = settings as unknown as Internals;

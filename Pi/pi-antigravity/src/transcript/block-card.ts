@@ -1,8 +1,18 @@
 import type { AcpContentBlock } from "../acp/types.ts";
-import { asRecord, asString, firstString } from "../values.ts";
-import { joined, type View } from "./view.ts";
+import type { ContentEvent } from "../entries.ts";
+import { formatBytes } from "../kit/text.ts";
+import { joined } from "../text/lines.ts";
+import { asRecord, asString, finiteNumber, firstString } from "../values.ts";
+import { indented, type Part } from "./card.ts";
+import { handed } from "./speakers.ts";
+import type { View } from "./view.ts";
 
-const bytesIn = (base64: string): number => Math.floor((base64.length * 3) / 4);
+/** Sessions of releases up to 0.1.0 hold the data itself, later ones how long it was. */
+function sizeOf({ bytes, data, blob }: Record<string, unknown>): string {
+  const base64 = asString(data) ?? asString(blob);
+  const size = finiteNumber(bytes) ?? (base64 === undefined ? undefined : Buffer.byteLength(base64, "base64"));
+  return size === undefined ? "" : `(${formatBytes(size)})`;
+}
 
 interface Described {
   readonly about: string;
@@ -12,16 +22,13 @@ interface Described {
 function describe(block: AcpContentBlock): Described {
   const raw: Record<string, unknown> = block;
   const { type } = block;
-  const [mimeType, data, uri] = [asString(raw.mimeType), asString(raw.data) ?? "", asString(raw.uri) ?? ""];
-  if (type === "image" || type === "audio") {
-    const size = data && `(${(bytesIn(data) / 1024).toFixed(1)} KB)`;
-    return { about: joined(type, mimeType ?? `${type}/*`, size) };
-  }
+  const [mimeType, uri] = [asString(raw.mimeType), asString(raw.uri) ?? ""];
+  if (type === "image" || type === "audio") return { about: joined(type, mimeType ?? `${type}/*`, sizeOf(raw)) };
   if (type === "resource") {
     const resource = asRecord(raw.resource);
-    const [text, blob, kind] = [asString(resource.text), asString(resource.blob), asString(resource.mimeType)];
-    const details = text || (blob === undefined ? "" : `[binary blob: ${bytesIn(blob)} bytes]`);
-    return { about: joined(asString(resource.uri) || "resource", kind && `(${kind})`), details };
+    const [text, kind] = [asString(resource.text), asString(resource.mimeType)];
+    const about = joined(asString(resource.uri) || "resource", kind && `(${kind})`, !text && sizeOf(resource));
+    return { about, details: text ?? "" };
   }
   if (type === "resource_link") {
     const title = firstString(raw.title, raw.name, uri) ?? type;
@@ -30,11 +37,11 @@ function describe(block: AcpContentBlock): Described {
   return { about: `${type || "unknown"} block`, details: JSON.stringify(block, null, 2) };
 }
 
-export function blockCard(block: AcpContentBlock | undefined, view: View): string[] {
-  if (!block) return [`📎 ${view.title("Attachment")}`];
-  const { about, details = "" } = describe(block);
+export function blockCard(event: ContentEvent, view: View): Part[] {
+  if (!event.block) return [handed(event, view, view.title("attachment"))];
+  const { about, details = "" } = describe(event.block);
   return [
-    `📎 ${view.title("AGY attachment")} ${view.muted(about)}`,
-    ...view.details(() => (details.length ? view.block(details, "toolOutput") : [])),
+    handed(event, view, view.title("attachment"), view.muted(about)),
+    ...view.details(() => (details.length ? view.block(details, "toolOutput").map((line) => indented(line)) : [])),
   ];
 }

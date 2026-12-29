@@ -1,3 +1,4 @@
+import { STYLES } from "./ooxml.mjs";
 import { zip } from "./zip.mjs";
 
 const SCHEMAS = "http://schemas.openxmlformats.org";
@@ -41,8 +42,14 @@ function chart({ categories, values, color, copies }) {
 
 const DRAWING = `<xdr:wsDr xmlns:xdr="${SCHEMAS}/drawingml/2006/spreadsheetDrawing" xmlns:a="${SCHEMAS}/drawingml/2006/main"><xdr:twoCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>6</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>6</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="${SCHEMAS}/drawingml/2006/chart"><c:chart xmlns:c="${SCHEMAS}/drawingml/2006/chart" xmlns:r="${RELATIONS}" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>`;
 
-/** A workbook of rows of values; a text that begins with "=" is a formula. The chart is on the first sheet. */
-export function workbook(sheets, { asks = true, formula = openpyxl, names = {}, series, change = (xml) => xml } = {}) {
+/**
+ * A workbook of rows of values; a text that begins with "=" is a formula. The chart is on the first sheet. `drawn` is for
+ * the engine that shows it.
+ */
+export function workbook(
+  sheets,
+  { asks = true, formula = openpyxl, names = {}, series, change = (xml) => xml, drawn = false } = {},
+) {
   const parts = Object.entries(sheets).map(([, rows], n) => {
     const data = rows
       .map(
@@ -63,6 +70,7 @@ export function workbook(sheets, { asks = true, formula = openpyxl, names = {}, 
   return zip({
     "[Content_Types].xml": `<Types xmlns="${SCHEMAS}/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${override("xl/workbook.xml", "spreadsheetml.sheet.main")}${parts.map((_, n) => override(`xl/worksheets/sheet${n + 1}.xml`, "spreadsheetml.worksheet")).join("")}${series ? override("xl/drawings/drawing1.xml", "drawing") + override("xl/charts/chart1.xml", "drawingml.chart") : ""}</Types>`,
     "_rels/.rels": relationships([["officeDocument", "xl/workbook.xml"]]),
+    ...(drawn ? { "xl/styles.xml": STYLES } : {}),
     "xl/workbook.xml": `<workbook xmlns="${MAIN}" xmlns:r="${RELATIONS}"><sheets>${listed.join("")}</sheets><definedNames>${defined.join("")}</definedNames><calcPr calcId="124519"${asks ? ' fullCalcOnLoad="1"' : ""}/></workbook>`,
     "xl/_rels/workbook.xml.rels": relationships(parts.map((_, n) => ["worksheet", `worksheets/sheet${n + 1}.xml`])),
     ...Object.fromEntries(parts.map((part, n) => [`xl/worksheets/sheet${n + 1}.xml`, part])),

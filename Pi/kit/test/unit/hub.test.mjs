@@ -55,6 +55,25 @@ test("a mistake is a hint, a failure an error, and neither reaches Pi as an exce
   await hub().run("fail hard", ctx);
 });
 
+test("help stands in two columns where there is room, and else each description below its command", async (t) => {
+  t.after(() => delete process.stdout.columns);
+  const at = async (columns, mode) => {
+    Object.defineProperty(process.stdout, "columns", { value: columns, configurable: true });
+    const { ctx, record } = recordingContext("/", { mode });
+    await hub().run("help", ctx);
+    return record.notices[0].message.split("\n");
+  };
+  assert.ok((await at(100, "tui")).some((row) => /^  help +List every subcommand$/.test(row)));
+  const narrow = await at(32, "tui");
+  const below = narrow.indexOf("  help") + 1;
+  assert.ok(below > 0 && /^    List every subcommand$/.test(narrow[below]), narrow.join("\n"));
+  assert.ok(narrow.slice(1).every((row) => row.length <= 30));
+  assert.ok(
+    (await at(32, "rpc")).some((row) => /^  help +List every subcommand$/.test(row)),
+    "a program wraps by itself",
+  );
+});
+
 test("help and completion come from the same list", async () => {
   const { ctx, record } = recordingContext("/");
   await hub().run("help", ctx);
@@ -130,7 +149,7 @@ test("former names expand once but never appear in help or completion", async ()
   );
   await sampleHub.run("OLD keep   spaces", ctx);
   assert.deepEqual(ran, ["close keep   spaces"]);
-  assert.doesNotMatch(sampleHub.help, /old/);
+  assert.doesNotMatch(await sampleHub.help(80), /old/);
   assert.equal(await sampleHub.complete("o"), null);
   await sampleHub.run("loop", ctx);
   await sampleHub.run("constructor", ctx);

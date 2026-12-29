@@ -30,7 +30,7 @@ interface ArtifactToolHost {
   opening(picture: boolean): string;
   /** The line below an artifact in the transcript, on how to see it again. */
   returning(picture: boolean): string;
-  present(artifact: ArtifactPage, wants: { picture: boolean }): Promise<ArtifactReport>;
+  present(artifact: ArtifactPage, wants: { picture: boolean }, signal?: AbortSignal): Promise<ArtifactReport>;
   pictures(): boolean;
   online(): boolean;
 }
@@ -113,13 +113,13 @@ export function artifactTool(
       signal?.throwIfAborted();
       if ((html === undefined) === (path === undefined))
         throw new Error("Pass either html for a new page or path for a file, not both.");
-      const session = ctx.sessionManager.getSessionId();
+      const { sessionManager } = ctx;
       let name = plainLine(title ?? "").trim();
       let file: string;
       if (html === undefined) file = await shownFile(path ?? "", ctx.cwd);
       else {
-        name ||= pageTitle(html) || (await freeTitle(host.agentDir, session));
-        file = await artifactFile(host.agentDir, session, name);
+        name ||= pageTitle(html) || (await freeTitle(host.agentDir, sessionManager));
+        file = await artifactFile(host.agentDir, sessionManager, name);
         await withFileMutationQueue(file, () => {
           signal?.throwIfAborted();
           return saveArtifact(file, { title: name, html });
@@ -136,12 +136,16 @@ export function artifactTool(
       onUpdate?.({ content: [{ type: "text", text: "Rendering the page…" }], details });
       const picture = host.pictures() && ctx.model?.input.includes("image") !== false;
       const report = await unlessAborted(
-        () => host.present({ file, title: details.title, generated }, { picture }),
+        () => host.present({ file, title: details.title, generated }, { picture }, signal),
         signal,
       );
       const text = reportText(details, report, host.opening(report.picture !== undefined));
       return {
-        details: { ...details, problems: report.problems },
+        details: {
+          ...details,
+          problems: report.problems,
+          ...(typeof report.place === "object" ? { unavailable: report.place.unavailable } : {}),
+        },
         content: [
           { type: "text", text },
           ...(report.picture ? [{ type: "image" as const, data: report.picture, mimeType: "image/png" }] : []),
@@ -151,7 +155,9 @@ export function artifactTool(
 
     renderCall({ html, path, title }, theme, context) {
       const line = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-      const writing = typeof html === "string" && !context.argsComplete;
+      // Pi replays completed results with argsComplete still false.
+      const writing =
+        typeof html === "string" && context.isPartial && !context.argsComplete && !context.executionStarted;
       const written = writing ? theme.fg("dim", ` writing… ${formatBytes(Buffer.byteLength(html))}`) : "";
       const name = typeof title === "string" ? title : typeof path === "string" ? displayPath(path) : "";
       line.setText(

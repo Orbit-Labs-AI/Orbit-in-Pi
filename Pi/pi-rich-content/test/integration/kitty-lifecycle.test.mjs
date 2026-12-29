@@ -186,6 +186,7 @@ function session(t, { fullscreen, image, size = [80, 24], deferred = false }) {
     placeholders: () => true,
     foreground: () => "#eeeeee",
     surface: () => host.mode,
+    columns: () => terminal.columns,
     math: (request) => {
       requests++;
       if (cache) return cache.get(request);
@@ -311,11 +312,7 @@ test("a resize keeps the images of formulas that still fit", async (t) => {
   const s = session(t, { fullscreen: true, image: pngOf(72, 36) });
   for (let n = 0; n < 5; n++) await s.answer(30);
   const before = s.requests;
-  t.after(() => {
-    delete process.stdout.columns;
-  });
   for (const columns of [100, 60]) {
-    Object.defineProperty(process.stdout, "columns", { value: columns, configurable: true });
     s.terminal.columns = columns;
     await s.show();
     assert.equal(s.requests, before, "nothing is typeset again");

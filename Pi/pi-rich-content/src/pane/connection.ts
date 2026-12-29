@@ -4,11 +4,14 @@ import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ArtifactReport } from "../artifacts/report.ts";
 import { TemporaryFiles, ownedFolder } from "../files/temporary.ts";
+import type { SessionScope } from "../host/scope.ts";
 import { JobQueue } from "../kit/process-state.ts";
 import { photoStamp, type PhotoFile } from "../pictures/photo.ts";
 import { PHOTO_LIMITS } from "../pictures/raster.mjs";
+import { fitsBeside } from "../viewer/display.ts";
 import type { MediaItem, PageItem } from "../viewer/media.ts";
-import { launch, type Launch, type Program } from "./launch.ts";
+import type { Stand } from "../viewer/saved-view.ts";
+import { launch, type Destination, type Launch, type Program } from "./process.ts";
 import { receive, send, toChat, type Position, type ToChat, type ToViewer } from "./protocol.ts";
 
 const CONNECT_MS = 5_000;
@@ -20,6 +23,7 @@ const closed = "The viewer has closed.";
 interface Listener {
   message(value: ToChat): void;
   lost(): void;
+  changed?(): void;
 }
 
 /**
@@ -44,6 +48,7 @@ export class Connection {
   #away = false;
   /** Whether it is out of the way by now. */
   #hidden = false;
+  readonly #life = new AbortController();
   #disposed = false;
   #listener: Listener | undefined;
   #dismissed = false;
@@ -51,6 +56,11 @@ export class Connection {
   #heldBytes = 0;
   #overflow = false;
   #pendingPing = false;
+  #hungUp = false;
+  #parked = false;
+  #narrow: NodeJS.Timeout | undefined;
+  #press = 0;
+  #lastMove = 0;
   #timer: NodeJS.Timeout | undefined;
 
   private constructor(options: Launch, start: typeof launch, timeout: number) {
@@ -73,7 +83,22 @@ export class Connection {
       const listening = new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
       const started = listening.then(async () => {
         if (this.#disposed) return;
-        const program = await start(options, socket);
+        const program = await start(options, socket, {
+          signal: this.#life.signal,
+          away: () => this.#away,
+          toggle: () => this.#deliver({ type: "toggle" }),
+          send: (message) => this.send(message),
+          hide: (temporary) => void this.setVisible(false, false, temporary),
+          changed: () => {
+            this.#followRoom();
+            this.#listener?.changed?.();
+          },
+          ended: (dismissed) => {
+            this.#hungUp = true;
+            this.#dismissed = dismissed;
+            void this.dispose();
+          },
+        });
         if (this.#disposed) await program.close();
         else this.#program = program;
       });
@@ -102,24 +127,109 @@ export class Connection {
   }
 
   /** A press counts at once, even while the pane opens or another move is under way: only the last one matters then. */
-  setVisible(shown: boolean, keyboard: boolean): Promise<void> {
+  setVisible(shown: boolean, keyboard: boolean, temporary = false): Promise<void> {
+    const press = ++this.#press;
+    this.#parked = temporary;
     this.#away = !shown;
+    // The terminal takes a while to close a pane. Whoever quits meanwhile has hidden the viewer all the same.
+    this.#listener?.changed?.();
     return this.#moves.run(async () => {
-      const away = this.#away;
-      const { hide, show } = this.#program ?? {};
-      if (!this.live || !hide || !show || away === this.#hidden) return;
-      const tell = () => this.send({ type: "visibility", shown: !away });
+      const away = !shown;
+      const screens = this.#program?.screens;
+      if (press !== this.#press || !this.live || !screens || away === this.#hidden) return;
+      const tell = (wait?: boolean) =>
+        this.send({
+          type: "visibility",
+          shown,
+          ...(temporary ? { temporary: true } : {}),
+          ...(wait ? { wait } : {}),
+        });
       try {
-        await (away ? hide(tell) : show(tell, keyboard));
+        await (away ? screens.hide(tell) : screens.show(tell, keyboard));
         this.#hidden = away;
+        this.#listener?.changed?.();
+        if (away) this.#followRoom();
       } catch {
         // It stays where it is, with all that is in it, and the next press tries again.
-        this.#away = this.#hidden;
+        if (press === this.#press) this.#away = this.#hidden;
+        this.#listener?.changed?.();
         this.send({ type: "visibility", shown: away });
         const wish = away ? "hide the viewer" : "bring the viewer back";
         this.#deliver({ type: "notice", text: `The terminal could not ${wish}. Try again.` });
       }
     });
+  }
+
+  get hungUp(): boolean {
+    return this.#hungUp;
+  }
+
+  /** Nowhere once the user has hidden it. One that lost its place, as in a narrow window, is still wanted there. */
+  get stand(): Stand | undefined {
+    return this.#away && !this.#parked ? undefined : this.#program?.screens?.stand;
+  }
+
+  get driver(): Destination | undefined {
+    return this.#program?.screens?.driver;
+  }
+
+  move(driver: Destination, keyboard: boolean): Promise<void> {
+    this.#parked = false;
+    // A move also requests to show the page. A later hide changes visibility, not its destination.
+    const press = ++this.#press;
+    this.#lastMove = press;
+    this.#away = false;
+    return this.#moves.run(async () => {
+      const screens = this.#program?.screens;
+      if (press !== this.#lastMove || !this.live || !screens) return;
+      try {
+        await screens.move(driver, this.#hidden, keyboard);
+        this.#hidden = false;
+        this.#listener?.changed?.();
+      } catch (error) {
+        if (press === this.#press) this.#away = this.#hidden;
+        throw error;
+      }
+    });
+  }
+
+  reseat(driver: Destination): void {
+    void this.#moves.run(() => {
+      if (this.#hidden) this.#program?.screens?.reseat(driver);
+    });
+  }
+
+  /** The shortcut after a chat selection can arrive in the same terminal read. */
+  leave(): void {
+    this.#program?.screens?.leave();
+  }
+
+  reconcile(): void {
+    this.#program?.screens?.reconcile();
+    this.#followRoom();
+  }
+
+  #followRoom(): void {
+    const screens = this.#program?.screens;
+    if (!screens || !this.live) return;
+    if (fitsBeside(screens.room) || !screens.beside || this.#away) {
+      clearTimeout(this.#narrow);
+      this.#narrow = undefined;
+      if (this.#parked && this.#hidden && fitsBeside(screens.room)) void this.setVisible(true, false);
+      return;
+    }
+    this.#narrow ??= setTimeout(() => {
+      this.#narrow = undefined;
+      if (!this.#away && !fitsBeside(screens.room)) void this.setVisible(false, false, true);
+    }, 1000).unref();
+  }
+
+  pause(): void {
+    this.#program?.screens?.pause();
+  }
+
+  resume(scope: SessionScope): void {
+    this.#program?.screens?.resume(scope);
   }
 
   get dismissed(): boolean {
@@ -145,7 +255,8 @@ export class Connection {
   }
 
   send(message: ToViewer): void {
-    if (this.#early) this.#early.push(message);
+    if (this.#early && message.type === "screen") this.#early.unshift(message);
+    else if (this.#early) this.#early.push(message);
     else if (this.live && this.#socket) send(this.#socket, message);
   }
 
@@ -200,11 +311,14 @@ export class Connection {
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#life.abort();
+    clearTimeout(this.#narrow);
     clearInterval(this.#timer);
     this.#ready.reject(new Error(closed));
     for (const request of this.#pending.values()) request.reject(new Error(closed));
     this.#listener?.lost();
     this.#listener = undefined;
+    this.#program?.screens?.withdraw();
     const peer = this.#socket;
     if (peer && !peer.destroyed) {
       send(peer, { type: "quit" });
@@ -234,6 +348,7 @@ export class Connection {
     this.#socket = peer;
     let ready = false;
     peer.once("close", () => {
+      if (!this.#disposed && !this.#dismissed) this.#hungUp = true;
       this.#gone.resolve();
       this.#ready.reject(new Error(closed));
       void this.dispose();
@@ -247,6 +362,15 @@ export class Connection {
         this.#ready.resolve(peer);
       } else if (message.type === "ready") peer.destroy();
       else if (message.type === "pong") return;
+      else if (
+        message.type === "rows" ||
+        message.type === "draw" ||
+        message.type === "keyboard" ||
+        message.type === "mounted" ||
+        message.type === "exit" ||
+        message.type === "full"
+      )
+        this.#program?.screens?.accept(message);
       else if (message.type === "report") this.#pending.get(message.id)?.resolve(message.report);
       else if (message.type === "closed") {
         this.#dismissed = true;

@@ -63,8 +63,7 @@ export function numberEquations(component: NativeMarkdown, frame: Frame, block: 
     frame.equations += count;
   }
   const drawn = component.blocks?.deref();
-  // The formulas of an HTML block count in a Markdown component of their own.
-  if ((frame.equations === before && block.type !== "html") || !(drawn instanceof Map)) return;
+  if (frame.equations === before || !(drawn instanceof Map)) return;
   // Pi records this block next, right after it is drawn.
   drawn.set = () => {
     delete (drawn as Partial<typeof drawn>).set;

@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import type { MarkdownTransformContext } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { MathRequest } from "../pictures/math-cache.ts";
@@ -24,16 +25,14 @@ import { Repaints } from "./repaints.ts";
 import { CopyRoles } from "./selection.ts";
 
 type TrackedComponent = WeakKey;
-/** Read for every component of every frame: `process.stdout` itself is a getter. */
-const stdout: { columns?: number; rows?: number } = process.stdout;
 interface Environment {
   surface: string | undefined;
   columns: number | undefined;
-  rows: number | undefined;
   widthPx: number;
   heightPx: number;
   images: string | null;
   colors: string;
+  foreground: string;
 }
 
 interface RenderedRows {
@@ -48,6 +47,10 @@ const PLAIN_CONTEXT: MarkdownTransformContext = { messageType: "assistant", isSt
 /** Past this many copy roles, a streaming answer is drawn from scratch once instead of growing its list further. */
 const MAX_COPY_ROLES = 20_000;
 const MERMAID = /mermaid/i;
+/** The language of a fence, up to the middle of the word. */
+const FENCED_MERMAID = /((?:`{3}|~{3})[ \t]*mer)(?=maid)/gi;
+/** Splits that word. Digits come through whatever a transformer does to a text. */
+const SPLIT = String(randomInt(2 ** 40, 2 ** 47));
 
 class MarkdownAdapter {
   readonly #tui: Tui;
@@ -65,19 +68,21 @@ class MarkdownAdapter {
   readonly #drafts = new WeakSet<TrackedComponent>();
   readonly #inputs = new WeakSet<TrackedComponent>();
   #current: Frame | undefined;
+  /** Every answer is laid out again with the next one, and pictures that nobody asks for then are dropped. */
   #generation = 0;
+  #styledSince = 0;
+  #renewed = 0;
   #bypass = 0;
   #disposed = false;
   #warned = false;
   #draftSignature = "";
   #inputWaits = false;
   #environment: Environment | undefined;
-  #foreground: string;
+  #drawing = false;
 
   constructor(tui: Tui, options: AdapterOptions) {
     this.#tui = tui;
     this.#options = options;
-    this.#foreground = options.foreground(PLAIN_CONTEXT);
     this.#copyRoles = new CopyRoles(tui);
     this.#hooks = bindMarkdown(tui, options, this.#copyRoles, {
       active: () => !this.#disposed && this.#bypass === 0,
@@ -88,9 +93,16 @@ class MarkdownAdapter {
       click: (component, event) => this.#click(component, event),
     });
     this.#native = this.#hooks.native;
+    const { visual } = options;
+    const noted: typeof visual =
+      visual &&
+      ((source, width, scope, ...rest) => {
+        if (this.#current) this.#current.room = { scope, rows: options.visualRows?.(scope) };
+        return visual(source, width, scope, ...rest);
+      });
     const host: RenderHost = {
       tui,
-      options,
+      options: { ...options, visual: noted },
       native: this.#native,
       frameOf: (component) => this.#frames.get(component),
       wait: (component, picture) => this.#wait(component, picture),
@@ -124,21 +136,22 @@ class MarkdownAdapter {
     if (this.#stream?.owner.deref() === component) this.#stream = undefined;
   }
 
-  invalidate(): void {
+  invalidate(resized = false): void {
     this.#stream = undefined;
-    this.#formulas.clearPending();
+    this.#end();
     // Every answer is laid out anew and asks again; nobody waits for the pictures of the old color or width.
     this.#repaints.forget();
     this.#generation++;
+    if (!resized) this.#styledSince = this.#generation;
   }
 
   epoch(): number {
-    this.#refreshEnvironment();
+    this.#begin();
     return this.#generation;
   }
 
   refreshWaiting(): number {
-    this.#formulas.clearPending();
+    this.#end();
     const { math } = this.#options;
     const visible = (component: NativeMarkdown) => this.#options.visible?.(component) ?? false;
     return this.#repaints.refresh(
@@ -215,9 +228,11 @@ class MarkdownAdapter {
     };
   }
 
-  /** Native Pi's text-only Mermaid transformer runs before extensions. Shield
-   * fence language tags only during that display transform, then restore them
-   * before lexing. Source, tokens, stored options and messages stay unchanged. */
+  /**
+   * Pi's own transformer comes before ours and draws diagrams as text. For that it reads the whole answer in each frame,
+   * as soon as the word is in it. So a fence hides the word until the transformers are done. Source, tokens, stored
+   * options and messages stay unchanged.
+   */
   #nativeRender(component: NativeMarkdown, width: number): readonly string[] {
     const saved = component.options;
     const savedTransform = saved.transform;
@@ -229,13 +244,13 @@ class MarkdownAdapter {
     ) {
       return this.#native.render.call(component, width);
     }
-    const alias = `rich-mermaid-${crypto.randomUUID()}`;
     const wrapped = {
       ...saved,
       transform: (text: string, columns: number) =>
-        savedTransform(text.replace(/^( {0,3}(?:`{3,}|~{3,})[ \t]*)mermaid(?=[ \t\r\n]|$)/gim, `$1${alias}`), columns)
-          .split(alias)
-          .join("mermaid"),
+        savedTransform(
+          text.replace(FENCED_MERMAID, (start) => start + SPLIT),
+          columns,
+        ).replaceAll(SPLIT, ""),
     };
     component.options = wrapped;
     try {
@@ -246,24 +261,22 @@ class MarkdownAdapter {
   }
 
   #render(component: NativeMarkdown, width: number): readonly string[] {
-    if (!this.#options.enabled()) return this.#renderDisabled(component, width);
-    this.#refreshEnvironment();
+    if (!this.#options.enabled() || this.#options.printingTranscript?.()) return this.#renderDisabled(component, width);
+    this.#begin();
     const unchanged = this.#unchangedRows(component, width);
     if (unchanged) return unchanged;
+    // The input field is also laid out for a key, when nobody asks for the pictures of the chat.
+    if (this.#renewed !== this.#generation && !this.#inputs.has(component)) this.#renew();
     this.#repaints.track(component);
-    this.#refreshForeground();
     const ownSurface = sampleBackground(component.defaultTextStyle?.bgColor);
     const frame = this.#frameFor(component, width, ownSurface);
-    const outer = this.#current;
     this.#current = frame;
-    if (outer) frame.equations = outer.equations;
     try {
       return this.#renderFrame(component, frame, width, ownSurface);
     } catch {
       return this.#recover(component, width, ownSurface);
     } finally {
-      this.#current = outer;
-      if (outer) outer.equations = frame.equations;
+      this.#current = undefined;
     }
   }
 
@@ -279,11 +292,16 @@ class MarkdownAdapter {
     )
       return undefined;
     const { frame, rows } = last;
-    return frame.generation === this.#generation &&
+    return this.#upToDate(frame) &&
       frame.parent === this.#hooks.surfaces.current &&
       frame.inBox === this.#hooks.surfaces.nested
       ? rows
       : undefined;
+  }
+
+  /** Text follows only the width, which Pi compares itself; diagrams and pictures also the height of the screen. */
+  #upToDate({ generation, room }: Frame): boolean {
+    return generation === this.#generation && (!room || room.rows === this.#options.visualRows?.(room.scope));
   }
 
   #renderDisabled(component: NativeMarkdown, width: number): readonly string[] {
@@ -295,48 +313,55 @@ class MarkdownAdapter {
     return this.#native.render.call(component, width);
   }
 
-  // A resize preserves usable rasters. A changed surface, cell size or color invalidates them.
-  #refreshEnvironment(): void {
-    const tui = this.#tui,
-      last = this.#environment;
-    const { widthPx, heightPx } = tui.getCellDimensions(),
-      { columns, rows } = stdout;
-    const surface = this.#options.surface?.(),
-      images = tui.getCapabilities().images,
-      colors = tui.getTerminalColorMode();
-    if (
-      last &&
-      last.widthPx === widthPx &&
-      last.heightPx === heightPx &&
-      last.columns === columns &&
-      last.rows === rows &&
-      last.surface === surface &&
-      last.images === images &&
-      last.colors === colors
-    )
-      return;
-    this.#environment = { surface, columns, rows, widthPx, heightPx, images, colors };
-    this.#environmentChanged(
-      last?.widthPx === widthPx &&
-        last.heightPx === heightPx &&
-        last.surface === surface &&
-        last.images === images &&
-        last.colors === colors,
-    );
+  /**
+   * Pi draws all answers of a frame in one go, in which nothing around them changes: so it is looked at once, by the
+   * first of them, and not by each of a thousand.
+   */
+  #begin(): void {
+    if (this.#drawing) return;
+    this.#refreshEnvironment();
+    this.#drawing = true;
+    this.#options.drawing?.(true);
+    queueMicrotask(() => this.#end());
   }
 
-  #refreshForeground(): void {
-    const foreground = this.#options.foreground(PLAIN_CONTEXT);
-    if (foreground === this.#foreground) return;
-    this.#foreground = foreground;
-    this.#environmentChanged();
+  #end(): void {
+    this.#drawing = false;
+    this.#options.drawing?.(false);
+    this.#formulas.drawn();
+  }
+
+  // Another width preserves usable rasters. A changed surface, cell size or color invalidates them.
+  #refreshEnvironment(): void {
+    const tui = this.#tui,
+      options = this.#options,
+      last = this.#environment;
+    const { widthPx, heightPx } = tui.getCellDimensions();
+    const now: Environment = {
+      surface: options.surface?.(),
+      columns: options.columns?.(),
+      widthPx,
+      heightPx,
+      images: tui.getCapabilities().images,
+      colors: tui.getTerminalColorMode(),
+      foreground: options.foreground(PLAIN_CONTEXT),
+    };
+    const changed = (Object.keys(now) as (keyof Environment)[]).filter((key) => now[key] !== last?.[key]);
+    if (last && !changed.length) return;
+    this.#environment = now;
+    this.#environmentChanged(last !== undefined && changed.every((key) => key === "columns"));
   }
 
   #environmentChanged(resized = false): void {
-    if (resized) this.#formulas.renew();
-    else this.#formulas.reset();
-    this.invalidate();
+    if (!resized) this.#formulas.reset();
+    this.invalidate(resized);
     this.#options.environmentChanged?.();
+  }
+
+  #renew(): void {
+    this.#renewed = this.#generation;
+    this.#formulas.renew();
+    this.#options.renewed?.();
   }
 
   #refreshDraft(component: NativeMarkdown, width: number): void {
@@ -355,9 +380,13 @@ class MarkdownAdapter {
       inBox = this.#hooks.surfaces.nested;
     const surfaceKey = JSON.stringify([ownSurface?.sample, parent?.sample, inBox]);
     const last = this.#frames.get(component);
-    const current = last && last.generation === this.#generation && last.surfaceKey === surfaceKey ? last : undefined;
-    if (!current) this.#native.invalidate.call(component);
-    else if (component.cachedLines && component.cachedText === component.text && component.cachedWidth === width) {
+    const same = last?.surfaceKey === surfaceKey;
+    const current = same && this.#upToDate(last) ? last : undefined;
+    if (!current) {
+      // Pi wraps again at another width but keeps the colors of code. At the same width it would skip the pictures too.
+      if (!same || last.generation < this.#styledSince || this.#rendered.get(component)?.width === width)
+        this.#native.invalidate.call(component);
+    } else if (component.cachedLines && component.cachedText === component.text && component.cachedWidth === width) {
       current.parent = parent;
       return current;
     }
@@ -367,9 +396,13 @@ class MarkdownAdapter {
     ]);
     // Pi reuses the blocks of a streaming answer that did not change; the rows it kept point into this list. Native
     // image rows cannot be kept that way: their markers belong to one frame.
-    if (current && component.blocks) {
+    // For another width it draws them all anew.
+    if (current && component.blocks && this.#rendered.get(component)?.width === width) {
       if (current.formulas.size || current.copyRoles.length > MAX_COPY_ROLES) component.blocks = undefined;
-      else created.copyRoles = current.copyRoles;
+      else {
+        created.copyRoles = current.copyRoles;
+        created.room = current.room;
+      }
     }
     this.#frames.set(component, created);
     return created;
@@ -387,7 +420,8 @@ class MarkdownAdapter {
     const wrapped = !frame.formulas.size && !component.defaultTextStyle?.bgColor && width - component.paddingX * 2 >= 2;
     const checked = clampRows(this.#tui, drawn, width, wrapped, component.paddingX);
     const painted = paintRows(this.#tui, checked, width, component.defaultTextStyle?.bgColor, ownSurface);
-    const rows = this.#copyRoles.clean(painted.map(unfolded), frame.copyRoles, last?.rows, shared);
+    const from = { roles: frame.copyRoles, source: component.text };
+    const rows = this.#copyRoles.clean(painted.map(unfolded), from, last?.rows, shared);
     // Pin only the active stream's latest blocks. A superseded stream may never receive its final render.
     if (frame.context?.isStreaming) {
       this.#stream = {

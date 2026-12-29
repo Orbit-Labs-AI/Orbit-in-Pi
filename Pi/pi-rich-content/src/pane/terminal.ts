@@ -1,13 +1,16 @@
+import { constants, openSync } from "node:fs";
+import { ReadStream, WriteStream } from "node:tty";
 import * as tui from "@earendil-works/pi-tui";
 import { openAddress, openWithSystem } from "../files/open.ts";
 import { CellSize } from "../terminal/cell-size.ts";
+import { drawnInDock } from "../terminal/kitty-frames.ts";
 import type { Browsers } from "../viewer/browsers.ts";
 import type { ChatLink } from "../viewer/chat-link.ts";
-import type { ViewerTheme, ViewHost } from "../viewer/display.ts";
+import type { ViewerTheme, ViewHost, Layout, Frame } from "../viewer/display.ts";
 import { TerminalDisplay } from "../viewer/terminal-display.ts";
+import { Drawing } from "./drawing.ts";
 import { exec } from "./exec.ts";
-import { canHide } from "./place.ts";
-import type { Preferences, RunningDisplay } from "./protocol.ts";
+import type { Dimensions, Loan, Preferences, RunningDisplay, Screen, ToChat } from "./protocol.ts";
 
 const FOCUS_IN = "\x1b[I";
 const FOCUS_OUT = "\x1b[O";
@@ -45,57 +48,124 @@ function theme({ appearance, colors }: Preferences): ViewerTheme {
   };
 }
 
+/** ProcessTerminal uses the process streams at every call, including stop(). */
+function borrow(loan: Loan, close: () => void) {
+  const open = () => openSync(loan.tty, constants.O_RDWR | constants.O_NOCTTY);
+  const { stdin, stdout } = process;
+  const input = new ReadStream(open());
+  const output = new WriteStream(open());
+  input.once("end", close);
+  input.on("error", close);
+  output.on("error", close);
+  const resize = ({ columns, rows }: Dimensions) => {
+    // Node caches the size of a borrowed tty. SIGWINCH goes to the pane, not this process.
+    Object.assign(output, { columns, rows });
+    output.emit("resize");
+  };
+  resize(loan);
+  Object.defineProperty(process, "stdin", { configurable: true, value: input });
+  Object.defineProperty(process, "stdout", { configurable: true, value: output });
+  return {
+    resize,
+    dispose() {
+      Object.defineProperty(process, "stdin", { configurable: true, value: stdin });
+      Object.defineProperty(process, "stdout", { configurable: true, value: stdout });
+      input.off("end", close);
+      input.destroy();
+      output.destroy();
+    },
+  };
+}
+
+function pane(loan: Loan, agentDir: string, tmux: boolean, close: () => void, keyboard: (here: boolean) => void) {
+  const streams = borrow(loan, close);
+  const terminal = tmux ? new Passthrough() : new PaneTerminal();
+  const screen = new tui.TuiAltScreen(terminal, false, agentDir, { mouse: true });
+  const cells = new CellSize(tui);
+  cells.follow(screen);
+  terminal.heard = (data) => {
+    if (data === FOCUS_OUT) keyboard(false);
+    else if (data === FOCUS_IN || (tui.parseKey(data) !== undefined && !tui.isKeyRelease(data))) keyboard(true);
+  };
+  screen.setLayoutRoot(new tui.Text("Opening…", 1, 1));
+  screen.start();
+  return {
+    screen,
+    measure: () => cells.ask(),
+    resize: streams.resize,
+    dispose() {
+      cells.dispose();
+      screen.stop();
+      streams.dispose();
+    },
+  };
+}
+
 export function start(
   driver: string,
   preferences: Preferences,
   chat: ChatLink,
   close: () => void,
   browsers: Browsers,
-  focusChat: () => void,
-  focused: boolean,
+  tell: (message: ToChat) => void,
+  first: Screen | undefined,
+  hangUp: () => void,
 ): RunningDisplay {
-  const terminal = driver === "tmux" ? new Passthrough() : new PaneTerminal();
+  if (!first) throw new Error("Missing viewer screen.");
   tui.setCapabilities({ ...tui.getCapabilities(), images: "kitty", trueColor: true });
-  tui.setCellDimensions(preferences.cell);
-  const screen = new tui.TuiAltScreen(terminal, false, preferences.agentDir, { mouse: true });
-  const cells = new CellSize(tui);
-  cells.follow(screen);
+  let current = first;
+  let frame: Frame | undefined;
+  let borrowed: ReturnType<typeof pane> | undefined;
+  let dock: Drawing | undefined;
+  const screen = () => borrowed?.screen ?? dock;
+  const render = () => screen()?.requestRender();
   const keyboard = (here: boolean): void => {
-    if (focused === here) return;
-    focused = here;
-    screen.requestRender();
+    if (current.focused === here) return;
+    current.focused = here;
+    if (borrowed) tell({ type: "keyboard", focused: here });
+    else if (frame) frame.focused = here;
+    render();
   };
-  // Not every terminal reports where the keyboard went. A key that arrives says it as well.
-  terminal.heard = (data) => {
-    if (data === FOCUS_OUT) keyboard(false);
-    else if (data === FOCUS_IN || (tui.parseKey(data) !== undefined && !tui.isKeyRelease(data))) keyboard(true);
+  const stop = () => {
+    borrowed?.dispose();
+    borrowed = undefined;
+    dock?.dispose();
+    dock = undefined;
   };
+  const attach = (next: Screen) => {
+    stop();
+    current = next;
+    tui.setCellDimensions(preferences.cell);
+    if (next.type === "dock") dock = new Drawing(next, tell);
+    else borrowed = pane(next, preferences.agentDir, driver === "tmux", hangUp, keyboard);
+  };
+  attach(first);
   const ui = { theme: theme(preferences) };
-  const replies = ({ bar, keys }: Preferences) => ({
+  const settingsFor = ({ bar, keys, open, online }: Preferences) => ({
     "keys.viewer": keys.viewer,
+    "keys.place": keys.place,
+    "keys.select": keys.select,
     "keys.reply": keys.reply,
     "keys.aside": keys.aside,
     "replies.bar": bar,
+    "artifacts.open": open,
+    "artifacts.libraries": online,
   });
-  const settings = {
-    ...replies(preferences),
-    "artifacts.open": preferences.open,
-    "artifacts.libraries": preferences.online,
+  let settings = settingsFor(preferences);
+  const paneFocus = {
+    get focused() {
+      return current.focused;
+    },
   };
   const host: ViewHost = {
-    pane: {
-      canHide: canHide(driver),
-      focusChat() {
-        keyboard(false);
-        focusChat();
-      },
-      get focused() {
-        return focused;
-      },
+    get pane() {
+      return current.type === "terminal" ? paneFocus : undefined;
     },
     ctx: { ui, cwd: preferences.cwd },
     surface: {
-      screen,
+      get screen() {
+        return screen();
+      },
       protocol: "kitty",
       showImages: true,
       placeholders: true,
@@ -108,34 +178,85 @@ export function start(
       return preferences.browser || undefined;
     },
     settings: { get: <K extends keyof typeof settings>(key: K): (typeof settings)[K] => settings[key] },
-    requestRender: () => screen.requestRender(),
+    requestRender: render,
     openOutside: (path) => openWithSystem(exec, path),
     openAddress: (url) => openAddress(exec, url),
-    async copy(text) {
-      const clipboard = tui.getNativeClipboard();
-      if (clipboard?.setText) await clipboard.setText(text);
-      else await (await import("@earendil-works/pi-coding-agent")).copyToClipboard(text);
+  };
+  const layout: Layout = {
+    get mounted() {
+      return !!frame;
+    },
+    get placement() {
+      return current.type === "dock" ? current.placement : "full";
+    },
+    dialogOpen: false,
+    canDock: () => current.type === "dock" && current.canDock,
+    width: (columns) => columns + 1,
+    mount(next) {
+      frame = next;
+      if (borrowed) {
+        borrowed.screen.setLayoutRoot(next);
+        borrowed.screen.setFocus(next);
+      } else {
+        next.focused = current.focused;
+        dock?.mount(next);
+      }
+    },
+    unmount() {
+      borrowed?.screen.setFocus(null);
+      frame = undefined;
+    },
+    toggle: () => tell({ type: "full" }),
+    focus: () => tell({ type: "focusViewer" }),
+    leave: () => {
+      keyboard(false);
+      tell({ type: "focusChat" });
     },
   };
-  const display = new TerminalDisplay(host, chat, () => cells.ask(), close, browsers);
-  screen.setLayoutRoot(new tui.Text("Opening…", 1, 1));
-  screen.start();
-  process.stdin.once("end", close);
-  process.stdout.once("error", close);
+  const display = new TerminalDisplay(host, chat, () => borrowed?.measure(), layout, close, browsers);
+  const exit = async (key: string): Promise<void> => {
+    const taken = !!(await frame?.takesText?.());
+    tell({ type: "exit", taken });
+    if (taken) dock?.input(key);
+  };
   return {
     display,
+    control(message) {
+      switch (message.type) {
+        case "screen":
+          attach(message.screen);
+          display.moved();
+          dock?.draw();
+          borrowed?.screen.renderNow();
+          break;
+        case "resize":
+          (borrowed ?? dock)?.resize(message);
+          break;
+        case "focus":
+          keyboard(message.focused);
+          break;
+        case "input":
+          if (message.exit) return exit(message.data);
+          dock?.input(message.data);
+          break;
+        case "mouse":
+          dock?.mouse(message.event);
+          break;
+        case "cleared":
+          if (dock) drawnInDock(dock.terminal);
+          break;
+      }
+    },
     update(next) {
       preferences = next;
       ui.theme = theme(next);
-      Object.assign(settings, replies(next), { "artifacts.open": next.open, "artifacts.libraries": next.online });
+      if (dock) tui.setCellDimensions(next.cell);
+      settings = settingsFor(next);
       display.settingsChanged();
-      screen.invalidate();
-      screen.requestRender();
+      frame?.invalidate();
+      render();
     },
-    redraw: () => screen.requestRender(),
-    stop() {
-      cells.dispose();
-      screen.stop();
-    },
+    redraw: render,
+    stop,
   };
 }

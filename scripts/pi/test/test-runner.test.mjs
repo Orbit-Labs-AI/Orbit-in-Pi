@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { affected, changedFiles, laneFiles } from "../test-selection.mjs";
 import { parseLanes, parseOptions, select } from "../test.mjs";
+import { setEnv } from "../testkit/files.mjs";
 import { commitAll, git, initRepo, tempDir, writeFiles } from "./support.mjs";
 
 const RUNNER = fileURLToPath(new URL("../test.mjs", import.meta.url));
@@ -25,9 +26,11 @@ function sampleTool(root) {
     ),
     "test/unit/nested/isolation.test.mjs": [
       'import assert from "node:assert/strict";',
+      'import { getCompileCacheDir } from "node:module";',
       'import test from "node:test";',
       'test("runs offline in an agent folder of its own", () => {',
       '  assert.equal(process.env.PI_OFFLINE, "1");',
+      "  assert.equal(getCompileCacheDir(), undefined);",
       "  assert.match(process.env.PI_CODING_AGENT_DIR, /pi-test-agent-/);",
       "});",
     ].join("\n"),
@@ -105,6 +108,7 @@ test("what counts as changed is committed, unstaged and untracked work since the
 });
 
 test("each lane runs isolated and is reported with its time", (t) => {
+  setEnv(t, { NODE_COMPILE_CACHE: tempDir(t), NODE_DISABLE_COMPILE_CACHE: undefined });
   const { status, output } = run(sampleTool(tempDir(t)), "--lane", "unit,package");
   assert.equal(status, 0, output);
   assert.match(output, /^unit\s+2\s+pass\s+\d+\.\d+s$/m);

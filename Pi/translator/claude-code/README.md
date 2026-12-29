@@ -14,13 +14,13 @@ Choose **Cancel translation** while a translation is running, or press `4` in th
 
 `/translator model sonnet` pins a native translation model; `/translator model follow` returns to the session model. You can also enter a full model ID. The provider checks availability when you translate.
 
-To use a separately configured Pi installation instead, set `claudeBackend` to `pi`. Then choose a Pi `provider/model` or use `follow` for Pi’s default. This does not change Claude’s main model. A custom `bridgePath` must point to the matching `claude-code/bridge.mjs`; leave it empty to use the worker beside the plugin.
+To use a separately configured Pi installation instead, set `claudeBackend` to `pi`. Then choose a Pi `provider/model` or use `follow` for Pi's default. This does not change Claude's main model. A custom `bridgePath` must point to the matching `claude-code/bridge.mjs`; leave it empty to use the worker beside the plugin.
 
 ## History and display
 
 In the terminal, Up/Down and Ctrl+R recall the original. Send an unchanged recalled prompt to replay its saved translation with the current language instruction, even with automatic caching off. Edited text goes through normal translation.
 
-Where Claude saved English in its prompt history, Translator restores only exact, recent matches to the same session’s records. Recalled image prompts can show English briefly. The desktop app keeps a separate history; after reopening a conversation, some earlier prompts may be recalled in English.
+Where Claude saved English in its prompt history, Translator restores only exact, recent matches to the same session's records. Recalled image prompts can show English briefly. The desktop app keeps a separate history; after reopening a conversation, some earlier prompts may be recalled in English.
 
 Ctrl+O opens the transcript notices. Translation records restore the originals and Chinese answers on resume when a message can be identified. In the desktop app, controls may not appear before the first message. Try `/translator status`.
 

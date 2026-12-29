@@ -5,6 +5,7 @@ import { MetricsFooter } from "./footer/footer.ts";
 import { IDENTITY } from "./identity.ts";
 import type { PackageLifecycle } from "./kit/lifecycle/lifecycle.ts";
 import { slash } from "./kit/package.ts";
+import { showDetails } from "./reports/details.ts";
 import { ACCOUNTS_MOVED, hasLeftoverAccounts, wordList, type MetricsSettings } from "./settings.ts";
 import { ThinkingIndicator } from "./thinking/thinking-indicator.ts";
 
@@ -27,9 +28,16 @@ export class TerminalInterface {
   constructor(options: TerminalOptions) {
     const { pi, engine, store, context } = options;
     this.#options = options;
-    this.footer = new MetricsFooter(engine, context);
+    this.footer = new MetricsFooter(engine, context, () => {
+      const ctx = context();
+      if (ctx)
+        void showDetails(engine, ctx, this.footer.host).catch((error: unknown) =>
+          ctx.ui.notify(`Could not show metrics: ${String(error)}`, "error"),
+        );
+    });
     this.thinking = new ThinkingIndicator({
       enabled: () => store.get("thinking.indicator"),
+      columns: () => this.footer.columns,
       words: () => wordList(store.get("thinking.words")),
     });
     this.dashboard = new Dashboard({ engine, store, exec: (...args) => pi.exec(...args) });
@@ -43,6 +51,7 @@ export class TerminalInterface {
   }
 
   start(ctx: ExtensionContext): void {
+    this.dashboard.start(ctx);
     this.footer.start(ctx, this.#showsFooter, this.#options.store.get("footer.collapsed"));
     // Pi can replace the session while npm is asked, and an error nobody catches would end Pi.
     void this.#announce(ctx).catch(() => undefined);

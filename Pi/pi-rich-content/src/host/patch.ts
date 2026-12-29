@@ -29,16 +29,15 @@ export function patchMethods<T extends object>(
   // SAFETY: only the methods checked below are read from it and written to it.
   const target = prototype as unknown as Record<string | symbol, unknown>;
   const claim = Symbol.for(`orbit.pi-rich-content.${owner}`);
-  const replaced = new Map<string | symbol, unknown>();
-  // Read when a method is called, which is after it was put in place.
-  const native = new Proxy(target, { get: (_target, name) => replaced.get(name) ?? target[name] });
+  // Keep the methods we replace as own properties. The others still follow Pi's prototype.
+  const native: Record<string, unknown> = Object.create(target);
   const own = Object.entries(replace(native as Methods<T>));
   const added = new Set<string>(adds);
   const names = [...own.map(([name]) => name).filter((name) => !added.has(name)), ...needs];
   if (target[claim] || !Object.isExtensible(target) || !hasWritableMethods(target, names)) return undefined;
   if (adds.some((name) => name in target)) return undefined;
   for (const [name, method] of own) {
-    replaced.set(name, target[name]);
+    native[name] = target[name];
     target[name] = method;
   }
   const token = {};
@@ -50,7 +49,7 @@ export function patchMethods<T extends object>(
       for (const [name, method] of own) {
         if (target[name] !== method) continue;
         if (added.has(name)) delete target[name];
-        else target[name] = replaced.get(name);
+        else target[name] = native[name];
       }
       delete target[claim];
     },

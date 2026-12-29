@@ -1,6 +1,6 @@
+import type { AgentObservationV2 } from "../kit/metrics/contract.ts";
 import { canonicalResponseModelSlug, resolveModelMetadata } from "../models/pricing.ts";
 import type { StepTelemetry } from "../telemetry/types.ts";
-import type { AgentObservationV2 } from "./contract.ts";
 
 /** An identifier pi-metrics takes, made from text of AGY's. */
 function sanitizeIdentifier(raw: string, fallback: string): string {

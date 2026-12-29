@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { answer, e2e, hasFooter, piWithMetrics, USAGE } from "../support/pi.mjs";
+
+const speed = ({ decoded: [tokens, ms] }) => (tokens / (ms / 1000)).toFixed(1);
 
 const STATUS = fileURLToPath(new URL("../support/status-extension.ts", import.meta.url));
 const withStatus = (t, options) => piWithMetrics(t, { ...options, extensions: [STATUS] });
@@ -23,19 +25,41 @@ test(
     ui.send("Say something.");
     assert.doesNotMatch(await ui.see(/◷ TTFT …/, "the wait for the first token"), /OBS TPS/);
     await ui.see(/OBS TPS ≈[\d.]+ tok\/s/, "the live rate");
-    await ui.see(/EFF TPS [\d.]+ tok\/s +↗ IN 400 +↙ OUT 24/, "what the provider counted");
+    const done = await ui.see(/↗ IN 400 +↙ OUT 24/, "what the provider counted");
     const [record] = pi.saved("work");
-    assert.deepEqual([record.usage.output, record.reasoningTokens, record.charactersByKind.thinking], [24, 16, 17]);
-
-    const rate = `TPS ${record.run.effectiveTps.toFixed(1)}`;
+    const { usage } = pi.session("work").find((entry) => entry.id === record.reply).message;
+    assert.deepEqual([usage.output, usage.reasoning], [24, 16]);
+    if (record.decoded === null) {
+      const { ttftMs, streamMs } = record;
+      assert.ok(
+        Number.isFinite(streamMs) && (streamMs <= 600 || (ttftMs >= streamMs && usage.reasoning > usage.output / 2)),
+        "only a short or buffered stream has no rate: " + JSON.stringify({ ttftMs, streamMs }),
+      );
+    } else {
+      assert.equal(record.decoded[0], 24 * (144 / 161));
+    }
+    const rate = record.decoded === null ? "TPS —" : `TPS ${speed(record)}`;
+    assert.ok(done.includes(`EFF ${rate}`), done);
     ui.clickOn("[▾ Collapse]");
     const folded = await ui.see((screen) => screen.includes("[▸ Expand]") && !hasFooter(screen), "one row");
-    assert.match(row(folded, "[▸ Expand]"), /TTFT \d+ms .*Other extension active/);
+    assert.match(row(folded, "[▸ Expand]"), /TTFT [\d.]+m?s .*Other extension active/);
     assert.ok(row(folded, "[▸ Expand]").includes(rate));
     ui.resize(60, 32);
     await ui.see((screen) => row(screen, "[▸]").includes(rate), "the rate in a narrow terminal");
     ui.clickOn("[▸]");
-    await ui.see((screen) => hasFooter(screen) && /… \+\d/.test(screen), "three rows, and how many groups are missing");
+    await ui.see(
+      (screen) => hasFooter(screen) && /More \d/.test(screen),
+      "three rows, and how many groups are missing",
+    );
+    ui.clickOn("More");
+    await ui.see(/Pi Metrics · details[^]*Performance/);
+    ui.key("End");
+    await ui.see(/LSP: idle \(hidden when idle\)/);
+    ui.key("Escape");
+    await ui.see(
+      (screen) => !screen.includes("Pi Metrics · details") && hasFooter(screen),
+      "the details close and leave the footer",
+    );
     await ui.exit();
   },
 );
@@ -44,6 +68,7 @@ test("a slow answer and an abort keep the last rate, and a resumed session has i
   const pause = [
     { wait: 200 },
     "First. ",
+    { wait: 700 },
     "First. ",
     { wait: 2600 },
     "Then. ",
@@ -51,25 +76,28 @@ test("a slow answer and an abort keep the last rate, and a resumed session has i
     "Then. ",
     { usage: USAGE },
   ];
-  const replies = [answer(), pause, answer(80)];
+  // This test needs a previous rate. A long wait on a busy host must not look like buffered reasoning.
+  const measured = answer(12, { usage: { ...USAGE, completion_tokens_details: { reasoning_tokens: 4 } } });
+  const replies = [measured, pause, answer(80)];
   const pi = await piWithMetrics(t, { respond: (_request, count) => replies[count - 1] });
   const ui = pi.terminal(t, { session: "work" });
   await ui.see(hasFooter, "the footer");
   ui.send("One.");
   await ui.see(/OUT 24/);
-  const last = `EFF TPS ${pi.saved("work")[0].run.effectiveTps.toFixed(1)} tok/s · last`;
+  const last = `EFF TPS ${speed(pi.saved("work")[0])} tok/s · last`;
   ui.send("Two.");
   await ui.see((screen) => screen.includes(last) && !screen.includes("OBS TPS"), "the last rate while it waits");
   await ui.see((screen) => screen.includes(last) && screen.includes("OBS TPS"), "and while the text comes");
   await ui.see((screen) => screen.includes(last) && !screen.includes("OBS TPS"), "no live rate of a silent stream");
   await ui.see("OUT 48");
-  const next = `EFF TPS ${pi.saved("work")[1].run.effectiveTps.toFixed(1)} tok/s`;
+  const next = `EFF TPS ${speed(pi.saved("work")[1])} tok/s`;
   ui.send("Three.");
   await ui.see("OBS TPS");
   ui.key("Escape");
   await ui.see((screen) => screen.includes("· aborted") && screen.includes(`${next} · last`), "the abort");
   const aborted = pi.saved("work")[2];
-  assert.deepEqual([aborted.stopReason, aborted.outputTps], ["aborted", null]);
+  assert.equal(aborted.decoded, null);
+  assert.equal(pi.session("work").find((entry) => entry.id === aborted.reply).message.stopReason, "aborted");
   await ui.exit();
 
   const again = pi.terminal(t, { session: "work" });
@@ -80,13 +108,15 @@ test("a slow answer and an abort keep the last rate, and a resumed session has i
   await again.exit();
 });
 
-test("the details open in Pi's editor, and what is typed there goes nowhere", e2e, async (t) => {
+test("the details open at the first figure, can be read to the last status, and take no input", e2e, async (t) => {
   const pi = await withStatus(t);
   const ui = pi.terminal(t, { session: "work" });
   await ui.see(hasFooter, "the footer");
-  for (const key of ["Escape", "Enter"]) {
+  for (const key of ["Escape", "q"]) {
     ui.send("/metrics details");
-    await ui.see(/Pi Metrics · details[^]*LSP: idle \(hidden when idle\)/);
+    await ui.see(/Pi Metrics · details[^]*Performance/);
+    ui.key("End");
+    await ui.see(/LSP: idle \(hidden when idle\)/);
     ui.type("TYPED INTO THE DETAILS");
     ui.key(key);
     await ui.see((screen) => !screen.includes("Pi Metrics · details") && hasFooter(screen), "back in the prompt");
@@ -123,10 +153,15 @@ test("in the regular terminal a key folds the footer, and Pi loads changed code 
   await ui.see((screen) => screen.includes("[▸ Expand]") && !hasFooter(screen), "one row");
   ui.type("\x1bm");
   await ui.see((screen) => screen.includes("[▾ Collapse]") && hasFooter(screen), "three rows");
-  const chips = join(pi.packages[0], "src/footer/footer-values.ts");
-  const source = readFileSync(chips, "utf8");
-  t.after(() => writeFileSync(chips, source));
-  writeFileSync(chips, source.replace('"TTFT", ', '"FIRST", '));
+  const dist = join(pi.packages[0], "dist");
+  for (const name of readdirSync(dist)) {
+    const file = join(dist, name);
+    const source = readFileSync(file, "utf8");
+    const changed = source.replaceAll('"TTFT"', '"FIRST"');
+    if (changed === source) continue;
+    t.after(() => writeFileSync(file, source));
+    writeFileSync(file, changed);
+  }
   ui.send("/reload");
   await ui.see(/◷ FIRST/, "a module behind the entry was loaded again");
   await ui.exit();

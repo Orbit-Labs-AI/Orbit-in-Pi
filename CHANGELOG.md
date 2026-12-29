@@ -2,6 +2,243 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+- **Run `/reload` in every Pi that was open during this update.** Until then, artifacts and commands such as `/rich copy` and `/rich status` fail there with “Cannot find module”, because the old version looks for files that the update has replaced. From this version on, such a window tells you to run `/reload`.
+- **What to look at first.** Rich Content: choose several blocks of an answer or a document and reply to all of them, open a comment again where you wrote it, and move the viewer into Pi and back. Antigravity: a Swarm that reads like a group chat, with `/agy activity` for the details. Background Task and Rich Content: tasks and pages one click away, in the row below the input field. Metrics: a dashboard for a phone, and speed figures you can rely on.
+- **One version number for all.** The bundle and all seven plugins now share it. Numbers that one of them had used before are skipped, so there is no release between 0.1.3 and this one.
+- **Settings at every window size.** The settings of a plugin, such as `/metrics settings`, and its help fit any window from 32 columns by 10 rows up, by keys, mouse or touch. Enter or a tap switches a setting or lists its choices, `→` explains it and shows its full value, and a value you have to type comes into the input field with its command. A choice that is cut off opens in full before you can take it.
+- **Updates.** Before you agree, the update command shows highlights for each plugin and offers **All notes** (`v`) for a long release. The first new session after an update shows what changed since your last version, once, whether you used a plugin's command such as `/metrics update`, `pi update` or `pi install` with a version. A plugin's command also updates a second copy, such as one for a project, leaves a newer one alone, and says what it did after Pi has reloaded. `update.check` of any plugin now looks for a newer bundle; it did nothing here before. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If a plugin is installed on its own and in Orbit in Pi, uninstalling it removes only the copy in use and leaves settings, accounts and data to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. An account you signed in to again meanwhile stays signed in. On a short screen you can read the question to its end, as that of an update, before Enter agrees.
+- **After a Rex restart.** The open dashboard and Swarm board come back with the same Pi session. Task panes reconnect without rerunning commands. A page gets twice the height of a task unless you move the divider.
+- **Rex panes.** A pane opens about 60 ms sooner, and beside Pi even if you moved an earlier one to another tab. Closing panes while Rex quits no longer starts a second Rex server that takes over your sessions.
+- **Faster start.** The npm packages now contain compiled JavaScript. With all seven plugins on an M-series Mac, the first start after an installation takes 0.45 seconds instead of 2.1, later starts 0.28 instead of 0.39, and `/reload` 0.06 instead of 0.13. Pi alone needs 0.24, 0.18 and 0.02. After ten reloads the bundle has 48 MB in use instead of 66. Pi also no longer asks npm at every start because some other package in its settings is missing, which cost the bundle about half a second.
+- **Quitting Pi.** Pi waits up to two seconds for all Orbit plugins to stop, even if a program such as `rex` or `tmux` no longer answers. Before, its last frame could stand there for more than half a minute.
+
+### Pi Antigravity 0.1.11
+
+#### Swarm and subagents
+
+- **See in the chat which agent speaks to whom.** In a Swarm, and when AGY starts subagents, every message names its sender and receivers, with role, model and task: `coordinator → parser`, `parser → coordinator`, `you → coordinator`. What an agent did before it spoke is one row that opens with a click. A reopened session shows the same, and no model is sent these rows.
+- **See what every agent does right now.** The rows above the input field show who works, waits, needs approval, is done or has failed, what each one is doing and the newest message, from 32 columns up.
+- **Read everything with `/agy activity`.** It lists what the agents said and did, down to every argument and result, and follows live. `/agy activity @parser` opens one agent, `/agy activity #12` one message. A Swarm also has an entry in the row below the input field.
+- **A Swarm that works is no longer cancelled because its coordinator is silent.** Steps and messages of its agents, a command that still runs and an answer of up to ten minutes count as activity. If nobody does anything, Pi warns you halfway through the time limit.
+- **A Swarm that is over lets go of the session.** One idle agent, or a Swarm that had ended together with Pi, used to send all your messages to AGY's own prompt and tools until you ran `/agy swarm close`. The final card, `/agy activity` and `/agy swarm status` agree on who finished, even when the coordinator dismissed its workers before writing its summary. Only agents interrupted at work are marked `stopped`.
+- **The Swarm board opens beside Pi with Homebrew's `tmux` too.** Rex doesn't know the `PATH` of your shell, so the panes of the board, `/agy tasks` and `/agy subagents` did not open on a Mac. They now also find tmux sockets under your `TMUX_TMPDIR`. Answer AGY's setup questions in the pane once per account. The board, task list, agent list and `/agy diff` wait up to five minutes for setup or a folder trust decision, then open automatically.
+- A Swarm goes on and delivers its report after you move to another branch with `/tree`. What its agents use while another session is open is counted, and a conversation ID quoted in a task no longer counts as an agent.
+
+#### Commands
+
+- **Start anything AGY offers with `/agy run <command>`:** your own skills, those of plugins and new workflows, with completion. `/agy commands` lists them with AGY's descriptions: search, pick one and add its task in the input field. `/agy skills` opens the same list instead of naming folders.
+- **An AGY command always runs as a command.** `/agy swarm` and the others now also work as the first prompt of a session, after `Esc`, and next to hidden notes of other extensions. Before, they could reach the model as plain text, or a note could start a workflow of its own.
+- **Commands wait for their turn.** What you enter while Pi works or compacts, such as `/agy goal`, runs once Pi is idle, one command after another, on the account and model shown when you entered it. It used to go into the running turn as text. `Esc` takes back what waits and says so.
+- **Reports fit every window.** `/agy status`, `accounts`, `usage`, `models`, `context` and `orchestrator` open in a panel for a phone as well as a wide screen, with whole percentages, prices and conversation IDs. Long texts such as `/agy changelog` can be read to the end; they were cut after 40 lines.
+- A command that AGY does not offer costs no turn: Pi shows what it does offer.
+- Your answer to a workflow such as `/agy grill-me` goes to that workflow, chosen or typed, and before the next waiting command starts.
+- `/agy status` shows how much space the conversation databases of the active account take, and how to preview a cleanup. `/agy help` says where to find AGY's own screens, such as `/config`.
+
+#### Questions and permissions
+
+- **Answer AGY's forms in Pi.** A question from AGY or one of its agents opens as a form: check the defaults, change the answers, submit. They go straight to the conversation that asked, without another chat message. Long options keep their full text; they used to be cut in the answer.
+- **See what you allow.** A permission shows the arguments as AGY's hooks left them, the complete edit and only the choices AGY offers. You can approve once you have read it to the end. `Esc` never allows anything.
+- **Typing no longer answers by accident.** A dialog that opens while you type takes only `Esc` until your keys and clicks have paused for half a second. Before, a stray `Enter` picked the first choice.
+- Several requests wait in one queue, and the time you take does not count as inactivity. What an agent asks stays open when its coordinator's turn ends; it used to vanish and count as refused.
+- On a short screen you can read the full account name and path before you agree to remove an account or delete its local data.
+
+#### Turns
+
+- **A hung `agy` is replaced without restarting Pi.** Every further message used to go to the same dead process. `/new`, `/resume`, `/tree` and `/fork` no longer freeze for up to 20 seconds either.
+- **A new model or thinking level takes effect during a turn**, with the result of the tool that runs. Changes to Pi's own prompt reach AGY at the same moment. Both used to be ignored until the next turn or for good.
+- A message sent into a running turn is not lost when AGY ends or refuses it at that moment: it goes along with the next prompt.
+- A message with a `[Reply #1]` chip of Pi Rich Content waits for its quotation and comment, also while AGY works.
+- When AGY reads files or its board several times in a row, the calls share one row that opens. Edits, commands, artifacts and failures keep a card each.
+- An opened card shows all the text the session has; it used to end after 120 lines. After 200 steps in one turn, the chat says how many it leaves out.
+- A call that AGY announced and never made leaves no card and no longer holds up the turn. A call that begins and ends at once keeps its output, and one that still runs is not shown as done.
+
+#### Cost and files
+
+- API-equivalent costs follow Pi's price for the same chat model, such as Gemini 3.5 Flash, Claude Opus 5.6 and Sonnet 5.6. The price of another provider or an image model can no longer replace it.
+- Pi stops retrying when AGY says when a used-up quota resets. Short rate limits are still retried.
+- Pictures from AGY no longer make the session file larger by their full size: Pi keeps only type and size.
+- `sessions.json` is smaller and written faster: with 736 saved conversations, a change takes 4 ms instead of 16.
+- Pi windows that start together run `agy update` once a day, not once each.
+- A damaged usage record no longer hides a valid one when you resume a session.
+
+### Pi Background Task 0.1.11
+
+#### Opening tasks
+
+- **Open a task from the row below the input field.** Your tasks stand there, also those started before `/new` or on another branch. A click or tap opens and closes the Rex pane of a running task or shows its output in Pi. Without a mouse, press `↓` in an empty input field; `⌃⇧T` (`Ctrl+Alt+B` outside macOS, setting `keys.tasks`) opens and closes the newest task.
+- **Read the output in `/bg`, also on a phone.** `Enter` or a tap on a task opens its output, with the whole panel to scroll in by keys, wheel or touch. `i` shows its ID, command, folder and paths. These used to come first, so a small terminal had no room left for the output.
+- **Small windows stay whole.** Below 64 columns or 20 rows, a new task no longer splits the window: it stays in the row, one tap from its output. A ninth task beside eight open panes does the same and no longer brings a warning.
+- The message about finished tasks says how long each one took, and the exit code of one that failed, instead of its ID. `Ctrl+O` shows the ID.
+- `/bg clear` keeps the question and both choices in reach, even on a short screen.
+
+#### Running commands
+
+- **A task runs its command as Pi's `bash` tool does,** with the same shell, command prefix and environment variables. Before, a login shell could put the system's Python in front of your virtual environment, and zsh refused addresses such as `http://localhost:3000/?a=1`.
+- **You hear how a task ended even if Pi was closed.** When you resume a branch after Pi quit or crashed, the model learns how its tasks ended, without a request of its own. It used to take them for running.
+- `git log` and other commands that page their output end by themselves instead of waiting for a key.
+- A log that has reached its 50 MiB also keeps the last 64 KiB, so the error at the end is there.
+- Cleaning a project, for example with `git clean -fdx`, no longer cuts running tasks off from Pi: their records come back.
+- Stopping several tasks at once no longer reports errors for tasks that did end, and a deleted tmux socket no longer makes a running task look interrupted. One call to tmux checks all tasks of a server.
+- `/bg status` says when the model cannot find the tools because neither `codemode` nor `tool_search` is active.
+- Records of ended tasks are cleaned up on time even if the computer's name has changed.
+- With the standalone Pi program, tasks run in Node.js as they should, instead of starting Pi again.
+
+#### Shared by the Orbit plugins
+
+- `Esc` ends a call of a task tool within about a second, even if `tmux` hangs. A cancelled call still waiting for the project to open no longer runs when it finally opens.
+
+### Pi Metrics 0.1.11
+
+#### Speed
+
+- **Speed figures you can rely on.** Providers hold the start of a reply back and send it in one piece, which used to read as thousands of tokens per second. Metrics now leaves out the first 100 ms and gives a rate only if the reply streams for at least another half second. A failed request no longer hides the speed of the whole activity, and `TTFT` in the footer is the wait of the current request instead of the first one.
+- Live speed counts a Chinese, Japanese or Korean character as one token. It used to show about a quarter of the real speed.
+- Going back to a reply with `/tree` keeps its timing and that of its scripts.
+
+#### Dashboard
+
+- **A dashboard for every window.** All six tabs work from 32 columns by 10 rows up, in Rex and over Pi, by keys, mouse and touch. What you open appears beside the list, below it or in its place, depending on the room, and a resized window keeps your place. Tabs and keys without room are behind **More**, and numbers are never cut.
+- **The Inspector follows the conversation.** It starts at the latest turn and moves on with new ones until you go elsewhere or open a turn. Tool results appear in the open turn as they arrive.
+- **Labels say what is counted.** An estimated context is marked `≈`, skills are no longer listed as tools, Pi's own section about the model belongs to the system prompt, and a turn of the main session is a reply. “Waiting” appears only while a request waits. Before the first request, each text shows its estimated size instead of 0. Overview also says how many requests were replies; the others kept the cache warm or wrote a summary.
+- Codemode keeps counting while a script waits for a slow call. Its times used to stand still until the next call began or ended.
+- Overview keeps the time spent on compactions after a reload or a resume.
+- An open dashboard is sent only what changed. A script with 20 calls takes 0.1 MB instead of 2 to 6.
+
+#### Footer and reports
+
+- **The context stays in view.** The footer keeps the percentage of the context in use at any width. Below 20 rows it folds to one line, which now has the cost too. A tap on **More** opens a report with everything that does not fit.
+- `/metrics details` opens that report as text to scroll, from the top, instead of an editor that stood at its end. The summary of `/metrics` is shorter.
+- An agent whose source measures no times, such as one of a Swarm, no longer fills the footer with dashes. The report and the dashboard list it as before.
+- With Radius, the footer says who pays: `(sub)` for the membership, `(payg)` for pay-as-you-go. Overview names the thinking level that was sent, without a token limit that adaptive models do not have.
+- Long words of the thinking indicator stay on one line.
+
+#### Cost and records
+
+- **What your plan covers.** The footer and reports separate metered cost (`COST`) from the estimated API price of work covered by a plan (`PLAN`). The dashboard shows both parts of a mixed total. The Agents tab keeps `on plan` next to a fully covered total even at 40 columns.
+- **Translations count.** Their tokens and cost are part of the session's totals, and Agents lists them as Translator. This needs Translator from this release or later. The separate section “Translator reported usage” is gone, and receipts of earlier versions are no longer read.
+- New work of background runs and Swarm agents counts after you restart Pi. A report that arrives twice counts once.
+- Kimi K3.2 Flash on a plan shows what it would cost at API prices. New prices of a provider apply at once instead of leaving estimates at the old ones.
+- **Smaller sessions.** Metrics writes about a tenth of what it did: 12 MB instead of 145 over 289 real sessions. Existing sessions still open, with their speeds calculated by the new rule. An earlier version of Pi Metrics cannot read the new timings.
+
+### Pi Models 0.1.11
+
+#### Accounts
+
+- **`/model` follows sign-ins in other Pi windows.** Sign in to or out of a saved account in one window, and its models appear or go in the others when you open `/model` again, also where `auth.json` is a link. A renewed token no longer rebuilds the whole list of accounts.
+- **Two windows that add an account at the same moment no longer lose a sign-in.** The second one tells you. Before, it replaced the first without a word.
+- A model list that Pi rejects no longer appears for the other accounts of that provider. Image models from an older saved OpenRouter list work offline as they do in Pi itself.
+
+#### Credential guard
+
+- **Secrets stay masked after they change.** Tool results also hide keys and tokens that Pi Models has read between two calls, even if another Pi has replaced or removed them since. Addresses of public token services stay readable.
+- Keys and tokens are recognized in the spelling of URLs and JSON too, such as `1%2F%2F…`.
+- If `auth.json` cannot be read, the result that is held back names the file to repair.
+
+#### Gemini Decision 1
+
+- **An impossible answer is an error, not a result.** This covers a probability, confidence or score out of range and a choice that is missing or unknown.
+- Requests at the same moment share one lookup of a key that a command supplies; two lookups at once could leave no usable key. If you remove a key and add it again, it starts without its old cooldown.
+
+### Pi Notify 0.1.11
+
+- **Subagents stay silent,** also those that Rex starts. An alert now always means that Pi waits for you.
+- **Alerts follow the settings of every window.** If you switched them off in another Pi window, this one notices before its next alert.
+- **An alert that has become pointless ends.** When you start a run or switch alerts off, a sound or dialog that is still open closes. `/notify test` is not affected.
+- Pi takes your next message while the dialog of a `/notify test` is open. It used to wait until the dialog closed.
+- On Linux and Windows, where only the terminal bell works, Orbit in Pi no longer shows a warning after every answer.
+
+### Pi Rich Content 0.1.11
+
+#### Replies and comments
+
+- **Reply to several blocks at once.** Press `⌃⇧X` (`Ctrl+Alt+X` outside macOS), run `/rich select` or click **Select**, and take paragraphs, cells, code, formulas or diagrams across answers, or blocks of a web page, Markdown, a Word file, slides, a spreadsheet, a PDF or a picture. Then write one comment on all of them, ask aside or copy them, by mouse, touch or keyboard.
+- **Write a comment beside its passage, and open it again there.** A small box now opens at the selected words of an answer too, and only a chip such as `[Reply #1]` goes into your prompt. Until you send it, the passage stays marked with that number, in answers, pages and documents. Click the words, the number or the chip to change or delete the comment, instead of rewriting it in the input field.
+- **What you write is not lost.** A comment Pi cannot take stays open; after a pause, **Ask aside** used to close the field and send nothing. If you close the viewer, start another session or the viewer stops while you write, your words come to the prompt, as they do when a side conversation cannot start. If they cannot, because the comment is over 128 KiB or its last block is gone, the viewer warns you before it closes. A draft that goes along to another session keeps its quotations.
+- **A page cannot touch your comment.** Before, its scripts could change or read what you were writing, or take the keyboard away. The bar now also works in pages that stop every click, in dialogs and above full-screen parts.
+- **Quotations say exactly what you selected.** When you copy or quote a paragraph with Select, the line breaks added by the chat or a PDF page stay out. Lists, addresses and code keep theirs, as do short labels and aligned equations on a PDF page. Chinese from a PDF has no stray blanks, and no radicals that only look like its characters. A shortened label ends in `…` instead of cutting off a word or part of an emoji without warning. Copy and Reply no longer leave out words of a web page: “Alice did not sign” could become “Alice sign”. Code keeps the indentation you selected. A spreadsheet quote names its cells, such as `A2:C3` even with a blank column A, and an entry of JSON, YAML, TOML or XML its path, such as `$.items[0]["unit.price"]`. Beyond 10,000 filled cells, the quote says where it was cut.
+- **Marks and labels find their passage.** After a change of the file, a mark no longer appears on equal words elsewhere. A label leads back into code, headings, quotations and tables at every width of the chat, and to the view its passage is from, such as **Source**.
+- The model reads your instructions before the replies, so a leading `/skill:name` works. After sending, the transcript shows every comment in full, with a link to each passage.
+- `replies.bar` now lists all three buttons: **Reply**, **Ask aside** and **Select**.
+- A selection in the chat stays with its words when a formula above it arrives or the width changes. A drag in the viewer ends wherever you let go of the button.
+
+#### Viewer
+
+- **Move the open viewer between its own pane and Pi.** Press `⌃⇧E` (`Ctrl+Alt+E` elsewhere), click **Dock** or **Pane** in its title bar, or set `viewer.place`. The same page goes along, with form entries, scroll position and zoom, and Pi remembers the choice. The value `auto` is gone: `pane`, the default, does the same.
+- **The viewer comes back with its session.** Leave a page open when you quit, and a resumed session shows it again at the same place, also after a crash or a restart of Rex, without taking the keyboard. If you allow it with `/rich setup rex`, Rex shows the title of the page while it waits for Pi, instead of a shell.
+- **Open the latest artifact with one click.** Its title stands in the row below the input field; another click hides the viewer. Without a mouse, press `↓` in an empty input field.
+- **Hiding gives the terminal its pane back,** also in WezTerm and Kitty, and the dock survives `/reload`. In a window that becomes narrow, a viewer beside the chat steps aside until there is room. On a phone, a new artifact waits below the input field instead of covering the chat.
+- **One viewer for the Mac and the phone.** A viewer you hid in a large window comes back over the chat in a small one, and in its pane in the large one again. One that covers a narrow chat moves beside it as soon as both have room.
+- **Nothing is cut off on a small screen.** **More** in the title bar, or `F1`, has the full title, path, last notice and every command. A question from a page and the address it wants to open can be read to the end before you agree; their end used to be missing.
+- **A new artifact opens where you can see it.** It no longer opens unseen behind a chat that Rex has zoomed. Where the dock is not available, Pi tries a pane before a browser window. After a refused split, a change of another setting no longer closes the viewer.
+- **Artifacts no longer overwrite one another** when their titles differ only in punctuation or capitals or after 60 letters, or when two branches use the same title. After `/tree`, the shortcut and `/rich view` stay with the artifacts of the current branch.
+- The viewer also works with the standalone Pi download, as long as Node.js is on `PATH`.
+- Pictures and diagrams follow the settings of the running Pi at once, and `attachments.transcript` also changes messages you have already sent. A missing `@sample.png` no longer opens `sample.png` instead.
+
+#### Documents
+
+- **Word, PowerPoint and PDF files open as text where their pages would be too small to read.** `v` leads back to the pages, and your own choice stays when you resize the window.
+- **Document controls fit a phone.** What has no room is behind `⋯` (or `m`). Long lines of code, logs and trees wrap, a patch puts the old lines above the new ones, password prompts and long error messages fit, and a search survives turning the screen.
+- **Tap a cell to read all of it** below the grid. Numbers in data tables align on the right. A sorted sheet keeps the row numbers of the file, `g` goes to the row with that number, and columns without a name of their own get their letter.
+- Task lists in Markdown files, notebooks and exported answers show each box in front of its words, without a bullet.
+
+#### Chat and input field
+
+- **Tables stay readable in a narrow chat.** They turn into lists of fields before a number or a heading breaks apart, and number columns align on the right. Titles of code blocks wrap, also those written as `title="…"`.
+- **Copying keeps every cell and every tab.** Empty cells at either end used to be left out, which moved the others, and empty rows vanished. Code comes back with its tabs and in whole lines at every width, also from quotes, lists and HTML. A line or frame alone copies nothing.
+- **HTML blocks lose nothing.** `&lt;b&gt;` shows as text instead of vanishing, code stays in its quote or list item, formulas work in table cells, and names of pictures may have spaces and brackets. Formulas and pictures in them appear as soon as they are ready.
+- **Text can no longer give your terminal commands.** Escape sequences in answers, pages and files that color what follows, clear the screen or write the clipboard are left out, as are the bell and marks that turn the order of letters around. Hebrew, Arabic and emoji stay as they are.
+- Quotes and lists within each other in a narrow chat, and HTML with thousands of unfinished tags, no longer freeze Pi.
+- Many attachments and replies fold into short labels and **+N more**, and each half of a label that wraps opens its item.
+- You can read the full question before confirming setup, removal or image previews. It lists every host for web images and every path for draft images outside the working directory.
+- `/rich status` opens at the bottom of the chat, like `/rich settings`. Tap **diagnostics** to read the whole report, including long warnings, without a keyboard.
+
+#### Speed
+
+- **Long chats redraw less.** With 300 answers, changing the height of the window takes 1 ms instead of 400. While an answer with a Mermaid diagram arrives, drawing it takes half the work, because Pi no longer reads all of it again for every piece. Another width no longer colors the code anew, and 1,200 code blocks with tabs are laid out in 17 ms instead of 263. When you quit fullscreen Pi, Rich Content no longer redraws every formula and picture for the terminal.
+- The viewer opens faster. On an M-series Mac, a click brings the first picture after 0.47 seconds instead of 0.61, and a hidden viewer is back after 33 ms instead of 56.
+- The list of parts to reply to opens at once, also for a very long answer.
+
+#### Shared by the Orbit plugins
+
+- **Leave Pi from the dock.** `Ctrl+D` now ends Pi while the dock has the keyboard, too. It still belongs to the viewer when the cursor is in a text field, a search or a comment there, and does not quit Pi while your prompt holds text.
+- When you click **Close** or use the shortcut to hide the dock, you can type at the prompt straight away without losing the first keys.
+- An empty field for formatted text in a page takes your first letter, also a `q`, which used to close the viewer.
+- `Ctrl+=`, `Ctrl+-` and `Ctrl+R` in a page count once. In terminals that also report when a key is let go, such as Rex, they zoomed two steps and loaded the page twice.
+
+### Translator 0.1.11
+
+#### Prompts on their way
+
+- **Prompts stay visible and in order while they are translated.** Each waits in a row above the editor and reaches Pi in the order you typed it, and later ones steer the run as soon as it starts. Before, a fast translation could overtake a slow one, and what you typed in the meantime stayed out of sight until the first answer had ended. Commands such as `/translator` run at once.
+- **A prompt that is not sent comes back to the editor,** whether its translation failed or you pressed `Esc`, reloaded, or switched, forked or cloned the session. `/new` and `/reload` used to drop it. You get one notice instead of up to three. Interrupting a run also returns the prompts that wait behind a translation.
+- **Pi no longer refuses a prompt with “Agent is already processing”** when a run starts before the translation is back, for example because a background task has ended. The prompt steers that run.
+- After a resume, `↑` brings back the right original even where two prompts had the same English. Prompts that return from the queue no longer change words in a draft you have begun.
+
+#### What is translated
+
+- **With Pi Rich Content, only your words and comments are translated.** Quotations, paths and attachment notes reach the main model unchanged, whichever plugin was installed first. Before, a Chinese prompt with `[PDF #1]` or a reply could arrive with a path that does not exist or a quotation turned into English.
+- **Pasted code and logs stay as they are,** in Pi and in Claude Code. Lines without Chinese prose no longer go to the translation model: a question with 200 pasted lines sends 28 characters instead of 7,703. Translations cached by earlier versions are not reused.
+- **The path of an existing file or folder stays whole,** also with Chinese and spaces, such as a screenshot `截屏2026-12-28 下午3.04.22.png` that you drag into Pi.
+- **Arguments of skills and prompt templates are translated,** while the command and its definition stay as they are. An argument that becomes several English words still fills one slot such as `$1`.
+- A `subagent` tool of another extension is left alone. Translator used to block some of its calls and to rewrite the task and the report of others.
+
+#### Cost, retries and scripts
+
+- **Translations are part of Pi's own totals.** Pi's footer, `/session` and Pi Metrics count each request once, and `/translator usage` breaks them down by direction. This needs Pi 1.8.0 or later. Receipts that earlier versions wrote into a session are no longer read.
+- **A busy provider no longer stops your prompt.** Translator waits and tries again by Pi's `retry` settings and shows the attempt and the delay. It used to ask twice within milliseconds and give up. What waiting cannot mend, such as a used-up quota, still ends at once.
+- `pi -p` and `pi --mode json` end with exit code 1 when a prompt was not sent because its translation failed. Pi still prints the last answer of a session you continue, so let a script check the code.
+
+#### Controls
+
+- **New shortcuts on macOS:** `⌃⇧N` for Input, `⌃⇧L` for Instruction, `⌃⇧Y` for Output and `⌃⇧K` to cancel. The old ones needed a terminal that sends Option as Alt. Under `keys` in the configuration file you can change or disable each.
+- **The panel and the model list fit small screens.** A row that is cut off opens in full before you choose it, with the provider and the thinking level the model will really use. The three switches share one line at any width.
+- After `/reload`, the new version handles history, `/tree` and `/fork`. The first one could keep them until Pi restarted.
+- Cards and previews show marks that reverse the direction of text instead of obeying them.
+- With Output off, Translator no longer scans each finished answer, which took 18 ms for 36 KB.
+
 ## 0.1.3 — 2026-12-25
 
 ### Pi Rich Content 0.1.2
@@ -40,7 +277,7 @@ English | [简体中文](./CHANGELOG.zh-CN.md)
 
 #### Upgrading from 0.1.10 or earlier
 
-Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@0.1.1` once, then `/reload`.
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@latest` once, then `/reload`.
 
 ### Translator 0.1.1
 
@@ -50,7 +287,7 @@ Pi does not offer a lower version number as an update. Run `pi install npm:@orbi
 
 #### Upgrading from 0.7.5 or earlier
 
-Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/translator@0.1.1` once, then `/reload`. For Claude Code, see [Install](./README.md#install).
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/translator@latest` once, then `/reload`. For Claude Code, see [Install](./README.md#install).
 
 ## 0.1.0 — 2026-12-24
 
@@ -90,7 +327,7 @@ Pi does not offer a lower version number as an update. Run `pi install npm:@orbi
 
 #### Changed
 
-- Orbit in Pi plugins share a version number starting at 0.1.0. If your installed version is higher, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@0.1.0` once to reinstall.
+- Orbit in Pi plugins share a version number starting at 0.1.0. If your installed version is higher, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@latest` once to reinstall.
 - **`/bg` answers like the commands of the other Orbit plugins.** A mistyped subcommand, setting or value gets a hint with the right usage instead of an extension error. `/bg help`, `settings`, `set`, `reset`, `update` and `uninstall` use the same words everywhere, and `/bg status` marks a stored setting as `(file)`.
 - `config.json` holds only what differs from the defaults. `/bg reset all` leaves entries alone that it does not know, such as those of a newer release.
 
@@ -229,7 +466,7 @@ First public release of `@orbit-labs-ai/pi-notify` for macOS.
 #### Changed
 
 - Translator is included in Orbit in Pi and remains available on its own as `@orbit-labs-ai/translator`. The source is now in `Pi/translator`. If you installed from a clone, move your config and records with it and update the link.
-- Orbit in Pi plugins share a version number starting at 0.1.0. If you have a higher version such as 0.7.5, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/translator@0.1.0` once to reinstall. Your settings, history and Claude Code registration still work. See [Install](./README.md#install).
+- Orbit in Pi plugins share a version number starting at 0.1.0. If you have a higher version such as 0.7.5, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/translator@latest` once to reinstall. Your settings, history and Claude Code registration still work. See [Install](./README.md#install).
 - The package and Claude Code plugin now link to `Orbit-Labs-AI/Orbit-in-Pi` for source, documentation and issues.
 - The Pi package listing and both guides now show an example Pi session with synthetic prompts and responses, including the Chinese original, English prompt and translated answer.
 

@@ -1,6 +1,6 @@
 import { createConnection } from "node:net";
 import type { PassagePlace } from "../browser/page-replies.ts";
-import type { WaitingQuote } from "../replies/quote.ts";
+import type { WaitingReply } from "../replies/reply.ts";
 import { desktopAvailable } from "../terminal/terminal.ts";
 import { Browsers } from "../viewer/browsers.ts";
 import type { ChatLink } from "../viewer/chat-link.ts";
@@ -10,6 +10,7 @@ import {
   receive,
   send,
   toViewer,
+  type Screen,
   type Position,
   type Preferences,
   type RunningDisplay,
@@ -17,30 +18,36 @@ import {
   type ToViewer,
 } from "./protocol.ts";
 
-/** Only the selected item crosses this socket. Input and every frame stay in this process. */
-export function run(path: string, driver: string, focused: boolean): void {
+/** The browser and its pages stay here whether a pane or Pi displays them. */
+export function run(path: string, driver: string): void {
   const socket = createConnection(path);
   const tell = (message: ToChat) => send(socket, message);
   const chat: ChatLink = {
     send: (text, title) => tell({ type: "send", text, title }),
+    copy: (text) => tell({ type: "copy", text }),
+    moved: (file, spot) => tell({ type: "spot", file, spot }),
     notice: (text) => tell({ type: "notice", text }),
     quote: (quote, aside) => tell({ type: "quote", quote, aside }),
+    writing: (page, quote) => tell({ type: "writing", page, ...(quote ? { quote } : {}) }),
     toggle: () => tell({ type: "toggle" }),
+    move: () => tell({ type: "move" }),
   };
   let screen: RunningDisplay | undefined;
+  let surface: Screen | undefined;
   let browsers: Browsers | undefined;
   let config: Preferences | undefined;
-  let marks: readonly WaitingQuote[] = [];
+  let marks: readonly WaitingReply[] = [];
   let ending = false;
   let position: Position = { count: 1, index: 0 };
-  const end = async (code = 0) => {
+  const end = async (code = 0, dismissed = false) => {
     if (ending) return;
     ending = true;
+    // Pi takes the dock down now, and not when the browser has ended: until then it would swallow what the user types.
+    if (dismissed) tell({ type: "closed" });
     const watchdog = setTimeout(() => process.exit(1), 1_800);
     try {
       await (screen ? screen.display.dispose() : browsers?.dispose());
       screen?.stop();
-      if (!code) tell({ type: "closed" });
       socket.end();
     } finally {
       clearTimeout(watchdog);
@@ -53,9 +60,10 @@ export function run(path: string, driver: string, focused: boolean): void {
   process.once("SIGINT", close);
   socket.on("error", close);
   socket.on("close", close);
-  const view = <T extends MediaItem>(start: T, passage?: PassagePlace): View<T> => ({
+  const view = <T extends MediaItem>(start: T, passage?: PassagePlace, spot?: unknown): View<T> => ({
     start,
     passage,
+    spot,
     count: () => position.count,
     index: () => position.index,
     select: (index) => {
@@ -74,13 +82,27 @@ export function run(path: string, driver: string, focused: boolean): void {
     if (ending) return;
     const { start } = await (window ? import("./window.ts") : import("./terminal.ts"));
     if (ending) return;
-    screen = start(driver, config ?? first, chat, close, pages, () => tell({ type: "focusChat" }), focused);
+    screen = start(driver, config ?? first, chat, () => void end(0, true), pages, tell, surface, close);
     screen.display.mark(marks);
   }
   async function take(message: ToViewer): Promise<void> {
     if (ending) return;
     if (message.type === "quit") return close();
     if (message.type === "ping") return tell({ type: "pong" });
+    if (message.type === "screen") {
+      surface = { ...message.screen };
+      screen?.control?.(message);
+      if (message.wait) tell({ type: "mounted" });
+      return;
+    }
+    if (message.type === "resize" || message.type === "focus") {
+      if (!screen && surface) {
+        if (message.type === "resize") Object.assign(surface, { columns: message.columns, rows: message.rows });
+        else surface.focused = message.focused;
+      }
+      screen?.control?.(message);
+      return;
+    }
     if (message.type === "configure") {
       config = message.preferences;
       screen?.update(config);
@@ -90,6 +112,10 @@ export function run(path: string, driver: string, focused: boolean): void {
       marks = message.quotes;
       screen?.display.mark(marks);
       return;
+    }
+    if (message.type === "input" || message.type === "mouse" || message.type === "cleared") {
+      if (mounting) await mounting;
+      return screen?.control?.(message);
     }
     if (!config) return close();
     if (!mounting) {
@@ -112,7 +138,9 @@ export function run(path: string, driver: string, focused: boolean): void {
     const { display } = screen;
     switch (message.type) {
       case "visibility":
-        await display.setVisible(message.shown, true);
+        await display.setVisible(message.shown, true, message.temporary);
+        if (!message.shown) screen.stop();
+        if (message.wait) tell({ type: "mounted" });
         break;
       case "notice":
         display.notice(message.text);
@@ -126,7 +154,7 @@ export function run(path: string, driver: string, focused: boolean): void {
         break;
       case "show":
         position = message;
-        await display.show(view(message.item, message.passage), true);
+        await display.show(view(message.item, message.passage, message.spot), true);
         break;
       case "present":
         position = message;

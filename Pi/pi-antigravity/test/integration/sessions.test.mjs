@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
-import { PI_METRICS_AGENT_EVENT_V2 } from "../../src/metrics/contract.ts";
+import { AGENT_EVENT_V2 } from "../../src/kit/metrics/contract.ts";
 import { callsOwnTool, says, toolUpdate } from "../support/agy.mjs";
 import { ACCOUNT, PiWithAgy } from "../support/pi.mjs";
 import { claude, user } from "../support/transcript.mjs";
@@ -15,7 +15,7 @@ const inputs = (pi) => pi.replies.map(({ usage }) => usage.input);
 test("a fork before a question goes on in a branch of AGY's conversation, and nothing is sent or billed twice", async (t) => {
   const pi = await PiWithAgy.start(t, { scenario: answers("one", "two", "three") });
   const observed = [];
-  pi.bus.on(PI_METRICS_AGENT_EVENT_V2, (observation) => observed.push(observation));
+  pi.bus.on(AGENT_EVENT_V2, (observation) => observed.push(observation));
   await pi.ask("first question");
   await pi.ask("second question");
   const original = pi.binding().strictSessionId;
@@ -28,6 +28,21 @@ test("a fork before a question goes on in a branch of AGY's conversation, and no
   assert.deepEqual(prompt, [{ type: "text", text: "another direction" }]);
   assert.notEqual(branch, original);
   assert.deepEqual([inputs(pi), observed], [[100, 100], []], "the steps the branch began with are the original's");
+});
+
+test("a fork stored with its first prompt bills only new steps, even when the original ran further", async (t) => {
+  const pi = await PiWithAgy.start(t, {
+    scenario: {
+      lazyForkThrough: 1,
+      prompts: [50_000, 60_000, 100, 200].map((input) => ({ updates: [says("Answer.")], tokens: { input } })),
+    },
+  });
+  await pi.ask("first question");
+  await pi.ask("later question");
+  await pi.runtime.fork(pi.promptEntry("later question").id);
+  await pi.ask("another direction");
+  await pi.ask("continue");
+  assert.deepEqual(inputs(pi), [50_000, 100, 200]);
 });
 
 test("a fork that AGY cannot make begins with Pi's history instead", async (t) => {

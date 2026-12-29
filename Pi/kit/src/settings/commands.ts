@@ -2,7 +2,6 @@ import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { output, UsageError, type Candidate, type Say, type Subcommand } from "../command/hub.ts";
 import { lazy } from "../lazy.ts";
 import { slash, type PackageIdentity } from "../package.ts";
-import { errorMessage } from "../text.ts";
 import type { KeyOf, SettingsSchema, SettingsStore } from "./store.ts";
 
 interface SettingsCommandOptions {
@@ -51,19 +50,14 @@ export function settingsCommands<S extends SettingsSchema>(
       title: `${identity.product} settings`,
       setCommand: slash(identity, "set"),
       change: (key, input) => {
-        // Pi calls this while it handles a key, where an error would end Pi.
-        try {
-          const message = change(key, input);
-          if (store.setting(key).text.reload) say(ctx, message);
-        } catch (error) {
-          say(ctx, errorMessage(error), "error");
-        }
+        const message = change(key, input);
+        if (store.setting(key).text.reload) say(ctx, message);
       },
     });
   };
 
   return [
-    { name: "settings", about: "Every setting in Pi's settings list", run: (_input, ctx) => open(ctx) },
+    { name: "settings", about: "Every setting, to read and to change", run: (_input, ctx) => open(ctx) },
     {
       name: "set",
       takes: "<key> <value>",

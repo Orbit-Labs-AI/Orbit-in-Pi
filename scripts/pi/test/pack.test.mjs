@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { walk } from "../imports.mjs";
 import { npmPack, packEntry, stage, withPublicLinks, withPublicPictures } from "../pack.mjs";
 import { checkTool } from "../policy.mjs";
 import { packedTool } from "../testkit/packed.mjs";
@@ -98,6 +99,7 @@ function repository(t) {
     "assets/a.svg": "<svg/>",
     "scripts/internal.mjs": "",
     "Pi/pi-sample/package.json": { ...readJson(join(tool, "package.json")), ...listed(NAME, ["./index.ts"]) },
+    "Pi/pi-sample/index.ts": 'import "./src/main.ts"; export default function sample() {}',
     "Pi/translator/package.json": {
       name: "@orbit-labs-ai/translator",
       private: true,
@@ -228,6 +230,35 @@ for (const field of ["optionalDependencies", "peerDependencies"]) {
   });
 }
 
+test("a bundled package must ship its license or third-party notices", (t) => {
+  const tool = plugin(t);
+  const pkg = engine(tool, 'import "shapes";');
+  pkg.orbit.bundle.shapes = ["fonts"];
+  writeFiles(tool, { "package.json": pkg });
+  assert.throws(() => stage(tool, tempDir(t)), /Missing license.*shapes/);
+});
+
+test("an engine can include a listed dependency only from the exact installation whose license ships", async (t) => {
+  const tool = plugin(t);
+  const pkg = engine(tool, 'export { value } from "shapes";');
+  pkg.orbit.bundle.ink = ["LICENSE"];
+  writeFiles(tool, {
+    "package.json": pkg,
+    "node_modules/shapes/entry.js": 'export { value } from "ink";',
+    "node_modules/ink/package.json": { name: "ink", main: "index.js" },
+    "node_modules/ink/index.js": "export const value = 1;",
+    "node_modules/ink/LICENSE": "Ink terms",
+  });
+  const target = stage(tool, tempDir(t));
+  assert.equal((await import(pathToFileURL(join(target, "src/main.ts")))).value, 1);
+  assert.equal(readFileSync(join(target, "vendor/ink/LICENSE"), "utf8"), "Ink terms");
+  writeFiles(tool, {
+    "node_modules/shapes/node_modules/ink/package.json": { name: "ink", main: "index.js" },
+    "node_modules/shapes/node_modules/ink/index.js": "export const value = 2;",
+  });
+  assert.throws(() => stage(tool, tempDir(t)), /Unlisted bundled dependency: .*ink/);
+});
+
 test("a nested third-party input cannot be shipped without reviewing its license", (t) => {
   const tool = plugin(t);
   engine(tool, 'import "shapes";');
@@ -254,6 +285,25 @@ test("npm must include generated chunks and copied files even when the manifest 
     .filter((path) => path.startsWith("vendor/"));
   assert.ok(files.some((path) => path.includes("/chunk-")));
   for (const file of files) assert.ok(required.has(file), file);
+});
+
+test("a package has the same files wherever its dependencies lie, as the release links them from the checkout", (t) => {
+  const tool = plugin(t);
+  engine(tool, 'import "shapes"; import "shapes/dist/index";');
+  writeFiles(join(tool, "node_modules/shapes"), {
+    "entry.js": 'export { value } from "./shared.js";',
+    "dist/index.js": 'export { value } from "../shared.js";',
+    "shared.js": "export const value = {};",
+  });
+  const files = () => {
+    const target = stage(tool, tempDir(t));
+    return walk(target).map((file) => relative(target, file));
+  };
+  const beside = files();
+  const elsewhere = join(tempDir(t), "modules");
+  renameSync(join(tool, "node_modules"), elsewhere);
+  symlinkSync(elsewhere, join(tool, "node_modules"));
+  assert.deepEqual(files(), beside);
 });
 
 test("the aggregate installation keeps runtime dependencies but drops the engines already built into a plugin", (t) => {
@@ -401,17 +451,23 @@ test("the installed package can resolve a declared dependency but not a checkout
   assert.throws(() => require.resolve("viewer"), /Cannot find module/);
 });
 
-test("an extra Pi extension and a URL worker can require their own kit modules", (t) => {
+test("an extra Pi extension and a URL worker can require their own kit modules", async (t) => {
   const tool = plugin(t);
   const manifest = readJson(join(tool, "package.json"));
   writeFiles(tool, {
     "package.json": { ...manifest, pi: { extensions: ["./index.ts", "./src/extra.ts"] } },
-    "src/main.ts": "export const main=1;",
-    "src/extra.ts": 'import "./kit/used.ts"; new URL("kit/unused.ts",import.meta.url);',
+    "index.ts": 'export { deep as default } from "./src/kit/used.ts";',
+    "src/extra.ts":
+      'import { deep } from "./kit/used.ts"; export default [deep, new URL("kit/unused.ts",import.meta.url)];',
   });
   const files = npmPack(tool).files.map((f) => f.path);
-  assert.ok(files.includes("src/kit/used.ts"));
+  assert.ok(!files.includes("src/kit/used.ts"));
   assert.ok(files.includes("src/kit/unused.ts"));
+  const target = stage(tool, tempDir(t));
+  const main = await import(pathToFileURL(join(target, "index.ts")));
+  const extra = await import(pathToFileURL(join(target, "src/extra.ts")));
+  assert.equal(main.default, 1);
+  assert.deepEqual(extra.default, [1, pathToFileURL(join(target, "src/kit/unused.ts"))]);
 });
 
 test("a dependency that is declared but not installed stops the pack", (t) => {

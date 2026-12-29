@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
+import type { AgentObservationV2 } from "../kit/metrics/contract.ts";
+import { readObservation } from "../kit/metrics/observation.ts";
+import { isRunning } from "../kit/programs.ts";
 import { stateWritesBlocked } from "../state/files.ts";
 import { pendingUsageDir } from "../state/paths.ts";
-import { isRunning } from "../system/processes.ts";
-import { asNonEmptyString, plainObject } from "../values.ts";
-import type { AgentObservationV2 } from "./contract.ts";
+import { jsonObject } from "../values.ts";
 
 /** Usage for a Pi session nobody opened for this long is dropped. */
 const KEPT_MS = 14 * 24 * 3_600_000;
@@ -19,14 +20,9 @@ export function newestByRequest(observations: readonly AgentObservationV2[], max
 const toLines = (observations: readonly AgentObservationV2[]): string =>
   observations.map((observation) => `${JSON.stringify(observation)}\n`).join("");
 
-function parseLine(line: string): AgentObservationV2[] {
-  try {
-    const record = plainObject(JSON.parse(line));
-    // SAFETY: append() wrote it from an observation; the request id is all that is looked at here.
-    return asNonEmptyString(record?.requestId) ? [record as unknown as AgentObservationV2] : [];
-  } catch {
-    return [];
-  }
+function parseLine(line: string, sessionId: string): AgentObservationV2[] {
+  const report = readObservation(jsonObject(line));
+  return report?.version === 2 && report.sessionId === sessionId ? [report] : [];
 }
 
 /** Usage that waits for a Pi session to be opened again, one file per session, so that a restart does not lose it. */
@@ -79,7 +75,10 @@ export class PendingUsageStore {
         return [];
       }
     });
-    return newestByRequest(lines.flatMap(parseLine), this.#max);
+    return newestByRequest(
+      lines.flatMap((line) => parseLine(line, sessionId)),
+      this.#max,
+    );
   }
 
   /** The files taken for a session and not read yet, except those another Pi is reading. */

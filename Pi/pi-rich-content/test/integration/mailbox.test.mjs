@@ -7,7 +7,10 @@ import { until } from "../../../../scripts/pi/testkit/wait.mjs";
 import { Mailbox } from "../../src/replies/mailbox.ts";
 import { sessionScope } from "../support/scope.mjs";
 
-const answer = (text) => ({ text, source: { kind: "answer", title: "what you answered in a side conversation" } });
+const answer = (text) => ({
+  passages: [{ text, source: { kind: "answer", title: "what you answered in a side conversation" } }],
+  comment: "",
+});
 
 /** A Pi in one of its sessions, with a prompt that takes passages or not. */
 function chat(t, dir, session) {
@@ -18,7 +21,7 @@ function chat(t, dir, session) {
     context: { sessionManager: { getSessionId: () => session, getBranch: () => [], getEntries: () => [] } },
   });
   const mailbox = new Mailbox(scope, {
-    reply: (quote) => state.free && prompt.push(quote.text) > 0,
+    reply: (quote) => state.free && prompt.push(quote.passages[0].text) > 0,
     arrived: () => (state.arrivals = (state.arrivals ?? 0) + 1),
   });
   const leave = () => (scope.end(), mailbox.dispose());
@@ -38,6 +41,7 @@ test("an answer waits for the session it is meant for, however long that is clos
   const sent = aside.mailbox.send("chat.A", answer("Marmalade."));
   assert.equal(await aside.mailbox.arrived(sent), false, "the side conversation hears that it has to wait");
   assert.deepEqual([asked.prompt, other.prompt], [[], []]);
+  aside.mailbox.send("chat.A", answer("Marmalade."));
   const again = chat(t, dir, "chat.A");
   again.mailbox.listen();
   assert.equal(await aside.mailbox.arrived(sent), true);

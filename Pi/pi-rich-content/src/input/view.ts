@@ -114,13 +114,16 @@ export class DraftView {
     const { logicalLine: line, startCol } = row;
     const end = startCol + row.length;
     let col = placeAt(this.#canvas, this.show(row, cursor), column) ?? end;
-    const text = this.#document.text[line] ?? "";
-    // The end of a row in the middle of a line is the start of the next one.
+    // Only a label can cross the edge of a row. A click past that edge belongs to its last character.
     const ahead = rows[index + 1];
-    if (col >= end && ahead?.logicalLine === line && !ahead.row.under) col = Math.max(startCol, end - 1);
-    const at = [...this.#canvas.segment(text)].findLast((part) => part.index <= col);
-    const inside = at && col < at.index + at.segment.length;
-    return { line, col: inside ? at.index : Math.min(col, text.length) };
+    if (ahead?.logicalLine === line && !ahead.row.under) {
+      col = Math.min(col, Math.max(startCol, end - 1));
+      if (ahead.row.label && col >= ahead.row.label.from) return { line, col: ahead.row.label.from };
+    }
+    const { label } = row.row;
+    if (label && col >= label.from && col < label.to) return { line, col: label.from };
+    const at = [...this.#canvas.segment(row.text)].findLast((part) => startCol + part.index <= col);
+    return { line, col: at && col < end ? startCol + at.index : Math.min(col, end) };
   }
 
   #drawing(key: string, draw: () => Drawing): Drawing {

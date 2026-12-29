@@ -1,5 +1,5 @@
 import type { ModelCost, ModelCostRates, Usage } from "@earendil-works/pi-ai";
-import type { UsagePart } from "../contract/usage-marker.ts";
+import type { UsagePart } from "../kit/metrics/contract.ts";
 import { amount, isAmount } from "../numbers.ts";
 import {
   isAntigravity,
@@ -63,7 +63,7 @@ function modelNames(model: string): string[] {
   const names = [...bases].flatMap((base) => {
     const plain = base.replace(EFFORT, "");
     const agent = first([base, plain, slug(base), slug(plain)], (name) => AGENT_MODELS.get(name));
-    return [base, plain, agent ?? ""];
+    return [base, plain, agent ?? "", /^k\d/.test(plain) ? `kimi-${plain}` : ""];
   });
   return [...new Set(names.filter(Boolean))];
 }
@@ -141,6 +141,10 @@ class CatalogIndex {
       named([routed]) ??
       this.#own(provider, [requested])
     );
+  }
+
+  hasPriceFor(provider: string, id: string): boolean {
+    return this.#exact.has(keyOf(provider, id));
   }
 
   makerRates(billing: Billing): ModelCost | undefined {
@@ -233,50 +237,18 @@ export function priceTokens(usage: Usage, schedule: ModelCost, tierPrompt?: numb
   return { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite };
 }
 
-const MISS_TTL_MS = 1_000;
-const MAX_REMEMBERED = 512;
-
-/**
- * Rates already looked up. A miss is remembered for a second only: a model can be registered later, but looking for an
- * unpriced one, such as a local model, reads Pi's whole registry, which took most of the time of recording a reply.
- */
-class RateMemo {
-  readonly #rates = new Map<string, ModelCost>();
-  readonly #misses = new Set<string>();
-  #missesUntil = 0;
-
-  get({ provider, model, api, responseModel }: Billing, find: () => ModelCost | undefined): ModelCost | undefined {
-    const key = [provider, model, api, responseModel].join("\0");
-    const known = this.#rates.get(key);
-    if (known) return known;
-    const now = performance.now();
-    if (now >= this.#missesUntil) {
-      this.#misses.clear();
-      this.#missesUntil = now + MISS_TTL_MS;
-    }
-    if (this.#misses.has(key)) return undefined;
-    const found = find();
-    if (!found) this.#misses.add(key);
-    else if (this.#rates.size < MAX_REMEMBERED) this.#rates.set(key, found);
-    return found;
-  }
-}
+const INDEX_TTL_MS = 1000;
 
 function modelsIn(registry: Registry): CatalogModel[] {
   return [...registry.getAll(), ...registry.getModelsOfType("classifier"), ...registry.getModelsOfType("image")];
 }
 
-/**
- * The prices in Pi's model registry. One index over all models is built when an exact entry is missing, and again when
- * models were added or removed since.
- */
+/** Exact prices come straight from Pi. Only the index for aliases and fallbacks can lag a registry change. */
 export class PriceCatalog {
   static readonly #known = new WeakMap<Registry, PriceCatalog>();
   readonly #registry: Registry;
-  readonly #estimates = new RateMemo();
-  readonly #rates = new RateMemo();
   #index: CatalogIndex | undefined;
-  #indexed = 0;
+  #expires = 0;
 
   private constructor(registry: Registry) {
     this.#registry = registry;
@@ -299,16 +271,12 @@ export class PriceCatalog {
 
   estimate(billing: Billing): ModelCost | undefined {
     if (!this.estimates(billing)) return undefined;
-    return this.#estimates.get(billing, () =>
-      this.#fresh(() => this.#upstream(billing) ?? this.#all().rates(billing, true)),
-    );
+    return this.#planRates(billing);
   }
 
   /** The rates of a model, for showing them and for what the prompt cache saved; never a reason to bill a free one. */
   rates(billing: Billing): ModelCost | undefined {
-    return this.#rates.get(billing, () =>
-      this.estimates(billing) ? this.estimate(billing) : this.#fresh(() => this.#direct(billing)),
-    );
+    return this.estimates(billing) ? this.#planRates(billing) : this.#direct(billing);
   }
 
   /** The rates for a part of a reply, whose provider is the one that made it and need not be a plan's. */
@@ -321,24 +289,24 @@ export class PriceCatalog {
   }
 
   #all(): CatalogIndex {
-    if (!this.#index) {
-      const models = modelsIn(this.#registry);
-      this.#indexed = models.length;
-      this.#index = new CatalogIndex(models);
+    const now = performance.now();
+    if (!this.#index || now >= this.#expires) {
+      this.#index = new CatalogIndex(modelsIn(this.#registry));
+      this.#expires = now + INDEX_TTL_MS;
     }
     return this.#index;
   }
 
-  #fresh(find: () => ModelCost | undefined): ModelCost | undefined {
-    const found = find();
-    if (found || !this.#index || modelsIn(this.#registry).length === this.#indexed) return found;
-    this.#index = undefined;
-    return find();
+  #listed(provider: string, id: string): ModelCost | undefined {
+    const model = this.#registry.find(provider, id);
+    if (hasPrice(model?.cost)) return model.cost;
+    // A paid entry may have become free since an alias populated the index.
+    if (model && this.#index?.hasPriceFor(provider, id)) this.#index = undefined;
+    return undefined;
   }
 
-  #listed(provider: string, id: string): ModelCost | undefined {
-    const cost = this.#registry.find(provider, id)?.cost;
-    return hasPrice(cost) ? cost : undefined;
+  #planRates(billing: Billing): ModelCost | undefined {
+    return this.#upstream(billing) ?? this.#all().rates(billing, true);
   }
 
   #upstream(billing: Billing): ModelCost | undefined {

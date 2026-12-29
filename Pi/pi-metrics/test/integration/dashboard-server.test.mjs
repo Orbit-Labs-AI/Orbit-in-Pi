@@ -85,7 +85,7 @@ test("a dashboard in another process gets the snapshot, every change, and the an
   ]) {
     const answer = await dashboard.ask(question);
     assert.deepEqual(answer, JSON.parse(JSON.stringify(s.feed.answer(question))), question.kind);
-    assert.equal(answer === null, question.kind === "codemode");
+    assert.equal(answer === null, ["codemode", "agent"].includes(question.kind), question.kind);
   }
 });
 
@@ -126,7 +126,7 @@ test("whatever name the engine gave something, a dashboard can ask for it", asyn
   assert.ok(agentKey.length > 512);
   const { connect } = await serve(t, s.feed);
   const answer = await (await connect()).ask({ kind: "agent", agentKey });
-  assert.equal(answer?.node.agentKey, agentKey);
+  assert.deepEqual(answer, { requests: [] });
 });
 
 test("a dashboard that reads nothing does not keep its connection when Pi closes it", async (t) => {
@@ -191,4 +191,34 @@ test("a few dashboards can connect, Pi hears when the last one left, and nothing
   server.close();
   await until(() => last.closed, "Pi closed it");
   assert.deepEqual([events.abandoned, source.listeners.size, existsSync(server.folder.path)], [1, 0, false]);
+});
+
+test("a new count sends no texts, and a nested call sends only its own script", (t) => {
+  const s = openEngine(t);
+  for (let i = 0; i < 1000; i++) s.user("turn " + i);
+  const { deltas, both } = s.dashboard();
+  assert.ok(JSON.stringify(s.view.contents).length > 100000);
+  s.engine.observeContext(24000);
+  const [shown, actual] = both();
+  assert.deepEqual(shown, actual);
+  assert.equal(deltas.length, 1);
+  assert.equal(deltas[0].context.usedTokens, 24000);
+  const bytes = Buffer.byteLength(JSON.stringify(deltas[0]));
+  assert.ok(bytes < 1024, bytes + " bytes for a count");
+  const script = (toolCallId) =>
+    s.engine.toolStarted({ toolCallId, toolName: "codemode", args: { code: "await tools.read()" } });
+  script("done");
+  s.engine.toolEnded({ toolCallId: "done", result: {}, isError: false });
+  script("running");
+  script("other");
+  s.feed.getSnapshot();
+  s.engine.toolStarted({ toolName: "read", parentToolCallId: "running", toolCallId: "nested" });
+  s.feed.getSnapshot();
+  const patch = deltas.at(-1);
+  assert.equal(patch.codemode, undefined);
+  assert.deepEqual(
+    patch.codemodeLive.executions.map(({ callId }) => callId),
+    ["running"],
+  );
+  assert.equal(patch.codemodeLive.executions[0].spans[0].name, "read");
 });

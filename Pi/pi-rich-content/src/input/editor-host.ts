@@ -82,7 +82,7 @@ export interface FieldOptions {
   sourceKey(): string;
   theme(): MarkdownTheme & { mark(text: string): string };
   /** Changes with everything besides the text that makes drawings stale. */
-  epoch(): number;
+  epoch(): string | number;
   changed(): void;
   picture(source: string, width: number): Drawing;
   image(path: string, width: number): Drawing;

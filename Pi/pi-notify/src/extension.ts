@@ -14,7 +14,6 @@ export default function piNotify(pi: ExtensionAPI): void {
   const ui = new SessionUi();
   const alert = new Alert((command, args, options) => pi.exec(command, args, options), settings);
 
-  lifecycle.register(pi);
   registerCommands(pi, { settings, lifecycle, alert });
 
   pi.on("session_start", (_event, ctx) => {
@@ -23,11 +22,12 @@ export default function piNotify(pi: ExtensionAPI): void {
     for (const warning of settings.warnings) ui.notify(warning, "warning");
     if (settings.get("update.check")) void lifecycle.announceUpdate(ctx);
   });
+  pi.on("agent_start", () => alert.cancelAutomatic());
   // Not agent_end: Pi can still retry or go on with a queued message after it. Pi waits for this handler, so the alert
   // goes its own way.
   pi.on("agent_settled", ({ aborted }, ctx) => {
-    if (!settings.get("alert.enabled") || !waitsForUser(aborted, ctx)) return;
-    void alert.send("Ready for input", ctx).then(({ problem }) => {
+    if (!waitsForUser(aborted, ctx)) return;
+    void alert.ready(ctx).then(({ problem }) => {
       if (problem) ui.notify(`${IDENTITY.product}: ${problem}`, "warning");
     });
   });

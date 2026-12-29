@@ -1,3 +1,4 @@
+import { findProgram } from "../kit/programs.ts";
 import type { Exec } from "../kit/rex/client.ts";
 import type { AgyScreen, AgyView } from "./views.ts";
 
@@ -14,9 +15,12 @@ export class TmuxView implements AgyScreen {
     this.#name = `${PREFIX}${key}-${conversationId.replace(/[^\w-]/g, "").slice(0, 40)}`;
   }
 
-  /** The session ends with the last pane that shows it, also when the user closes that, or Pi has crashed. */
+  /**
+   * The session ends with the last pane that shows it, also when the user closes that, or Pi has crashed. Rex starts the
+   * command with the PATH of the system, not with Pi's.
+   */
   get attachCommand(): string[] {
-    const attach = ["tmux", "attach-session", "-r", "-t", this.#target];
+    const attach = [findProgram("tmux") ?? "tmux", "attach-session", "-r", "-t", this.#target];
     return [...attach, ";", "set-option", "destroy-unattached", "on"];
   }
 
@@ -34,8 +38,26 @@ export class TmuxView implements AgyScreen {
     return this.#run("kill-session", "-t", this.#target);
   }
 
-  async read(): Promise<string> {
-    return (await this.#tmux(["capture-pane", "-p", "-t", this.#pane]))?.stdout ?? "";
+  async read(): Promise<string | undefined> {
+    const capture = await this.#tmux(["capture-pane", "-p", "-t", this.#pane]);
+    return capture?.code === 0 ? capture.stdout : undefined;
+  }
+
+  async allowInput(): Promise<(() => Promise<void>) | undefined> {
+    const clients = async () => {
+      const result = await this.#tmux(["list-clients", "-t", this.#target, "-F", "#{client_name} #{client_readonly}"]);
+      return result?.code === 0 ? result.stdout.trim().split("\n") : [];
+    };
+    const [attached, other] = await clients();
+    // Rex may still be attaching. Never change another viewer's client.
+    if (other || !attached?.endsWith(" 1")) return undefined;
+    const client = attached.slice(0, -2);
+    // tmux also refuses send-keys on a read-only client. -r toggles both read-only and ignore-size.
+    const toggle = () => this.#run("switch-client", "-E", "-c", client, "-t", this.#target, "-r");
+    if (!(await toggle())) return undefined;
+    return async () => {
+      if ((await clients()).includes(`${client} 0`)) await toggle();
+    };
   }
 
   type(text: string): Promise<boolean> {

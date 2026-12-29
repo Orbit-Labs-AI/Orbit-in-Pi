@@ -1,5 +1,5 @@
+import type { AgentObservationV2 } from "../kit/metrics/contract.ts";
 import type { ChildConversation } from "../telemetry/types.ts";
-import type { AgentObservationV2 } from "./contract.ts";
 import { stepObservation, type ObservationTarget, type StepOrigin } from "./observations.ts";
 import { StepCursors, type StepReading } from "./step-cursors.ts";
 

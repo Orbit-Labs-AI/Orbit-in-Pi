@@ -4,38 +4,14 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { until } from "../../../../scripts/pi/testkit/wait.mjs";
-import { PageQuotes } from "../../src/replies/page-quotes.ts";
 import { documents } from "../support/documents.mjs";
 import { slides, word, workbook } from "../support/ooxml.mjs";
 import { at, cell } from "../support/pages.mjs";
+import { answer, comment, quoted } from "../support/passages.mjs";
 import { writePdf } from "../support/pdf.mjs";
 
 const katex = createRequire(import.meta.url)("katex");
 const paragraph = (text) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
-
-/** What the chat gets of the passage that is answered to when `act` is over. */
-async function quoted(f, page, act) {
-  const count = f.log.filter(([name]) => name === "quote").length;
-  await act();
-  const passage = (await f.said("quote", count + 1)).at(-1);
-  return new Promise((resolve) => {
-    const quotes = new PageQuotes({ bar: () => ({}), marked: () => {}, quote: resolve });
-    quotes.events(page.file, () => "Title").quote(passage, false);
-  });
-}
-
-/** Writes a comment about what is selected, as a user does. */
-async function comment(f, page, words = "Why?") {
-  await until(async () => (await f.replies()).open === "bar", "the bar beside the selection");
-  await page.replies.act("reply");
-  await f.type(page, words);
-}
-
-const answer = (f, page, words) =>
-  quoted(f, page, async () => {
-    await comment(f, page, words);
-    await f.key(page, "Enter");
-  });
 
 const FENCE = "`".repeat(3);
 const NOTES = String.raw`# Notes
@@ -138,19 +114,20 @@ test("a comment is about the version that was selected, whatever became of the f
   await page.refresh();
   await until(async () => (await f.replies()).open === "field", "the comment is still there");
   assert.deepEqual(await f.colored(), [], "but not at the words that stand there now");
-  const quote = await quoted(f, page, () => f.pressButton(page, "Add to the prompt"));
+  const quote = await quoted(f, page, () => f.pressButton(page, "Save"));
   assert.deepEqual([quote.text, quote.comment], ["North led by 14%.", "Is 14 correct?"]);
 });
 
 test("a formula and a row are marked where they still say the same, not where another one stands by now", async (t) => {
   const f = documents(t);
-  const source = (symbol, rate) => `Let $${symbol}$ be small.\n\n| Name | Rate |\n|---|---:|\n| Pi | ${rate} |`;
+  const source = (symbol, rate) =>
+    `Let $${symbol}$ be small.\n\n| Name | Rate |\n|---|---:|\n| Pi | ${rate} |\n\nThe rest stays.`;
   const page = await f.open("sizes.md", source("a", 42));
   const quotes = [];
   for (const select of [
     'selectAllChildren(document.querySelector(".katex"))',
     'selectAllChildren(document.querySelector("tbody tr"))',
-    'setBaseAndExtent(...["be", "small"].flatMap((word) => [document.querySelector("p").lastChild, word.length]))',
+    'setBaseAndExtent(...[1, 7].flatMap((end) => [document.querySelector("article").querySelectorAll("p")[1].firstChild, end]))',
   ]) {
     await f.evaluate(`getSelection().${select}`);
     const act = async () => {
@@ -161,14 +138,14 @@ test("a formula and a row are marked where they still say the same, not where an
   }
   assert.deepEqual(
     quotes.map(({ text }) => text),
-    ["$a$", "Pi\t42", "e s"],
+    ["$a$", "Pi\t42", "he res"],
   );
   f.waiting.marks = quotes.map(({ source: { anchor }, text }, index) => ({ id: index + 1, text, anchor }));
   await page.replies.refresh();
   assert.equal((await f.colored()).length, 3);
   writeFileSync(page.file, source("b", 43));
   await page.refresh();
-  await until(async () => (await f.colored()).join() === "e s", "only the words are the same");
+  await until(async () => (await f.colored()).join() === "he res", "only these words are the same");
 });
 
 test("a passage of many pages keeps its two ends, and says that its middle is missing", async (t) => {
@@ -235,7 +212,7 @@ test("code, trees, patches, notebooks and tables say where a passage stands in t
         ["rst", "sec", "rst = 1;\n  let sec", "lines 1–2"],
       ],
     ],
-    ["values.json", '{"items":[{"name":"Pi","rate":42}]}', [["rate", "42", "rate: 42", "$.items.0.rate"]]],
+    ["values.json", '{"items":[{"name":"Pi","rate":42}]}', [["rate", "42", "rate: 42", "$.items[0].rate"]]],
     [
       "fix.patch",
       patch,
@@ -325,6 +302,12 @@ test("the source of a Markdown file is quoted as it stands there, with its lines
   const page = await f.open("notes.md", NOTES);
   await f.dragText(page, "First", "point");
   assert.equal((await answer(f, page)).source.place, undefined);
+  await f.evaluate(`addEventListener("pi:moved", () => {
+    if (documentView().layer === "source") {
+      const line = document.querySelector(".layer .row-list .value");
+      if (line) window.firstWidth ??= line.getBoundingClientRect().width;
+    }
+  })`);
   await page.controls.input({
     kind: "key",
     event: "down",
@@ -344,6 +327,12 @@ test("the source of a Markdown file is quoted as it stands there, with its lines
   await f.drag(page, [from[0], from[1]], [from[2], from[1]]);
   const quote = await answer(f, page);
   assert.equal(quote.source.place, "line 17");
+  assert.ok(
+    await f.evaluate(
+      'window.firstWidth === document.querySelector(".layer .row-list .value").getBoundingClientRect().width',
+    ),
+    "the source is already wrapped to its final width when it becomes active",
+  );
   assert.ok(NOTES.split("\n")[16].includes(quote.text), quote.text);
   assert.match(quote.text, /\[point\]\(https/, "neither translated nor completed");
 });
@@ -423,10 +412,10 @@ test("a click chooses a cell of a table; neither that nor a drag elsewhere says 
     return !page.replies.open;
   };
   await f.click(page, '.row-list > [data-index="1"] > :last-child');
-  assert.equal(await f.evaluate("documentView().selection()"), "3.1");
+  assert.equal(await f.evaluate("documentView().chosen()?.text"), "3.1");
   assert.ok(await quiet());
   await f.drag(page, [200, 460], [300, 500]);
-  assert.equal(await f.evaluate("documentView().selection()"), "3.1");
+  assert.equal(await f.evaluate("documentView().chosen()?.text"), "3.1");
   assert.ok(await quiet());
 });
 
@@ -496,7 +485,7 @@ test("a label leads back to the cells it quotes, on their sheet and however the 
   await f.click(table, '.head [data-col="1"]');
   await f.evaluate("documentView().goTo(280)");
   await table.replies.reveal({ text: quote.text, anchor: quote.source.anchor });
-  const chosen = () => f.evaluate("documentView().selection()");
+  const chosen = () => f.evaluate("documentView().chosen()?.text");
   await until(async () => (await chosen()) === "Name 3\t21", "the row in its new place");
   await f.click(table, 'input[placeholder="Filter rows"]');
   await f.type(table, "Name 200");
@@ -518,7 +507,7 @@ test("a label leads back to the cells it quotes, on their sheet and however the 
     anchor: JSON.stringify({ sheet: 0, top: 200, left: 1, bottom: 201, right: 2 }),
   });
   await until(
-    async () => (await f.evaluate("documentView().selection()")) === "A200 text\tB200 text\nA201 text\tB201 text",
+    async () => (await f.evaluate("documentView().chosen()?.text")) === "A200 text\tB200 text\nA201 text\tB201 text",
     "the cells are chosen",
   );
   const [box] = await f.evaluate("documentView().rects({ sheet: 0, top: 200, left: 1, bottom: 201, right: 2 })");
@@ -607,8 +596,10 @@ test("sorting and filtering a CSV never add rows to a reply", async (t) => {
   await f.click(p, 'input[placeholder="Filter rows"]');
   await f.type(p, "Alpha");
   await f.waitFor(".tools span", "e.textContent==='1 row'");
+  assert.equal(await p.controls.selection(), "", "a caret in the filter copies no old cells");
   await p.replies.reveal({ text: q.text, anchor: q.source.anchor });
   assert.equal(await p.controls.selection(), copy);
+  assert.ok(await f.evaluate("document.activeElement === documentView().root"), "the grid has the keyboard again");
   assert.equal(q.text, copy);
 });
 

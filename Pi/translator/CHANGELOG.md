@@ -2,6 +2,42 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+### Prompts on their way
+
+- **Prompts stay visible and in order while they are translated.** Each waits in a row above the editor and reaches Pi in the order you typed it, and later ones steer the run as soon as it starts. Before, a fast translation could overtake a slow one, and what you typed in the meantime stayed out of sight until the first answer had ended. Commands such as `/translator` run at once.
+- **A prompt that is not sent comes back to the editor,** whether its translation failed or you pressed `Esc`, reloaded, or switched, forked or cloned the session. `/new` and `/reload` used to drop it. You get one notice instead of up to three. Interrupting a run also returns the prompts that wait behind a translation.
+- **Pi no longer refuses a prompt with “Agent is already processing”** when a run starts before the translation is back, for example because a background task has ended. The prompt steers that run.
+- After a resume, `↑` brings back the right original even where two prompts had the same English. Prompts that return from the queue no longer change words in a draft you have begun.
+
+### What is translated
+
+- **With Pi Rich Content, only your words and comments are translated.** Quotations, paths and attachment notes reach the main model unchanged, whichever plugin was installed first. Before, a Chinese prompt with `[PDF #1]` or a reply could arrive with a path that does not exist or a quotation turned into English.
+- **Pasted code and logs stay as they are,** in Pi and in Claude Code. Lines without Chinese prose no longer go to the translation model: a question with 200 pasted lines sends 28 characters instead of 7,703. Translations cached by earlier versions are not reused.
+- **The path of an existing file or folder stays whole,** also with Chinese and spaces, such as a screenshot `截屏2026-12-28 下午3.04.22.png` that you drag into Pi.
+- **Arguments of skills and prompt templates are translated,** while the command and its definition stay as they are. An argument that becomes several English words still fills one slot such as `$1`.
+- A `subagent` tool of another extension is left alone. Translator used to block some of its calls and to rewrite the task and the report of others.
+
+### Cost, retries and scripts
+
+- **Translations are part of Pi's own totals.** Pi's footer, `/session` and Pi Metrics count each request once, and `/translator usage` breaks them down by direction. This needs Pi 1.8.0 or later. Receipts that earlier versions wrote into a session are no longer read.
+- **A busy provider no longer stops your prompt.** Translator waits and tries again by Pi's `retry` settings and shows the attempt and the delay. It used to ask twice within milliseconds and give up. What waiting cannot mend, such as a used-up quota, still ends at once.
+- `pi -p` and `pi --mode json` end with exit code 1 when a prompt was not sent because its translation failed. Pi still prints the last answer of a session you continue, so let a script check the code.
+
+### Controls
+
+- **New shortcuts on macOS:** `⌃⇧N` for Input, `⌃⇧L` for Instruction, `⌃⇧Y` for Output and `⌃⇧K` to cancel. The old ones needed a terminal that sends Option as Alt. Under `keys` in the configuration file you can change or disable each.
+- **The panel and the model list fit small screens.** A row that is cut off opens in full before you choose it, with the provider and the thinking level the model will really use. The three switches share one line at any width.
+- After `/reload`, the new version handles history, `/tree` and `/fork`. The first one could keep them until Pi restarted.
+- Cards and previews show marks that reverse the direction of text instead of obeying them.
+- With Output off, Translator no longer scans each finished answer, which took 18 ms for 36 KB.
+
+### Shared by the Orbit plugins
+
+- **Updates.** The first new session after an update shows what changed since your last version, once, also if you come from 0.7.5 or used `pi install` with a version. If you pin several plugins to the same new version, their shared notes appear once.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+
 ## 0.1.1 — 2026-12-24
 
 ### Fixed
@@ -10,14 +46,14 @@ English | [简体中文](./CHANGELOG.zh-CN.md)
 
 ### Upgrading from 0.7.5 or earlier
 
-Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/translator@0.1.1` once, then `/reload`. For Claude Code, see [Install](./README.md#install).
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/translator@latest` once, then `/reload`. For Claude Code, see [Install](./README.md#install).
 
 ## 0.1.0 — 2026-12-24
 
 ### Changed
 
 - Translator is included in Orbit in Pi and remains available on its own as `@orbit-labs-ai/translator`. The source is now in `Pi/translator`. If you installed from a clone, move your config and records with it and update the link.
-- Orbit in Pi plugins share a version number starting at 0.1.0. If you have a higher version such as 0.7.5, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/translator@0.1.0` once to reinstall. Your settings, history and Claude Code registration still work. See [Install](./README.md#install).
+- Orbit in Pi plugins share a version number starting at 0.1.0. If you have a higher version such as 0.7.5, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/translator@latest` once to reinstall. Your settings, history and Claude Code registration still work. See [Install](./README.md#install).
 - The package and Claude Code plugin now link to `Orbit-Labs-AI/Orbit-in-Pi` for source, documentation and issues.
 - The Pi package listing and both guides now show an example Pi session with synthetic prompts and responses, including the Chinese original, English prompt and translated answer.
 

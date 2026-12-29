@@ -82,7 +82,7 @@ test("what an exited Pi left goes two weeks after the end of its last task, and 
   const left = Object.entries(planted).filter(([, folder]) => existsSync(folder));
   assert.deepEqual(
     left.map(([name]) => name),
-    ["recent", "unfinished", "alive", "elsewhere", "mixed"],
+    ["recent", "unfinished", "alive", "mixed"],
   );
 });
 

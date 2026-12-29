@@ -2,6 +2,39 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.11 — 2026-12-29
+
+### Opening tasks
+
+- **Open a task from the row below the input field.** Your tasks stand there, also those started before `/new` or on another branch. A click or tap opens and closes the Rex pane of a running task or shows its output in Pi. Without a mouse, press `↓` in an empty input field; `⌃⇧T` (`Ctrl+Alt+B` outside macOS, setting `keys.tasks`) opens and closes the newest task.
+- **Read the output in `/bg`, also on a phone.** `Enter` or a tap on a task opens its output, with the whole panel to scroll in by keys, wheel or touch. `i` shows its ID, command, folder and paths. These used to come first, so a small terminal had no room left for the output.
+- **Small windows stay whole.** Below 64 columns or 20 rows, a new task no longer splits the window: it stays in the row, one tap from its output. A ninth task beside eight open panes does the same and no longer brings a warning.
+- The message about finished tasks says how long each one took, and the exit code of one that failed, instead of its ID. `Ctrl+O` shows the ID.
+- `/bg clear` keeps the question and both choices in reach, even on a short screen.
+
+### Running commands
+
+- **A task runs its command as Pi's `bash` tool does,** with the same shell, command prefix and environment variables. Before, a login shell could put the system's Python in front of your virtual environment, and zsh refused addresses such as `http://localhost:3000/?a=1`.
+- **You hear how a task ended even if Pi was closed.** When you resume a branch after Pi quit or crashed, the model learns how its tasks ended, without a request of its own. It used to take them for running.
+- `git log` and other commands that page their output end by themselves instead of waiting for a key.
+- A log that has reached its 50 MiB also keeps the last 64 KiB, so the error at the end is there.
+- Cleaning a project, for example with `git clean -fdx`, no longer cuts running tasks off from Pi: their records come back.
+- Stopping several tasks at once no longer reports errors for tasks that did end, and a deleted tmux socket no longer makes a running task look interrupted. One call to tmux checks all tasks of a server.
+- `/bg status` says when the model cannot find the tools because neither `codemode` nor `tool_search` is active.
+- Records of ended tasks are cleaned up on time even if the computer's name has changed.
+- With the standalone Pi program, tasks run in Node.js as they should, instead of starting Pi again.
+
+### Shared by the Orbit plugins
+
+- **Settings at every window size.** `/bg settings` and `/bg help` fit any window from 32 columns by 10 rows up, by keys, mouse or touch. Enter or a tap switches a setting or lists its choices, `→` explains it and shows its full value, and a value you have to type comes into the input field with its command. A choice that is cut off opens in full before you can take it.
+- **Updates.** Before you agree, the update command shows highlights for each plugin and offers **All notes** (`v`) for a long release. The first new session after an update shows what changed since your last version, once, whether you used `/bg update`, `pi update` or `pi install` with a version. `/bg update` also updates a second copy, such as one for a project, leaves a newer one alone, and says what it did after Pi has reloaded. In Orbit in Pi, `update.check` now looks for a newer bundle; it did nothing there before. If you pin several plugins to the same new version, their shared notes appear once.
+- **Uninstalling.** If Pi Background Task is installed on its own and in Orbit in Pi, `/bg uninstall` removes only the copy in use and leaves settings and data to the other. A copy loaded from a folder or with `pi -e` no longer removes the npm installation of the same name. On a short screen you can read the question to its end, as that of an update, before Enter agrees.
+- **After a Rex restart.** A pane from `/bg panes open` reconnects to a surviving task without rerunning the command. If the task ended, Pi closes only its unused shell. A page above or below gets twice the task’s height by default.
+- **Rex panes.** A pane opens about 60 ms sooner, and beside Pi even if you moved an earlier one to another tab. Closing panes while Rex quits no longer starts a second Rex server that takes over your sessions.
+- **Faster start.** The npm package now contains compiled JavaScript, so Pi starts and reloads faster, above all the first time after an installation.
+- `Esc` ends a call of a task tool within about a second, even if `tmux` hangs. A cancelled call still waiting for the project to open no longer runs when it finally opens.
+- **Quitting Pi.** Pi waits up to two seconds for all Orbit plugins to stop, even if `tmux` no longer answers. A task that needs longer to stop still ends, a few seconds after Pi. Before, Pi could stand there for 20 seconds and more.
+
 ## 0.1.1 — 2026-12-24
 
 ### Fixed
@@ -10,13 +43,13 @@ English | [简体中文](./CHANGELOG.zh-CN.md)
 
 ### Upgrading from 0.1.10 or earlier
 
-Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@0.1.1` once, then `/reload`.
+Pi does not offer a lower version number as an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@latest` once, then `/reload`.
 
 ## 0.1.0 — 2026-12-24
 
 ### Changed
 
-- Orbit in Pi plugins share a version number starting at 0.1.0. If your installed version is higher, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@0.1.0` once to reinstall.
+- Orbit in Pi plugins share a version number starting at 0.1.0. If your installed version is higher, Pi won't offer an update. Run `pi install npm:@orbit-labs-ai/pi-background-task@latest` once to reinstall.
 - **`/bg` answers like the commands of the other Orbit plugins.** A mistyped subcommand, setting or value gets a hint with the right usage instead of an extension error. `/bg help`, `settings`, `set`, `reset`, `update` and `uninstall` use the same words everywhere, and `/bg status` marks a stored setting as `(file)`.
 - `config.json` holds only what differs from the defaults. `/bg reset all` leaves entries alone that it does not know, such as those of a newer release.
 

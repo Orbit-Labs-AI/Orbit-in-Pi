@@ -35,6 +35,7 @@ test("PDF: turn pages, zoom, search and follow a link without opening the docume
 test("PDF: a wrong password leaves the question open and the right one shows the page", async (t) => {
   const f = documents(t);
   const page = await f.browser.page(f.write("locked.pdf", lockedPdf));
+  await page.resize(320, 160);
   await page.refresh();
   await until(() => page.caret, "the password field to receive focus");
   assert.equal(
@@ -47,12 +48,36 @@ test("PDF: a wrong password leaves the question open and the right one shows the
     [/does not open it/, "book"],
   ]) {
     await until(async () => question.test(await f.text(page)), String(question));
+    assert.ok(
+      await f.evaluate(`[...document.querySelectorAll(".card h1, .card input, .card button")].every((e) => {
+      const { left, top, right, bottom } = e.getBoundingClientRect();
+      const x = (left + right) / 2;
+      return e.contains(document.elementFromPoint(x, top + 1)) && e.contains(document.elementFromPoint(x, bottom - 1));
+    })`),
+      "the whole question and its controls fit",
+    );
     await page.controls.input({ kind: "text", text: answer });
     await page.controls.input(pageInput(tui, "\r"));
   }
   await until(async () => /First chapter/.test(await f.text(page)), "first page after unlocking");
   assert.deepEqual(page.problems, []);
 });
+
+test("PDF: the name of a damaged file and the end of its explanation can both be read in ten rows", async (t) => {
+  const f = documents(t);
+  const page = await f.open("inventory-of-the-northern-warehouse-".repeat(4) + "final.pdf", "%PDF-1.6 truncated");
+  await page.resize(320, 160);
+  const visible = await f.evaluate(`(() => {
+    const box = document.querySelector(".card");
+    const top = box.querySelector("h1").getBoundingClientRect().top;
+    const start = box.contains(document.elementFromPoint(innerWidth / 2, top + 1));
+    box.scrollTop = box.scrollHeight;
+    const bottom = box.querySelector("p").getBoundingClientRect().bottom;
+    return [start, box.contains(document.elementFromPoint(innerWidth / 2, bottom - 1))];
+  })()`);
+  assert.deepEqual(visible, [true, true]);
+});
+
 test("PDF: a scan larger than 64 MB opens in parts, including its final page", async (t) => {
   const f = documents(t);
   writePdf(join(f.directory, "scan.pdf"), 65 * 1024 * 1024);

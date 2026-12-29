@@ -4,14 +4,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { createEventBus } from "@earendil-works/pi-coding-agent";
 import { tempDir } from "../../../../scripts/pi/testkit/files.mjs";
-import { ChildConversations, childModeFor } from "../../src/metrics/children.ts";
 import {
-  PI_METRICS_AGENT_EVENT as V1,
-  PI_METRICS_AGENT_EVENT_V2 as V2,
-  PI_METRICS_CAPABILITIES,
-  PI_METRICS_CAPABILITIES_REQUEST,
-  PI_METRICS_QUOTA_EVENT,
-} from "../../src/metrics/contract.ts";
+  AGENT_EVENT as V1,
+  AGENT_EVENT_V2 as V2,
+  CAPABILITIES,
+  CAPABILITIES_REQUEST,
+  QUOTA_EVENT,
+} from "../../src/kit/metrics/contract.ts";
+import { readObservation } from "../../src/kit/metrics/observation.ts";
+import { ChildConversations, childModeFor } from "../../src/metrics/children.ts";
 import { PendingUsageStore } from "../../src/metrics/pending-usage.ts";
 import { PiMetrics } from "../../src/metrics/pi-metrics.ts";
 import { UsageReports } from "../../src/metrics/usage-reports.ts";
@@ -19,7 +20,7 @@ import { TelemetryReader } from "../../src/telemetry/reader.ts";
 import { AgyData, answer, prompt, RUNNING, subagent } from "../support/agy-data.mjs";
 
 const announce = (bus, observations, contract = "orbit.pi-metrics.capabilities.v1") =>
-  bus.emit(PI_METRICS_CAPABILITIES, { contract, observations });
+  bus.emit(CAPABILITIES, { contract, observations });
 
 /** The bus of Pi, and everything sent over it. */
 function wiretap(...channels) {
@@ -38,43 +39,51 @@ function agyData(t, conversations = {}) {
   return { data, reader };
 }
 
-const OBSERVATION = { version: 2, requestId: "conv:1", sessionId: "s", anchorId: "a", mode: "background", costUsd: 1 };
+function recorded(t, ...ids) {
+  const { usage, observed } = reports(t, { on: () => ({ id: "pi-1", leaf: "leaf" }) });
+  usage.outOfTurn("pi-1", "conv", steps(t, ids.length), "antigravity-1");
+  return observed.map((report, index) => ({ ...report, requestId: ids[index] }));
+}
 
-test("Pi Metrics gets observations in the newest form it takes, which it says itself", async () => {
-  const { bus, heard } = wiretap(V1, V2, PI_METRICS_CAPABILITIES_REQUEST);
+test("Pi Metrics gets observations in the newest form it takes, which it says itself", (t) => {
+  const [report] = recorded(t, "conv:1");
+  const { bus, heard } = wiretap(V1, V2, CAPABILITIES_REQUEST);
   const metrics = new PiMetrics(bus);
-  assert.deepEqual(heard, [[PI_METRICS_CAPABILITIES_REQUEST, { requester: "@orbit-labs-ai/pi-antigravity" }]]);
-  metrics.observe(OBSERVATION);
+  assert.deepEqual(heard, [[CAPABILITIES_REQUEST, { requester: "@orbit-labs-ai/pi-antigravity" }]]);
+  metrics.observe(report);
   announce(bus, [V2], "orbit.pi-metrics.capabilities.v9");
   announce(bus, undefined);
-  metrics.observe(OBSERVATION);
-  announce(bus, [V1, V2]);
-  metrics.observe(OBSERVATION);
+  metrics.observe(report);
+  const channels = [V1, V2];
+  announce(bus, channels);
+  channels.pop();
+  metrics.observe(report);
   assert.deepEqual(
     heard.slice(1).map(([channel]) => channel),
     [V1, V1, V2],
   );
   const first = heard[1][1];
-  assert.equal(Object.keys(first).length, 18, "a release that takes the first form refuses any other field");
+  assert.deepEqual(readObservation(first), first, "the first channel gets a complete report");
   assert.deepEqual([first.version, first.requestId, "mode" in first], [1, "conv:1", false]);
-  assert.equal(heard.at(-1)[1], OBSERVATION);
+  assert.equal(heard.at(-1)[1], report);
 });
 
-test("an answer that comes while Pi Metrics is asked counts from the first observation on", () => {
+test("an answer that comes while Pi Metrics is asked counts from the first observation on", (t) => {
+  const [report] = recorded(t, "conv:1");
   const { bus, heard } = wiretap(V2);
-  bus.on(PI_METRICS_CAPABILITIES_REQUEST, () => announce(bus, [V2]));
-  new PiMetrics(bus).observe(OBSERVATION);
+  bus.on(CAPABILITIES_REQUEST, () => announce(bus, [V2]));
+  new PiMetrics(bus).observe(report);
   assert.equal(heard.length, 1);
 });
 
 test("the quota of an account goes only to a Pi Metrics that takes it", () => {
-  const { bus, heard } = wiretap(PI_METRICS_QUOTA_EVENT);
+  const { bus, heard } = wiretap(QUOTA_EVENT);
   const metrics = new PiMetrics(bus);
   metrics.reportQuota({ version: 1 });
   assert.equal(heard.length, 0);
-  announce(bus, [V2, PI_METRICS_QUOTA_EVENT]);
+  announce(bus, [V2, QUOTA_EVENT]);
   metrics.reportQuota({ version: 1 });
-  assert.deepEqual(heard, [[PI_METRICS_QUOTA_EVENT, { version: 1 }]]);
+  assert.deepEqual(heard, [[QUOTA_EVENT, { version: 1 }]]);
 });
 
 // The shape of a live /teamwork run: main -> coordinator -> orchestrator -> two members.
@@ -153,7 +162,7 @@ function reports(t, { on, reader, dir = tempDir(t), ...options }) {
 
 const context = (...saved) => ({
   sessionManager: {
-    getEntries: () => saved.map((requestId) => ({ type: "custom", customType: V2, data: { requestId } })),
+    getEntries: () => saved.map((data) => ({ type: "custom", customType: V2, data })),
   },
 });
 const steps = (t, count) =>
@@ -180,10 +189,28 @@ test("usage that waits survives a restart and is sent once, without what Pi Metr
   before.usage.outOfTurn("pi-1", "agy-1", steps(t, 3), "antigravity-1");
   before.usage.dispose();
   const after = reports(t, { on: () => ({ id: "pi-1", leaf: "leaf-9" }), dir: before.dir });
-  after.usage.flush("pi-1", context("agy-1:0"));
+  const [saved] = recorded(t, "agy-1:0");
+  after.usage.flush("pi-1", context(saved, { requestId: "agy-1:1" }));
   after.usage.flush("pi-1", context());
   assert.deepEqual(after.ids(), ["agy-1:1", "agy-1:2"]);
   assert.deepEqual(readdirSync(before.dir), [], "nothing stays on disk once it was sent");
+});
+
+test("a broken record or one for another session cannot replace valid usage on restart", (t) => {
+  const before = reports(t, { on: () => undefined });
+  before.usage.outOfTurn("pi-1", "agy-1", steps(t, 2), "antigravity-1");
+  before.usage.dispose();
+  const file = join(before.dir, readdirSync(before.dir)[0]);
+  const lines = readFileSync(file, "utf8");
+  const [first, second] = lines.trim().split("\n").map(JSON.parse);
+  const invalid = [{ ...first, outputTokens: -1 }, { ...second, sessionId: "pi-2" }, { requestId: "extra" }];
+  writeFileSync(file, lines + invalid.map((event) => JSON.stringify(event) + "\n").join(""));
+  const after = reports(t, { on: () => ({ id: "pi-1", leaf: "end" }), dir: before.dir });
+  after.usage.flush("pi-1", context());
+  assert.deepEqual(
+    after.observed,
+    [first, second].map((event) => ({ ...event, anchorId: "end" })),
+  );
 });
 
 test("what waits is bounded, keeps the newest steps, and is dropped after two weeks", (t) => {
@@ -208,19 +235,20 @@ test("what waits is bounded, keeps the newest steps, and is dropped after two we
 test("two Pi windows that keep usage for one session lose none of it", (t) => {
   const dir = tempDir(t);
   const [writer, reader] = [new PendingUsageStore(100, dir), new PendingUsageStore(100, dir)];
-  const usage = (requestId) => ({ requestId });
-  writer.append("pi-1", [usage("r1"), usage("r2")]);
-  assert.deepEqual(reader.take("pi-1"), [usage("r1"), usage("r2")]);
+  const [first, second, third] = recorded(t, "r1", "r2", "r3");
+  writer.append("pi-1", [first, second]);
+  assert.deepEqual(reader.take("pi-1"), [first, second]);
   assert.deepEqual(reader.take("pi-1"), []);
-  writer.append("pi-1", [usage("r3")]);
-  assert.deepEqual(reader.take("pi-1"), [usage("r3")]);
+  writer.append("pi-1", [third]);
+  assert.deepEqual(reader.take("pi-1"), [third]);
   assert.deepEqual(readdirSync(dir), []);
 });
 
 test("usage that cannot be read when it is taken, or that a Pi took and then crashed, is taken the next time", (t) => {
   const dir = tempDir(t);
   const pending = new PendingUsageStore(100, dir);
-  pending.append("pi-1", [{ requestId: "r1" }]);
+  const [first, second] = recorded(t, "r1", "r2");
+  pending.append("pi-1", [first]);
   const [name] = readdirSync(dir);
   chmodSync(join(dir, name), 0);
   assert.deepEqual(pending.take("pi-1"), []);
@@ -228,7 +256,7 @@ test("usage that cannot be read when it is taken, or that a Pi took and then cra
   chmodSync(join(dir, taken), 0o600);
   renameSync(join(dir, taken), join(dir, `${name}.2147483646.0a.taking`));
   writeFileSync(join(dir, `${name}.${process.ppid}.0b.taking`), "", { mode: 0o600 });
-  pending.append("pi-1", [{ requestId: "r2" }]);
+  pending.append("pi-1", [second]);
   assert.deepEqual(
     pending
       .take("pi-1")

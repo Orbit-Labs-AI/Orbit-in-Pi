@@ -5,6 +5,7 @@ import { McpBridge } from "../bridge/bridge.ts";
 import { PermissionGate } from "../dialogs/permissions.ts";
 import { AGY_ENTRY_TYPE } from "../entries.ts";
 import type { PiHost } from "../host.ts";
+import { errorMessage } from "../kit/text.ts";
 import { PiMetrics } from "../metrics/pi-metrics.ts";
 import { QuotaTracker } from "../metrics/quota.ts";
 import { UsageReports } from "../metrics/usage-reports.ts";
@@ -89,23 +90,33 @@ export class Runtime implements SessionParts {
       report: (observation) => this.#metrics.reportQuota(observation),
       catalog: () => catalog.entries,
     });
-    this.widget = new ActivityWidget(host.session);
-    this.display = new TurnDisplay(this.widget, (event) =>
-      host.session.read(() => host.pi.appendEntry(AGY_ENTRY_TYPE, event)),
+    this.widget = new ActivityWidget(host.session, (about) => {
+      this.swarms.open(about).catch((error: unknown) => host.session.notify(errorMessage(error), "error"));
+    });
+    this.display = new TurnDisplay(
+      this.widget,
+      (event) => host.session.read(() => host.pi.appendEntry(AGY_ENTRY_TYPE, event)),
+      {
+        team: (conversation) => this.swarms.team(conversation),
+        speaker: (conversation) => this.swarms.speaker(conversation),
+      },
     );
     this.questions = new PendingQuestions(host);
-    this.commands = new AgyCommands(this);
-    this.panes = new AgyPanes(this);
+    this.panes = new AgyPanes({ cli, accounts, notify: (message) => host.session.notify(message) });
     const listener = new ConversationEvents({
       host,
       store: this.store,
       gate: new PermissionGate(host.session, settings),
-      commands: this.commands,
+      workerName: (conversation, agentId) =>
+        this.swarms.team(conversation)?.members.find(({ conversationId }) => conversationId === agentId)?.name,
       conversations: { holding: (id) => this.conversations.holding(id) },
       background: { push: (conversation, event) => this.background.push(conversation, event) },
+      telemetry: this.telemetry,
+      widget: this.widget,
     });
     this.pool = new AcpPool({ settings, accounts, cli, bridge: this.bridge, listener });
     this.conversations = new Conversations(this.store, this.pool);
+    this.commands = new AgyCommands(this);
     this.swarms = new Swarms(this);
     this.turns = new AntigravityProvider({
       settings,
@@ -118,10 +129,13 @@ export class Runtime implements SessionParts {
       active: host.session,
       modelOnlyTools: () => modelOnlyTools(host),
       listener: {
-        show: (piSessionId, event) => this.display.show(piSessionId, event),
+        show: (piSessionId, event, conversation) => this.display.show(piSessionId, event, conversation),
+        replied: (conversation) => this.swarms.replied(conversation),
         silence: (silence) => this.widget.showSilence(silence),
         swarm: (piSessionId, conversation) => this.swarms.started(piSessionId, conversation),
-        asked: (piSessionId, questions) => this.questions.add(piSessionId, questions),
+        subagent: (piSessionId, conversation) => this.swarms.subagentStarted(piSessionId, conversation),
+        swarmWorks: (coordinator) => this.swarms.isWorking(coordinator),
+        asked: (piSessionId, questions, model) => this.questions.add(piSessionId, questions, model),
       },
     });
     this.background = new BackgroundReplies(this);

@@ -1,13 +1,16 @@
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { accountSessionKey, parseAccountSessionKey } from "../accounts/account.ts";
 import type { Accounts } from "../accounts/accounts.ts";
 import type { AgyCli } from "../agy/cli.ts";
 import { agyAppDataDir } from "../agy/files.ts";
+import { shellQuote } from "../kit/programs.ts";
 import { RexClient, type Exec } from "../kit/rex/client.ts";
+import type { SavedPanes } from "../kit/rex/saved.ts";
 import { SideStrip } from "../kit/rex/strip.ts";
 import { errorMessage } from "../kit/text.ts";
-import { exec, shellQuote } from "../system/processes.ts";
+import { exec } from "../system/processes.ts";
 import { isForTerminal, pagerCommand } from "./files.ts";
 import { openOutside } from "./outside.ts";
 import { rexScreen } from "./rex-screen.ts";
@@ -36,6 +39,7 @@ interface PaneOptions {
   readonly accounts: Pick<Accounts, "active">;
   readonly exec?: Exec;
   readonly timing?: ScreenTiming;
+  readonly notify?: (message: string) => void;
 }
 
 interface PaneRequest {
@@ -45,6 +49,8 @@ interface PaneRequest {
   readonly shows: string;
   readonly cwd: string;
   readonly focus: boolean;
+  readonly old?: string | undefined;
+  readonly board?: string | undefined;
   run(open: (command: readonly string[]) => Promise<string>): Promise<string>;
 }
 
@@ -56,6 +62,8 @@ export class AgyPanes {
   readonly #exec: Exec;
   readonly #open = new Map<PaneKey, { readonly block: string; readonly shows: string }>();
   readonly #pages = new Pages();
+  #saved: SavedPanes | undefined;
+  #restoring: Promise<void> | undefined;
   /** What is opening. A close calls it off, for it would come up after that. */
   readonly #openings = new Set<{ readonly key: PaneKey | PageKey; readonly off: AbortController }>();
 
@@ -78,17 +86,58 @@ export class AgyPanes {
     return this.#open.get(key)?.shows === conversationId;
   }
 
+  restore(ctx: PaneContext, saved: SavedPanes | undefined): Promise<void> {
+    this.#saved = saved;
+    if (!saved?.pending) return Promise.resolve();
+    const view = VIEWS.board;
+    const restoring = this.#opening(view.key, async (signal) => {
+      const rex = RexClient.fromEnvironment(this.#exec);
+      if (!rex) return;
+      const old = (await saved.leftovers(rex)).find(({ key }) => key === view.key);
+      if (!old || signal.aborted) return;
+      const { piSessionId: id, accountId } = parseAccountSessionKey(old.target ?? "");
+      const account = this.#options.accounts.active(accountId);
+      if (!/^[\w-]+$/.test(id) || account?.id !== accountId) return saved.discard(rex, old.block);
+      try {
+        await this.#view(rex, view, { id, accountId }, ctx.cwd, false, signal, old.block);
+      } catch (error) {
+        await saved.discard(rex, old.block);
+        throw error;
+      }
+    });
+    // A command waits for the end of this, and then opens the board itself if it did not return.
+    const over = restoring.catch(() => undefined);
+    this.#restoring = over;
+    return restoring.finally(() => {
+      if (this.#restoring === over) this.#restoring = undefined;
+    });
+  }
+
   /** One of AGY's views of a conversation. False outside of Rex. */
   view(view: AgyView, conversation: PaneConversation, ctx: PaneContext, focus = true): Promise<boolean> {
-    const { key, label } = view;
-    const { cwd } = ctx;
-    return this.#opening(key, async (signal) => {
+    return this.#opening(view.key, async (signal) => {
+      if (view.key === VIEWS.board.key) await this.#restoring;
       const rex = await this.#rex(ctx);
       if (!rex) return false;
-      const run: PaneRequest["run"] = (open) => this.#runView(rex, view, conversation, cwd, open);
-      await this.#show(rex, { key, label, shows: conversation.id, cwd, focus, run }, signal);
+      await this.#view(rex, view, conversation, ctx.cwd, focus, signal);
       return true;
     });
+  }
+
+  async #view(
+    rex: RexClient,
+    view: AgyView,
+    conversation: PaneConversation,
+    cwd: string,
+    focus: boolean,
+    signal: AbortSignal,
+    old?: string,
+  ): Promise<void> {
+    const { key, label } = view;
+    const account = key === VIEWS.board.key && this.#options.accounts.active(conversation.accountId);
+    const board = account ? accountSessionKey(conversation.id, account.id) : undefined;
+    const run: PaneRequest["run"] = (open) => this.#runView(rex, view, conversation, cwd, open);
+    await this.#show(rex, { key, label, shows: conversation.id, cwd, focus, run, board, old }, signal);
   }
 
   /** What changed in the folder: in AGY's own view of a conversation, else as git shows it. */
@@ -185,7 +234,11 @@ export class AgyPanes {
     return rex && (await rex.current()) ? rex : undefined;
   }
 
-  async #show(rex: RexClient, { key, label, shows, cwd, focus, run }: PaneRequest, signal: AbortSignal): Promise<void> {
+  async #show(
+    rex: RexClient,
+    { key, label, shows, cwd, focus, run, board, old }: PaneRequest,
+    signal: AbortSignal,
+  ): Promise<void> {
     const strip = new SideStrip(rex);
     await strip.exclusively(async () => {
       if (signal.aborted) return;
@@ -198,7 +251,13 @@ export class AgyPanes {
       if (isOpen && !(await strip.close(known.block)) && rex.owns(known.block))
         throw new Error(`Rex could not close the pane "${label}" that is open. Close it, then try again.`);
       this.#open.delete(key);
-      const block = await run((command) => strip.open({ label, command, cwd, focus }));
+      const mark = board ? this.#saved?.mark({ key, target: board }) : undefined;
+      const block = await run((command) => {
+        // Where the tmux server of this Pi is, when the user has chosen a place for it.
+        const env = { TMUX_TMPDIR: process.env.TMUX_TMPDIR ?? null };
+        const program = { label, command, cwd, focus, mark, env };
+        return old ? strip.replace(old, program) : strip.open(program);
+      });
       this.#open.set(key, { block, shows });
     });
   }
@@ -211,19 +270,20 @@ export class AgyPanes {
     cwd: string,
     open: (command: readonly string[]) => Promise<string>,
   ): Promise<string> {
-    const { timing } = this.#options;
+    const { timing, notify } = this.#options;
     const agy = this.#agy(conversation);
     const tmux = new TmuxView(this.#exec, view, conversation.id);
     if (view.isReadOnly && (await tmux.exists())) return open(tmux.attachCommand);
     if (view.isReadOnly && (await tmux.start(agy, cwd))) {
-      void showView(tmux, view, timing);
-      return open(tmux.attachCommand).catch(async (error: unknown) => {
+      const block = await open(tmux.attachCommand).catch(async (error: unknown) => {
         await tmux.end();
         throw error;
       });
+      void showView(tmux, view, timing, notify);
+      return block;
     }
     const block = await open(agy);
-    void showView(rexScreen(rex, block), view, timing);
+    void showView(rexScreen(rex, block), view, timing, notify);
     return block;
   }
 

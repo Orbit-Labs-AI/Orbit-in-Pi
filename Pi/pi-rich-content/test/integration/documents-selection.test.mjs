@@ -61,6 +61,7 @@ test("a sheet: the cells under the drag are copied as spreadsheets exchange them
     assert.equal(await drag(page, ...place), 'Region\t"Say ""hi"""\nNorth\t7.4', name);
     await f.click(page, 'input[type="search"]');
     await page.controls.input({ kind: "text", text: "North" });
+    assert.equal(await page.controls.selection(), "", "a caret in Find is not the previous selection of cells");
     const box = await f.waitFor(
       'input[type="search"]',
       "({x:e.getBoundingClientRect().left+4,y:e.getBoundingClientRect().top+10,w:e.getBoundingClientRect().width})",

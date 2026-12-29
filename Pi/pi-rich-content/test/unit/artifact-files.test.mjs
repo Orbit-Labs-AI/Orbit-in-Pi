@@ -215,10 +215,14 @@ test("artifacts are files named after their title, one folder per session", asyn
   assert.ok([...artifactName("x".repeat(500))].length < 70);
   const agent = folder(t);
   assert.equal(countFiles(sessionFolders(agent)), 0);
-  const file = await artifactFile(agent, "session/1", "Board");
+  const branch = [];
+  const session = { getSessionId: () => "session/1", getBranch: () => branch };
+  const file = await artifactFile(agent, session, "Board");
   assert.equal(file, join(agent, "pi-rich-content", "artifacts", "session_1", "board.html"));
   await saveArtifact(file, { title: "Board", html: "<p>1" });
-  await saveArtifact(await artifactFile(agent, "session/1", "Board"), { title: "Board", html: "<p>2" });
+  const details = { title: "Board", path: file, generated: true };
+  branch.push({ type: "message", message: { role: "toolResult", toolName: "artifact", details } });
+  await saveArtifact(await artifactFile(agent, session, "Board"), { title: "Board", html: "<p>2" });
   assert.equal(countFiles(sessionFolders(agent)), 1, "the same title replaces the page");
 });
 

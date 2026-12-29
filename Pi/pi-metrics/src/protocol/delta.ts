@@ -13,24 +13,27 @@ import {
 } from "./snapshot.ts";
 
 /** The parts of a snapshot a patch replaces whole. */
-export type SnapshotSection = "session" | "model" | "telemetry" | "agents" | "context" | "codemode";
+export type SnapshotSection = "session" | "model" | "telemetry" | "agents" | "context" | "contents" | "codemode";
 
 interface LiveTick extends LiveFigures {
   type: "live_tick";
   version: number;
-  updatedAtMs: number;
   status: DashboardSessionMeta["status"];
-  /** The counters with the running executions alone, which replace their earlier copies. */
+  /** The counters with the running scripts alone, which replace their earlier copies. */
   codemodeLive?: DashboardCodemode;
 }
 
 export interface SnapshotPatch extends Partial<Pick<DashboardSnapshot, SnapshotSection | "listTotals">> {
   type: "patch";
   version: number;
+  /** The same with the scripts that changed, also those that ended. */
+  codemodeLive?: DashboardCodemode;
   turnsAppend?: TurnSummary[];
   pointsAppend?: TrajectoryPoint[];
   eventsAppend?: TrajectoryEvent[];
   timings?: TimingCorrection[];
+  /** Turns whose tool results have arrived since a reader could have asked for them. */
+  resultsFor?: string[];
 }
 
 export type DashboardDelta = { type: "snapshot"; snapshot: DashboardSnapshot } | LiveTick | SnapshotPatch;
@@ -62,13 +65,13 @@ function mergeLive(known: DashboardCodemode, live: DashboardCodemode): Dashboard
 }
 
 function applyLiveTick(known: DashboardSnapshot, tick: LiveTick): DashboardSnapshot {
-  const { version, updatedAtMs, status, activeTtftMs, liveObsTps, effTps, codemodeLive } = tick;
+  const { version, status, waitingMs, activeTtftMs, liveObsTps, effTps, codemodeLive } = tick;
   const { session, telemetry, codemode } = known;
   return {
     ...known,
     version,
-    session: { ...session, status, updatedAtMs },
-    telemetry: { ...telemetry, latency: { ...telemetry.latency, activeTtftMs, liveObsTps, effTps } },
+    session: { ...session, status },
+    telemetry: { ...telemetry, latency: { ...telemetry.latency, waitingMs, activeTtftMs, liveObsTps, effTps } },
     codemode: codemodeLive ? mergeLive(codemode, codemodeLive) : codemode,
   };
 }
@@ -82,7 +85,16 @@ function correctTiming({ turns, trajectory: { points } }: DashboardSnapshot, cor
 }
 
 function applyPatch(known: DashboardSnapshot, patch: SnapshotPatch, onTrim?: TrimListener): DashboardSnapshot {
-  const { type: _type, turnsAppend, pointsAppend, eventsAppend, timings = [], ...sections } = patch;
+  const {
+    type: _type,
+    turnsAppend,
+    pointsAppend,
+    eventsAppend,
+    timings = [],
+    resultsFor: _results,
+    codemodeLive,
+    ...sections
+  } = patch;
   const { turns, trajectory } = known;
   const trim: WindowTrim = {
     turns: append(turns, turnsAppend),
@@ -91,6 +103,7 @@ function applyPatch(known: DashboardSnapshot, patch: SnapshotPatch, onTrim?: Tri
   };
   for (const correction of timings) correctTiming(known, correction);
   const next = { ...known, ...sections };
+  if (codemodeLive) next.codemode = mergeLive(next.codemode, codemodeLive);
   if (trim.turns.length || trim.points || trim.events) onTrim?.(next, trim);
   return next;
 }

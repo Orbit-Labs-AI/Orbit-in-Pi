@@ -199,7 +199,8 @@ test("sorting and filtering keep the column titles on screen; a cell jump retain
   await f.click(page, ".at");
   await page.controls.input({ kind: "text", text: "B187" });
   await page.controls.input(pageInput(tui, "\r"));
-  await f.waitFor('[data-index="185"] [aria-selected="true"]', 'e.textContent==="11"');
+  // Row 187 of the file, of which the filter leaves out the first three below the names.
+  await f.waitFor('[data-index="182"] [aria-selected="true"]', 'e.textContent==="11"');
   assert.equal(await page.controls.selection(), "11");
   assert.ok(
     await f.element(

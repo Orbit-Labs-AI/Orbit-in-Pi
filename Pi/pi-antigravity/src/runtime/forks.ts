@@ -20,6 +20,7 @@ interface PlannedFork {
   readonly conversation: ConversationRef;
   /** The message in it to branch after; all of the conversation without one. */
   readonly messageId?: string;
+  readonly through: number;
   readonly binding: BindingPatch;
 }
 
@@ -54,7 +55,11 @@ export class SessionForks {
     const binding = conversations.current(from, point?.accountId ?? provider);
     this.#planned = undefined;
     if (!binding) return;
-    const planned = { from, plannedAt: Date.now() };
+    const planned = (id: string) => ({
+      from,
+      plannedAt: Date.now(),
+      through: point?.stepIdx ?? binding.lastTelemetryStepIdx[id] ?? -1,
+    });
     const accountId = point?.accountId ?? binding.accountId ?? PROVIDER_ID;
     if (point) {
       const { conversationId: id, messageId, boundary } = point;
@@ -62,7 +67,7 @@ export class SessionForks {
       const { strictPromptThrough } = binding;
       // The first turn finds the message in the new transcript, and with it how much AGY has.
       this.#planned = {
-        ...planned,
+        ...planned(id),
         conversation: { id, profile, accountId },
         messageId,
         binding: {
@@ -75,7 +80,8 @@ export class SessionForks {
     }
     const conversation = currentConversation(binding);
     const isWhole = position === "at" && entryId === sessionManager.getLeafId();
-    if (conversation && isWhole) this.#planned = { ...planned, conversation, binding: sameState(binding) };
+    if (conversation && isWhole)
+      this.#planned = { ...planned(conversation.id), conversation, binding: sameState(binding) };
   }
 
   /** The new session has begun. When AGY cannot branch, its first turn begins with Pi's history instead. */
@@ -92,6 +98,7 @@ export class SessionForks {
       ...binding,
       ...bindConversation(conversation.profile, forked),
       unusedFork: forked,
+      lastTelemetryStepIdx: { [forked]: planned.through },
     });
   }
 

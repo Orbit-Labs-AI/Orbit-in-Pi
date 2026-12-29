@@ -1,15 +1,19 @@
+import type { Form, FormAnswer } from "../acp/forms.ts";
 import type {
-  AcpAvailableCommand,
   AcpPermissionRequest,
   AcpUpdateEvent,
   ConversationListener,
   ConversationRef,
+  DialogContext,
+  Quiet,
 } from "../acp/types.ts";
 import type { PermissionGate } from "../dialogs/permissions.ts";
 import type { PiHost } from "../host.ts";
+import { conversationRef } from "../sessions/binding.ts";
 import type { SessionStore } from "../sessions/store.ts";
+import type { TelemetryReaders } from "../telemetry/readers.ts";
 import { plainAgyLine } from "../text/plain.ts";
-import type { AgyCommands } from "./agy-commands.ts";
+import type { ActivityWidget } from "../transcript/widget.ts";
 import type { BackgroundReplies } from "./background.ts";
 import type { Conversations } from "./conversations.ts";
 
@@ -17,9 +21,11 @@ interface ConversationEventOptions {
   readonly host: PiHost;
   readonly store: Pick<SessionStore, "patch">;
   readonly gate: PermissionGate;
-  readonly commands: Pick<AgyCommands, "setOffered">;
+  readonly workerName: ConversationListener["workerName"];
   readonly conversations: Pick<Conversations, "holding">;
   readonly background: Pick<BackgroundReplies, "push">;
+  readonly telemetry: Pick<TelemetryReaders, "for">;
+  readonly widget: Pick<ActivityWidget, "showQuiet">;
 }
 
 export class ConversationEvents implements ConversationListener {
@@ -29,25 +35,36 @@ export class ConversationEvents implements ConversationListener {
     this.#options = options;
   }
 
-  permission(request: AcpPermissionRequest): Promise<string | undefined> {
-    return this.#options.gate.answer(request);
+  get supportsForms(): boolean {
+    const ctx = this.#options.host.session.context;
+    return ctx?.mode === "tui" && ctx.hasUI;
   }
 
-  commands({ id, profile }: ConversationRef, availableCommands: AcpAvailableCommand[]): void {
-    const { commands, conversations, store } = this.#options;
-    commands.setOffered(
-      profile,
-      availableCommands.map(({ name }) => name),
-    );
-    for (const { binding } of conversations.holding(id)) store.patch(binding.piSessionId, { availableCommands });
+  owns({ id, accountId, profile }: ConversationRef): boolean {
+    const { conversations, host } = this.#options;
+    return conversations.holding(id).some(({ binding, piSessionId }) => {
+      const here = conversationRef(binding, profile);
+      return here?.id === id && here.accountId === accountId && host.session.is(piSessionId);
+    });
+  }
+
+  workerName(conversation: ConversationRef, workerId: string): string | undefined {
+    return this.#options.workerName(conversation, workerId);
+  }
+
+  permission(request: AcpPermissionRequest, context: DialogContext): Promise<string | undefined> {
+    return this.#options.gate.answer(request, context);
+  }
+
+  elicit(form: Form, context: DialogContext): Promise<FormAnswer> {
+    return this.#options.gate.elicit(form, context);
   }
 
   /** Names the Pi session after its conversation, unless it has a name. */
   title({ id }: ConversationRef, title: string): void {
-    const { host, conversations } = this.#options;
+    const { host } = this.#options;
     const name = plainAgyLine(title);
-    if (!name || !conversations.holding(id).some(({ piSessionId }) => host.session.is(piSessionId))) return;
-    if (!host.pi.getSessionName()) host.pi.setSessionName(name);
+    if (name && this.#isOnScreen(id) && !host.pi.getSessionName()) host.pi.setSessionName(name);
   }
 
   /** The window AGY really has for the conversation, which Pi's meter and its compaction then go by. */
@@ -61,6 +78,19 @@ export class ConversationEvents implements ConversationListener {
 
   betweenTurns(conversation: ConversationRef, event: AcpUpdateEvent): void {
     this.#options.background.push(conversation, event);
+  }
+
+  agentsSeenAt({ id, accountId }: ConversationRef): number {
+    return this.#options.telemetry.for(accountId).agentsSeenAt(id);
+  }
+
+  quiet({ id }: ConversationRef, quiet: Quiet | undefined): void {
+    if (this.#isOnScreen(id)) this.#options.widget.showQuiet(quiet);
+  }
+
+  #isOnScreen(conversationId: string): boolean {
+    const { host, conversations } = this.#options;
+    return conversations.holding(conversationId).some(({ piSessionId }) => host.session.is(piSessionId));
   }
 
   #align(accountId: string, size: number): void {

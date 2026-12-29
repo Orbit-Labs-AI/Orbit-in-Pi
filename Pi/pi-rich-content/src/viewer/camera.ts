@@ -9,6 +9,35 @@ export interface Area {
 const clamp = (value: number, min: number, max: number): number => Math.max(min, Math.min(max, value));
 const zoomLimit = (value: number): number => clamp(value, 0.25, 4096);
 
+function axis(
+  offset: number,
+  natural: number,
+  scale: number,
+  viewport: number,
+  cells: number,
+  aligned: boolean,
+): { first: number; cells: number; from: number; length: number } {
+  const cell = viewport / cells;
+  if (!aligned) return { first: offset / cell, cells: (natural * scale) / cell, from: 0, length: natural };
+  const shown = Math.min(natural * scale, viewport);
+  const first = clamp(Math.round(offset / cell), 0, cells - 1);
+  const from = clamp(Math.round(-offset / scale), 0, natural - 1);
+  return {
+    first,
+    cells: clamp(Math.round(shown / cell), 1, cells - first),
+    from,
+    length: clamp(Math.round(shown / scale), 1, natural - from),
+  };
+}
+
+/** The part of the upright picture in view and the cells it fills. */
+export function framing(view: VisualView, grid: Area, aligned: boolean) {
+  return {
+    horizontal: axis(view.x, view.naturalWidth, view.scale, view.widthPx, grid.columns, aligned),
+    vertical: axis(view.y, view.naturalHeight, view.scale, view.heightPx, grid.rows, aligned),
+  };
+}
+
 /** Zoom and center over a picture's natural size, inside the current pixel viewport. */
 export class Camera {
   zoom = 1;
@@ -51,12 +80,20 @@ export class Camera {
     );
   }
 
-  settle(): void {
-    const current = this.view();
-    if (current) {
-      this.centerX = current.centerX;
-      this.centerY = current.centerY;
-    }
+  /** The room there is by now: a picture that fits it still does, and a size the user chose stays as large as it was. */
+  fill(viewport: ReturnType<typeof visualViewport>, density: number): void {
+    const before = this.view();
+    const changed =
+      before?.widthPx !== viewport.widthPx || before.heightPx !== viewport.heightPx || density !== this.density;
+    const scale = before && changed && this.zoom !== 1 ? (before.scale / this.density) * density : undefined;
+    this.viewport = viewport;
+    this.density = density;
+    const fit = this.view()?.fit;
+    if (fit && scale) this.zoom = zoomLimit(scale / fit);
+    const now = this.view();
+    if (!now) return;
+    this.centerX = now.centerX;
+    this.centerY = now.centerY;
   }
 
   #move(zoom: number, x = this.centerX, y = this.centerY): void {

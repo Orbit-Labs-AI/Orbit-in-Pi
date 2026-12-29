@@ -9,7 +9,7 @@ const BATCH_MS = 150;
 /** A compaction or a cancelled branch summary ends without an event: only Pi's idle flag tells. */
 const IDLE_CHECK_MS = 1_000;
 
-type Tasks = Pick<TaskRegistry, "on" | "off" | "unannounced" | "ledger">;
+type Tasks = Pick<TaskRegistry, "on" | "off" | "get" | "unannounced" | "ledger">;
 type Session = Pick<ExtensionContext, "sessionManager" | "isIdle">;
 
 /**
@@ -23,6 +23,8 @@ export class CompletionNotices {
   readonly #due = new Map<string, TaskSummary>();
   readonly #sent = new Map<string, TaskSummary>();
   #timer: NodeJS.Timeout | undefined;
+  #resume: NodeJS.Timeout | undefined;
+  #branch = 0;
   #disposed = false;
   readonly #onEnd = (task: TaskSummary): void => {
     this.#due.set(task.taskId, task);
@@ -37,7 +39,27 @@ export class CompletionNotices {
   }
 
   async catchUp(): Promise<void> {
-    await this.#sort(await this.#tasks.unannounced());
+    clearTimeout(this.#resume);
+    const branch = ++this.#branch;
+    await this.#recover(await this.#tasks.unannounced(), branch, 20);
+  }
+
+  /** After a crash the old runner may still be at its start gate or waiting for its next owner check. */
+  async #recover(tasks: readonly TaskSummary[], branch: number, tries: number): Promise<void> {
+    if (this.#disposed || branch !== this.#branch) return;
+    const pending = tasks.filter(({ status }) => status === "unknown");
+    if (pending.length && tries > 0) {
+      const check = async (): Promise<void> => {
+        const found = await Promise.all(pending.map(({ taskId }) => orUndefined(this.#tasks.get(taskId))));
+        await this.#recover(
+          found.filter((task) => task !== undefined),
+          branch,
+          tries - 1,
+        );
+      };
+      this.#resume = setTimeout(() => void orUndefined(check()), IDLE_CHECK_MS).unref();
+    }
+    await this.#sort(tasks.filter(({ status, reason }) => status !== "unknown" && reason !== "cancelled"));
   }
 
   async settled(): Promise<void> {
@@ -77,6 +99,7 @@ export class CompletionNotices {
 
   dispose(): void {
     this.#disposed = true;
+    clearTimeout(this.#resume);
     clearTimeout(this.#timer);
     this.#tasks.off("ended", this.#onEnd);
   }
@@ -85,8 +108,16 @@ export class CompletionNotices {
   async #sort(tasks: readonly TaskSummary[]): Promise<void> {
     if (this.#disposed) return;
     const announced = tasks.length ? announcedTasks(this.#session.sessionManager) : new Set<string>();
-    for (const task of tasks) if (!announced.has(task.taskId)) this.#due.set(task.taskId, task);
-    await this.#tasks.ledger.settle(tasks.flatMap(({ taskId }) => (announced.has(taskId) ? taskId : [])));
+    const previous: TaskSummary[] = [];
+    const delivered: string[] = [];
+    for (const task of tasks) {
+      if (announced.has(task.taskId)) delivered.push(task.taskId);
+      else if (task.ownedByCurrentInstance) this.#due.set(task.taskId, task);
+      else previous.push(task);
+    }
+    // Append to this branch now. A nextTurn message could instead follow the user to a different branch.
+    if (previous.length) this.#send(previous, false);
+    await this.#tasks.ledger.settle(delivered);
     if (this.#due.size) await this.flush();
   }
 
@@ -102,13 +133,14 @@ export class CompletionNotices {
     return (this.#timer ??= setTimeout(() => void orUndefined(this.flush()), ms));
   }
 
-  #send(tasks: readonly TaskSummary[]): void {
+  #send(tasks: readonly TaskSummary[], wake = true): void {
     const lines = tasks.map((task) => `- ${task.taskId} (${task.name}): ${outcome(task)}`);
-    const details = tasks.map(({ taskId, name, status, exitCode, logPath }) => ({
+    const details = tasks.map(({ taskId, name, status, exitCode, durationMs, logPath }) => ({
       taskId,
       name,
       status,
       exitCode,
+      durationMs,
       logPath,
     }));
     this.#pi.sendMessage<CompletionDetails>(
@@ -118,7 +150,7 @@ export class CompletionNotices {
         display: true,
         details: { tasks: details },
       },
-      { triggerTurn: true, deliverAs: "followUp" },
+      wake ? { triggerTurn: true, deliverAs: "followUp" } : { triggerTurn: false },
     );
   }
 }

@@ -1,6 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
 import { Timer } from "../system/timer.ts";
-import type { SwarmStatus } from "./status.ts";
 
 const EVERY_MS = 2_000;
 /** AGY writes several files at once. */
@@ -8,13 +7,11 @@ const SETTLE_MS = 150;
 
 interface SwarmWatchOptions {
   readonly folder: string;
-  readonly read: () => SwarmStatus | undefined;
-  /** Called at every look that finds the Swarm; the watch has ended when it is settled. */
-  readonly onStatus: (status: SwarmStatus) => void;
+  readonly onLook: () => void;
   readonly everyMs?: number;
 }
 
-/** Looks at a Swarm whenever AGY writes to its folder, and every two seconds, until its workers are done. */
+/** Looks at a Swarm whenever AGY writes to its folder, and every two seconds, for its members write elsewhere. */
 export class SwarmWatch {
   readonly #options: SwarmWatchOptions;
   readonly #regular = new Timer();
@@ -33,10 +30,7 @@ export class SwarmWatch {
   look(): void {
     if (!this.#regular.running) return;
     this.#watchFolder();
-    const status = this.#options.read();
-    if (!status) return;
-    if (status.isSettled) this.stop();
-    this.#options.onStatus(status);
+    this.#options.onLook();
   }
 
   stop(): void {

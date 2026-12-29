@@ -1,70 +1,105 @@
 import type { Account } from "../accounts/account.ts";
-import { formatQuotaPercent, parseAgyUsageJson, type AgyQuotaBucket, type AgyQuotaReport } from "../agy/quota.ts";
+import { formatQuotaPercent, parseAgyUsageJson, type AgyQuotaBucket, type AgyQuotaGroup } from "../agy/quota.ts";
 import { UsageError } from "../kit/command/hub.ts";
+import { wrapText } from "../kit/layout/cells.ts";
+import { table, type Column } from "../kit/layout/columns.ts";
+import type { Look } from "../kit/layout/look.ts";
 import { errorMessage } from "../kit/text.ts";
 import { failureOf, runFor } from "./agy-cli.ts";
 import type { CommandCall } from "./call.ts";
-import { column } from "./columns.ts";
+import { heading, report, warning, type Part } from "./report.ts";
 
-const BAR = 20;
 const WINDOWS = ["5h", "weekly"];
-
-function labelOf({ window, name }: AgyQuotaBucket): string {
-  return `${window && window !== "unknown" ? `[${window}] ` : ""}${name}:`;
-}
-
-function percentOf({ remainingFraction: fraction, disabled }: AgyQuotaBucket): string {
-  return fraction === undefined || disabled ? "" : formatQuotaPercent(fraction);
-}
-
-function remaining({ remainingFraction: fraction, remainingAmount: amount }: AgyQuotaBucket, percent: string): string {
-  const left = amount === undefined ? undefined : `${amount.toLocaleString("en-US")} left`;
-  if (fraction === undefined) return left ?? "quota info unavailable";
-  const filled = Math.round(fraction * BAR);
-  const bar = `${"█".repeat(filled)}${"░".repeat(BAR - filled)} ${percent}`;
-  return left ? `${bar} (${left})` : bar;
-}
-
-/** AGY gives the Unix epoch for a limit nobody has touched yet. */
-function resetLabel(resetTime: string | undefined, now: Date): string {
-  const at = new Date(resetTime ?? 0);
-  if (!(at.getTime() > 0)) return "";
-  const time = [at.getHours(), at.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
-  if (at.toDateString() === now.toDateString()) return `resets ${time}`;
-  return `resets ${time} on ${at.getDate()} ${at.toLocaleString("en-US", { month: "short" })}`;
-}
 
 function rankOf({ window }: AgyQuotaBucket): number {
   const at = WINDOWS.indexOf(window);
   return at < 0 ? WINDOWS.length : at;
 }
 
-/** What is left of every limit, the short window first. The bars and the percentages line up, to be compared at a glance. */
-function quotaReport({ groups }: AgyQuotaReport, title: string): string {
-  const now = new Date();
-  const buckets = groups.flatMap((group) => [...group.buckets].sort((a, b) => rankOf(a) - rankOf(b)));
-  const [labels, percents] = [column(buckets.map(labelOf)), column(buckets.map(percentOf), "right")];
-  const lines = buckets.map((bucket, index) => {
-    const { disabled, resetTime } = bucket;
-    const left = [remaining(bucket, percents[index] ?? ""), resetLabel(resetTime, now)].filter(Boolean).join(" · ");
-    return `  ${labels[index]} ${disabled ? "disabled" : left}`;
-  });
-  const sections = groups.flatMap(({ name, buckets: own }) => ["", name, ...lines.splice(0, own.length)]);
-  return [`Antigravity Quota — ${title} (zero tokens)`, ...sections].join("\n");
+/** AGY gives the Unix epoch for a limit nobody has touched yet. */
+function resetLabel(resetTime: string | undefined): string {
+  const [at, now] = [new Date(resetTime ?? 0), new Date()];
+  if (!(at.getTime() > 0)) return "";
+  const time = [at.getHours(), at.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
+  if (at.toDateString() === now.toDateString()) return `resets ${time}`;
+  return `resets ${time} on ${at.getDate()} ${at.toLocaleString("en-US", { month: "short" })}`;
 }
 
-async function usageOf(call: CommandCall, account: Account): Promise<{ ok: boolean; text: string }> {
-  const { cli, quota } = call.runtime;
-  const result = await runFor(account, cli, ["usage", "--json"]);
-  const failed = (why: string): { ok: false; text: string } => ({
-    ok: false,
-    text: `agy usage failed (${account.id}): ${why}`,
+function noteOf({ remainingFraction, remainingAmount, disabled, resetTime }: AgyQuotaBucket): string {
+  if (disabled) return "disabled";
+  const amount = remainingAmount === undefined ? "" : `${remainingAmount.toLocaleString("en-US")} left`;
+  const unknown = remainingFraction === undefined && !amount ? "quota info unavailable" : "";
+  return [amount || unknown, resetLabel(resetTime)].filter(Boolean).join(" · ");
+}
+
+function bar({ remainingFraction: fraction, disabled }: AgyQuotaBucket, width: number): string {
+  if (fraction === undefined || disabled) return "";
+  const filled = Math.round(fraction * width);
+  return "█".repeat(filled) + "░".repeat(width - filled);
+}
+
+/** With less than this left, a bar warns. */
+const LOW = 0.1;
+
+const columnsIn = (look: Look): readonly Column<AgyQuotaBucket>[] => [
+  {
+    head: "",
+    min: 12,
+    cell: ({ window, name }) => `${window && window !== "unknown" ? `[${window}] ` : ""}${name}`,
+  },
+  {
+    head: "",
+    fill: 20,
+    min: 6,
+    rank: 1,
+    cell: bar,
+    paint: (text, { remainingFraction: fraction = 1 }) => look.fg(fraction < LOW ? "warning" : "accent", text),
+  },
+  {
+    head: "",
+    align: "right",
+    cell: ({ remainingFraction: fraction, disabled }) =>
+      fraction === undefined || disabled ? "" : formatQuotaPercent(fraction),
+  },
+  { head: "", min: 12, cell: noteOf, paint: (text) => look.fg("muted", text) },
+];
+
+interface AccountQuota {
+  readonly title: string;
+  readonly groups: readonly AgyQuotaGroup[];
+  readonly problem?: string;
+}
+
+/** What is left of every limit, the short window first. One plan for all of them, to be compared at a glance. */
+function quotaParts(accounts: readonly AccountQuota[]): Part[] {
+  const buckets = accounts.flatMap(({ groups }) => groups.flatMap((group) => group.buckets));
+  return accounts.flatMap(({ title, groups, problem }): Part[] => {
+    if (problem) return [(width, look) => [...heading(title, width, look), ...warning(problem, width, look)]];
+    return groups.map(({ name, buckets: own }, index): Part => (width, look) => {
+      const plan = table(columnsIn(look), buckets, width, look);
+      return [
+        ...(index ? [] : heading(title, width, look)),
+        ...wrapText(name, width).map((row) => look.fg("muted", row)),
+        ...[...own].sort((a, b) => rankOf(a) - rankOf(b)).flatMap((bucket) => plan.rows(bucket)),
+      ];
+    });
   });
+}
+
+async function quotaOf(call: CommandCall, account: Account): Promise<AccountQuota> {
+  const { cli, quota } = call.runtime;
+  const title = [account.id, account.name].filter(Boolean).join(" · ");
+  const failed = (why: string): AccountQuota => ({
+    title,
+    groups: [],
+    problem: `agy usage failed (${account.id}): ${why}`,
+  });
+  const result = await runFor(account, cli, ["usage", "--json"]);
   if (result.code !== 0 || !result.stdout.trim()) return failed(failureOf(result, account));
   try {
-    const report = parseAgyUsageJson(result.stdout);
-    quota.publish(report, account.id, call.piSessionId);
-    return { ok: true, text: quotaReport(report, [account.id, account.name].filter(Boolean).join(" · ")) };
+    const found = parseAgyUsageJson(result.stdout);
+    quota.publish(found, account.id, call.piSessionId);
+    return { title, groups: found.groups };
   } catch (error) {
     return failed(errorMessage(error));
   }
@@ -77,6 +112,8 @@ export async function usage(call: CommandCall): Promise<void> {
   if (wanted && wanted !== "all" && !named)
     throw new UsageError(`Unknown account "${wanted}". Use: /agy usage [all | ${accounts.ids.join(" | ")}]`);
   const asked = wanted === "all" ? accounts.all : [named ?? call.account];
-  const shown = await Promise.all(asked.map((account) => usageOf(call, account)));
-  call.say(shown.map(({ text }) => text).join("\n\n"), shown.some(({ ok }) => ok) ? "info" : "warning");
+  const all = await call.waitFor("Reading AGY's quota…", Promise.all(asked.map((account) => quotaOf(call, account))));
+  const problems = all.flatMap(({ problem }) => problem ?? []);
+  if (problems.length === all.length) throw new UsageError(problems.join("\n"));
+  await report(call, "Antigravity quota", quotaParts(all));
 }

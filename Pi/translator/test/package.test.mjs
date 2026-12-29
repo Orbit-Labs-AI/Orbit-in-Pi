@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { npmPack, stage } from "../../../scripts/pi/pack.mjs";
 import { defaultConfigPath } from "../shared/core.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -104,15 +104,13 @@ test("a reinstall from 0.7.5 to 0.1.0 keeps both registrations, preferences and 
     home = join(dir, "home"),
     prefix = join(dir, "prefix");
   mkdirSync(home);
-  mkdirSync(source);
-  for (const name of ["pi", "shared", "claude-code", "scripts", "control.mjs", "config.example.json"]) {
-    cpSync(join(root, name), join(source, name), { recursive: true });
-  }
+  stage(root, source);
+  const staged = JSON.parse(readFileSync(join(source, "package.json")));
   const plugin = ".claude-plugin/plugin.json";
   const mod = JSON.parse(readFileSync(join(root, "claude-code", plugin)));
   const env = { HOME: home, PATH: dir };
   for (const [binary, version] of [
-    ["pi", "1.7.0"],
+    ["pi", "1.8.0"],
     ["claude", "2.1.334"],
   ]) {
     writeFileSync(join(dir, binary), `#!/bin/sh\necho ${version}\n`, { mode: 0o755 });
@@ -120,7 +118,7 @@ test("a reinstall from 0.7.5 to 0.1.0 keeps both registrations, preferences and 
   const command = join(prefix, "bin/translator");
   const skill = join(home, ".claude/skills/translator");
   const reinstall = (version) => {
-    writeFileSync(join(source, "package.json"), JSON.stringify({ ...pkg, version }));
+    writeFileSync(join(source, "package.json"), JSON.stringify({ ...staged, version }));
     writeFileSync(join(source, "claude-code", plugin), JSON.stringify({ ...mod, version }));
     const npm = (...args) =>
       execFileSync("npm", [...args, "--ignore-scripts", "--offline", "--no-audit", "--no-fund"], {
@@ -175,11 +173,7 @@ test("the installer refuses to link into the temporary npx cache", (t) => {
 });
 
 test("the npm package ships the runtime and documentation, never tests or personal data", () => {
-  const report = JSON.parse(
-    execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: root, encoding: "utf8" }),
-  );
-  // npm 11 and earlier print an array of packages; npm 12 prints an object keyed by package name.
-  const [packed] = Array.isArray(report) ? report : Object.values(report);
+  const packed = npmPack(root);
   const paths = packed.files.map((file) => file.path);
   for (const required of [
     "LICENSE",
@@ -201,11 +195,8 @@ test("the npm package ships the runtime and documentation, never tests or person
     "shared/recall.mjs",
     "shared/file-update.mjs",
     "pi/index.ts",
-    "pi/settings.mjs",
-    "pi/widget.mjs",
-    "pi/subagents.mjs",
-    "pi/handoff.mjs",
-    "pi/usage.mjs",
+    "pi/backend.mjs",
+    "pi/history.mjs",
     "claude-code/bridge.mjs",
     "claude-code/records.mjs",
     "claude-code/SKILL.md",

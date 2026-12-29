@@ -4,12 +4,17 @@ import { pictureProblem } from "../pictures/fit-picture.ts";
 import { photoBytes, type PhotoFile } from "../pictures/photo.ts";
 import { readPicture } from "../pictures/visuals.ts";
 import type { Area } from "./camera.ts";
-import { MessageStage, type Stage, type StageButton, type StageHost } from "./stage.ts";
+import type { DrawingScreen } from "./display.ts";
+import { MessageStage, type Stage, type StageButton, type StageHost, type StageQuestion } from "./stage.ts";
+
+/** An address can hold the picture itself. */
+const MAX_NAME = 2000;
 
 /** A picture an answer or a draft names: read when it is shown, and from outside the working directory only when allowed. */
 export class LinkStage implements Stage {
   readonly #controller = new AbortController();
   #inner: Stage;
+  #region: string | undefined;
 
   constructor(
     host: StageHost,
@@ -25,6 +30,7 @@ export class LinkStage implements Stage {
       }
       this.#inner.dispose();
       this.#inner = stage;
+      if (this.#region) stage.revealRegion?.(this.#region);
       host.changed();
     };
     this.#inner = new MessageStage(host, "Opening the picture…");
@@ -61,14 +67,33 @@ export class LinkStage implements Stage {
       .then((shown) => {
         put(
           typeof shown === "string"
-            ? new MessageStage(host, `This picture is not shown: ${shown}.`, { status: href.slice(0, 200) })
+            ? new MessageStage(host, `This picture is not shown: ${shown}.`, { status: href.slice(0, MAX_NAME) })
             : shown,
         );
       });
   }
 
+  revealRegion(anchor: string): void {
+    this.#region = anchor;
+    this.#inner.revealRegion?.(anchor);
+  }
+  get select() {
+    return this.#inner.select?.bind(this.#inner);
+  }
+  get selecting(): boolean {
+    return this.#inner.selecting === true;
+  }
+  get holdsEscape(): boolean {
+    return this.#inner.holdsEscape === true;
+  }
+  selectionBar(width: number) {
+    return this.#inner.selectionBar?.(width);
+  }
   get buttons(): readonly StageButton[] {
     return this.#inner.buttons;
+  }
+  get question(): StageQuestion | undefined {
+    return this.#inner.question;
   }
   render(area: Area): readonly string[] {
     return this.#inner.render(area);
@@ -86,8 +111,8 @@ export class LinkStage implements Stage {
     return this.#inner.mouse(event, area);
   }
 
-  suspend(): void {
-    this.#inner.suspend?.();
+  attach(screen: DrawingScreen | undefined): void {
+    this.#inner.attach?.(screen);
   }
 
   dispose(): void {

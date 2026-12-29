@@ -19,7 +19,6 @@ export default async function piModels(pi: ExtensionAPI): Promise<void> {
   const features = [decisions, accounts];
   const terminal = new TerminalSession({ pi, lifecycle, settings, features, accounts });
 
-  lifecycle.register(pi);
   pi.registerFlag(UNINSTALL_FLAG, {
     description: "Remove Pi Models: its registration, settings, model references and the sign-ins it added",
     type: "boolean",
@@ -32,7 +31,7 @@ export default async function piModels(pi: ExtensionAPI): Promise<void> {
   pi.on("session_start", async (_event, ctx) => {
     if (terminal.ended) return;
     void decisions.attach(ctx.modelRegistry);
-    const started = accounts.start();
+    const started = accounts.start(ctx.modelRegistry);
     await Promise.all([started, terminal.start(ctx, started)]);
   });
   pi.on("model_select", ({ model }, ctx) => terminal.modelSelected(model.provider, ctx));

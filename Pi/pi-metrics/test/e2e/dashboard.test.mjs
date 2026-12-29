@@ -14,7 +14,14 @@ import { answer, e2e, hasFooter, piWithMetrics, PLUGIN } from "../support/pi.mjs
 
 const THEMES = fileURLToPath(new URL("../support/theme-extension.ts", import.meta.url));
 /** What each tab shows and no other does. */
-const TABS = [/Cache read/, /Agents +kind +/, /Contents +tokens/, /Turns and context/, /sent anew/, /No script yet/];
+const TABS = [
+  /Context left/,
+  /agent +kind +/,
+  /contents +tokens/,
+  /turns, context/,
+  /█ new +░ cached/,
+  /No script yet/,
+];
 
 const REX = fileURLToPath(new URL("../../../../scripts/pi/testkit/rex.mjs", import.meta.url));
 
@@ -67,6 +74,12 @@ test(
     await dashboard.see(/Reasoning \/ Thinking/);
     dashboard.clickOn("5 Trajectory");
     await dashboard.see(/Step[^]*1 of 1/);
+    dashboard.resize(40, 12);
+    await dashboard.see(/5 Trajectory More \d/);
+    dashboard.clickOn("More");
+    await dashboard.see(/─ Tabs ─/, "a menu lower than the pane");
+    dashboard.clickOn("Context");
+    await dashboard.see(/3 Context[^]*contents +tokens/, "the tab that was tapped");
     assert.equal(existsSync(dashboard.folder), true);
     dashboard.key("q");
     await shows("pi");
@@ -132,16 +145,16 @@ test("outside Rex the dashboard opens over Pi, with keys and clicks, and closes 
   ui.type("\x1bd");
   await ui.see(/1 Overview[^]*Requests +1\b/);
   const tabs = ui.rows.findIndex((row) => row.includes("1 Overview"));
-  assert.equal(ui.rows[tabs - 1].trimEnd().length, 129, "it is as wide as the terminal");
+  assert.match(ui.rows[tabs - 1], /loopback\/fixture/, "the session row above the tabs fits");
   assert.equal(ui.rows[tabs + 1].trim(), "", "nothing of the chat is beside it");
   ui.clickOn("3 Context");
   await ui.see(/User Messages/);
   ui.key("4");
-  await ui.see(/Turns and context[^]*Some words\./);
+  await ui.see(/turns, context[^]*Some words\./);
   ui.key("?");
-  await ui.see(/zoom into its calls/);
+  await ui.see(/zoom into the calls/);
   ui.key("Escape");
-  await ui.see(/Turns and context/);
+  await ui.see(/turns, context/);
   ui.type("\x1bd");
   await ui.see((screen) => !screen.includes("1 Overview") && hasFooter(screen), "back in Pi");
   assert.equal(pi.model.requests.length, 1);

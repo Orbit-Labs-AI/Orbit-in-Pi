@@ -1,13 +1,12 @@
-import type { CustomEntry } from "@earendil-works/pi-coding-agent";
-import { AGENT_MODES, MODE_LABELS } from "../contract/observation.ts";
+import { MODE_LABELS } from "../contract/observation.ts";
+import { AGENT_MODES } from "../kit/metrics/contract.ts";
 import type { AgentInspection } from "../protocol/inspection.ts";
-import type { AgentNode, DashboardAgents, ModeSummaryRow, TranslatorBucketSummary } from "../protocol/snapshot.ts";
+import type { AgentNode, DashboardAgents, ModeSummaryRow } from "../protocol/snapshot.ts";
 import type { PriceCatalog } from "../usage/catalog.ts";
-import { addTotals, cacheHit, emptyTotals, type Totals } from "../usage/totals.ts";
+import type { Totals } from "../usage/totals.ts";
 import { ChildSessions } from "./child-sessions.ts";
 import { ObservationLedger } from "./observation-ledger.ts";
 import type { SessionAgentSource } from "./session-agent.ts";
-import { delegationOf, readDelegation, type Delegation } from "./stored-children.ts";
 import { ToolAgents } from "./tool-agents.ts";
 import { agentNode, AgentTree } from "./tree.ts";
 
@@ -21,27 +20,23 @@ interface AgentsOptions {
   readonly sessionId: string;
   readonly sessionFile: string | undefined;
   readonly linked: SessionAgentSource;
-  readonly translator: { readonly version: number; readonly summary: TranslatorBucketSummary };
   readonly previous: ObservationLedger | undefined;
 }
 
 function modeRow(nodes: readonly AgentNode[], mode: ModeSummaryRow["mode"]): ModeSummaryRow {
   const count = (test: (node: AgentNode) => boolean): number => nodes.filter(test).length;
-  const tokens = emptyTotals();
-  for (const node of nodes) if (!node.unresolvedOverlap) addTotals(tokens, node.tokens);
   const active = count(({ status }) => status === "running");
-  const completed = count(({ status }) => status === "complete");
+  const amount = (key: "cost" | "equivalentCost") =>
+    nodes.reduce((sum, node) => sum + (node.unresolvedOverlap ? 0 : (node.tokens[key] ?? 0)), 0);
   return {
     mode,
     label: MODE_LABELS[mode],
     agents: nodes.length,
     active,
-    completed,
-    failed: nodes.length - active - completed,
+    failed: count(({ status }) => status === "error" || status === "interrupted"),
     turns: nodes.reduce((sum, { turns }) => sum + turns, 0),
-    tokens,
-    cacheHitPct: cacheHit(tokens),
-    costUsd: tokens.cost,
+    costUsd: amount("cost"),
+    equivalentCost: amount("equivalentCost"),
     nativeIncluded: nodes.every(({ nativeIncluded }) => nativeIncluded),
     ...(nodes.some(({ unresolvedOverlap }) => unresolvedOverlap) ? { unresolvedOverlap: true } : {}),
   };
@@ -66,9 +61,6 @@ export class Agents {
   readonly tools: ToolAgents;
   readonly sessions: ChildSessions;
   readonly #options: Omit<AgentsOptions, "previous" | "sessionFile">;
-  /** Results of the `subagent` tool, whose numbers are kept, by the entry of the result. */
-  readonly #delegations = new Map<string, Delegation>();
-  readonly #storedDelegations = new Set<string>();
   #built: BuiltTree | undefined;
 
   constructor({ previous, sessionFile, ...options }: AgentsOptions) {
@@ -78,13 +70,9 @@ export class Agents {
     this.tools = new ToolAgents(this.sessions);
   }
 
-  get delegations(): Delegation[] {
-    return [...this.#delegations.values()];
-  }
-
   get version(): string {
-    const { linked, translator } = this.#options;
-    return [this.observations, this.tools, this.sessions, linked, translator].map(({ version }) => version).join("|");
+    const { linked } = this.#options;
+    return [this.observations, this.tools, this.sessions, linked].map(({ version }) => version).join("|");
   }
 
   get unattributed(): Totals {
@@ -115,30 +103,8 @@ export class Agents {
     };
   }
 
-  inspect(agentKey: string, main: MainAgent): AgentInspection | null {
-    if (agentKey === "main") return { node: this.#root(main), requests: [] };
+  inspect(agentKey: string): AgentInspection | null {
     return this.#current().tree.inspections.get(agentKey) ?? null;
-  }
-
-  restoreDelegation({ data }: Pick<CustomEntry, "data">, onBranch: boolean): void {
-    const delegation = readDelegation(data);
-    if (!delegation) return;
-    this.#storedDelegations.add(delegation.toolResultEntryId);
-    if (onBranch && this.tools.restoreDelegation(delegation))
-      this.#delegations.set(delegation.toolResultEntryId, delegation);
-  }
-
-  /** Keeps the numbers of a `subagent` result with the session, once. */
-  storeDelegation(
-    { entryId, toolCallId, details }: { entryId: string; toolCallId: string; details?: unknown },
-    save: (delegation: Delegation) => boolean,
-  ): boolean {
-    if (this.#storedDelegations.has(entryId)) return false;
-    const delegation = delegationOf(details, toolCallId, entryId);
-    if (!delegation || !save(delegation)) return false;
-    this.#storedDelegations.add(entryId);
-    this.#delegations.set(entryId, delegation);
-    return true;
   }
 
   #root(main: MainAgent): AgentNode {
@@ -159,7 +125,7 @@ export class Agents {
     const { version } = this;
     if (this.#built?.version !== version) {
       const { observations, tools, sessions } = this;
-      const { catalog, sessionId, linked, translator } = this.#options;
+      const { catalog, sessionId, linked } = this.#options;
       const tree = new AgentTree({
         sessionId,
         catalog,
@@ -171,7 +137,6 @@ export class Agents {
         linked: linked.agents,
         scripts: [...tools.scripts.values()],
         activeScripts: tools.activeScripts,
-        translator: translator.summary,
       });
       this.#built = { version, tree, rows: modeRows(tree.nodes) };
     }

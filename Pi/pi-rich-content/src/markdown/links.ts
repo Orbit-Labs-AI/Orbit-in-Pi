@@ -3,15 +3,17 @@ import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { clickTarget } from "../files/open.ts";
+import { plainLine } from "../kit/text.ts";
 
 export type LinkTarget =
   | { kind: "web"; url: string }
-  /** `href` is the path as Pi's own resolver finds it; `url` is what a click opens, undefined when nothing exists there. */
+  /** `href` is the path as Pi's own resolver finds it; `url` is what a click opens, if somebody looked and it exists. */
   | { kind: "path"; href: string; url: string | undefined }
   | { kind: "refused" };
 export type LinkResolver = (href: string) => string | undefined;
 
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+/** An address the terminal would obey, or show the wrong way round, leads nowhere. */
+const isPlain = (href: string): boolean => plainLine(href) === href;
 const MAX_HREF = 4096;
 const PATH = /^(?:~\/|\.{0,2}\/)?(?:[\p{L}\p{N}_@.+-]+\/)*[\p{L}\p{N}_@.+-]+\/?(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/u;
 const LINE_SUFFIX = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/;
@@ -27,7 +29,7 @@ function decoded(href: string): string | undefined {
   if (!href.includes("%")) return undefined;
   try {
     const text = decodeURIComponent(href);
-    return text === href || CONTROL.test(text) ? undefined : text;
+    return text === href || !isPlain(text) ? undefined : text;
   } catch {
     return undefined;
   }
@@ -53,16 +55,17 @@ function localFileUrl(href: string): boolean {
   }
 }
 
-export function linkTarget(href: string, resolve: LinkResolver): LinkTarget {
-  if (!href || CONTROL.test(href)) return { kind: "refused" };
+/** Where a link leads. Without `resolve` nobody looks for the file of a path. */
+export function linkTarget(href: string, resolve?: LinkResolver): LinkTarget {
+  if (!href || !isPlain(href)) return { kind: "refused" };
   if (/^(?:https?|mailto):/i.test(href)) return { kind: "web", url: asciiUrl(href) };
   if (/^file:/i.test(href)) return localFileUrl(href) ? { kind: "web", url: asciiUrl(href) } : { kind: "refused" };
   // `main.ts:12` is a path with a line, `javascript:…` is not.
   if (/^[a-z][a-z\d+.-]*:/i.test(href) && !LINE_SUFFIX.test(href)) return { kind: "refused" };
   if (href.length > MAX_HREF || /^(?:#|[\\/]{2})/.test(href)) return { kind: "path", href, url: undefined };
-  const url = resolve(href);
+  const url = resolve?.(href);
   const plain = url === undefined ? decoded(href) : undefined;
-  const plainUrl = plain === undefined ? undefined : resolve(plain);
+  const plainUrl = plain === undefined ? undefined : resolve?.(plain);
   return plain !== undefined && plainUrl !== undefined
     ? { kind: "path", href: plain, url: plainUrl }
     : { kind: "path", href, url };
@@ -70,12 +73,12 @@ export function linkTarget(href: string, resolve: LinkResolver): LinkTarget {
 
 export function codePath(
   text: string,
-  resolve: LinkResolver,
+  resolve: LinkResolver | undefined,
   open: (path: string) => string | undefined = clickTarget,
 ): string | undefined {
   if (text.length > 512 || !PATH.test(text)) return undefined;
   const path = text.replace(LINE_SUFFIX, "");
   if (!/[/.]/.test(path) || /^[.\d]+$/.test(path)) return undefined;
-  const url = resolve(text);
+  const url = resolve?.(text);
   return url === undefined ? undefined : open(fileURLToPath(url));
 }

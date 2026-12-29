@@ -80,7 +80,7 @@ test(
     // A path is completed in the middle of the list.
     ui.key("End");
     ui.type(" with @doc");
-    await ui.see("docs/", "the list of files");
+    await ui.see(/(?:^|\s)docs\/(?:\s|$)/m, "the docs folder in the completion list");
     ui.key("Tab");
     ui.type(" ");
     await field([...rows.slice(0, 2), "2. measure it with docs/", ...rows.slice(3)], "the folder is in the item");

@@ -1,28 +1,29 @@
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { getPackageDir } from "@earendil-works/pi-coding-agent";
+import { mkdir } from "node:fs/promises";
+import { delimiter, dirname } from "node:path";
+import { IDENTITY } from "../identity.ts";
+import { dataDirectory } from "../kit/package.ts";
 import { RexClient } from "../kit/rex/client.ts";
-import type { Beside } from "../kit/rex/layout.ts";
+import { presentBlocks, sideOf, type Beside } from "../kit/rex/layout.ts";
 import { SideStrip } from "../kit/rex/strip.ts";
-import { MIN_CHAT_COLUMNS, MIN_PANEL_COLUMNS } from "../viewer/display.ts";
-import { exec } from "./exec.ts";
-import type { Driver } from "./place.ts";
+import { fitsBeside, MIN_CHAT_COLUMNS } from "../viewer/display.ts";
+import type { Stand } from "../viewer/saved-view.ts";
+import { exec, PANE_PROGRAM } from "./exec.ts";
+import { ChatZoomed, type Driver } from "./place.ts";
 
-export interface Program {
+export interface Pane {
   focus(where: "chat" | "viewer"): Promise<unknown>;
-  /**
-   * Takes the pane out of sight, where a terminal can do that. `tell` lets the viewer know, at the moment that suits what
-   * the terminal does with the output of a pane nobody sees.
-   */
-  hide?(tell: () => void): Promise<unknown>;
-  /** Puts it back where the user left it. With `keyboard` it gets the keyboard, if it had it then. */
-  show?(tell: () => void, keyboard: boolean): Promise<unknown>;
+  readonly stand: Stand;
+  position?(unzoom: boolean): Promise<Left>;
   close(): Promise<unknown>;
 }
 
 export interface Launch {
-  readonly driver: Driver | "window" | "hidden";
+  readonly driver: Driver;
   readonly focus: boolean;
+  readonly automatic?: boolean;
+  readonly agentDir: string;
+  readonly room?: number;
+  readonly stand?: Stand | undefined;
 }
 
 /** How the user left the pane: its place beside the chat, how wide the two were together, and whether it had the keyboard. */
@@ -33,59 +34,51 @@ interface Left {
 }
 
 const COMMAND_MS = 3000;
-/** Rex tells the chat of its new size some time after a move. Until then the window counts as it was. */
-const SETTLE_MS = 1000;
-
 const columnsNow = (): number => process.stdout.columns ?? 80;
-const narrow = (room: number): boolean => room < MIN_CHAT_COLUMNS + MIN_PANEL_COLUMNS;
-const sideways = ({ side }: Beside): boolean => side === "right" || side === "left";
-const usualPlace = (room: number, border = 0): Beside =>
-  narrow(room)
-    ? { side: "below", share: 0.5 }
-    : { side: "right", share: Math.min(0.5, 1 - (MIN_CHAT_COLUMNS + border) / room) };
-/** Where the user left it, as long as the window has not turned from a wide one into a narrow one or back. */
-const lastPlace = ({ place, room: before }: Left, room: number): Beside | undefined =>
-  narrow(before) === narrow(room) ? place : undefined;
+const sideways = ({ side }: Pick<Stand, "side">): boolean => side === "right" || side === "left";
 
-export async function launch({ driver, focus }: Launch, socket: string): Promise<Program> {
-  const node = "bun" in process.versions ? "node" : process.execPath;
-  const command = [
-    node,
-    "--disable-warning=ExperimentalWarning",
-    fileURLToPath(new URL("./main.mjs", import.meta.url)),
-    socket,
-    getPackageDir(),
-    driver,
-    // Who has the keyboard: a terminal reports only changes.
-    focus ? "viewer" : "chat",
-  ];
-  if (driver === "window" || driver === "hidden") {
-    const child = spawn(node, command.slice(1), { stdio: "ignore" });
-    await new Promise<void>((resolve, reject) => child.once("error", reject).once("spawn", resolve));
-    return { focus: async () => undefined, close: async () => child.kill("SIGKILL") };
-  }
-  let left: Left = { place: undefined, room: columnsNow(), keyboard: false };
+/** Where the user left the pane. A width that nobody gave a pane yet leaves the chat its columns, as the dock does. */
+function placeIn(room: number, border: number, { place, share, side = "right" }: Partial<Stand> = {}): Beside {
+  const beside = sideways({ side });
+  if (beside && !fitsBeside(room)) return { side: "below", share: 0.5 };
+  const given = place === "pane" && share !== undefined;
+  return {
+    side,
+    share: beside && !given ? Math.min(share ?? 0.5, 1 - (MIN_CHAT_COLUMNS + border) / room) : (share ?? 0.5),
+  };
+}
+
+export async function split(
+  { driver, focus, automatic, agentDir, stand, room = columnsNow() }: Launch,
+  command: readonly [string, ...string[]],
+): Promise<Pane> {
+  const placeFor = (room: number) => placeIn(room, driver === "tmux" ? 1 : 0, stand);
   if (driver === "Rex") {
     const rex = RexClient.fromEnvironment(exec);
     if (!rex) throw new Error("Not in a Rex pane.");
+    const view = await rex.view();
+    // A pane that was closed keeps no place, so one that is still there was left by a restart: see app/reopening.ts. The
+    // chat may have been zoomed over it.
+    const old = stand?.block && presentBlocks(view).has(stand.block);
+    if (!old && view.windows.some((window) => window.zoomed_block_id === rex.block)) {
+      if (automatic) throw new ChatZoomed("Pi is zoomed in Rex");
+      await rex.run(["zoom", rex.block, "--off"]);
+    }
     const strip = new SideStrip(rex);
-    const block = await strip.open({ label: "Viewer", command, focus }, usualPlace(left.room));
-    let moved = performance.now();
+    const cwd = dataDirectory(agentDir, IDENTITY);
+    await mkdir(cwd, { recursive: true });
+    const env = { PATH: [process.env.PATH, dirname(command[0])].filter(Boolean).join(delimiter) };
+    const place = placeFor(room);
+    const program = { label: "Viewer", role: "viewer", command, focus, cwd, env } as const;
+    const block = old ? await strip.replace(stand.block, program, PANE_PROGRAM) : await strip.open(program, place);
     return {
-      async hide(tell) {
+      stand: { place: "pane", ...place, block },
+      async position() {
+        const view = await rex.view();
+        const current = sideOf(view, block, rex.block);
+        const keyboard = view.windows.some((window) => window.focused_block_id === block);
         const chat = columnsNow();
-        const { place, focused } = await strip.detach(block);
-        tell();
-        left = { place, room: place && sideways(place) ? chat / (1 - place.share) : chat, keyboard: focused };
-        moved = performance.now();
-      },
-      async show(tell, keyboard) {
-        // Rex keeps what a detached pane draws, so it comes back with its picture, however busy the chat is by then.
-        tell();
-        const room = performance.now() - moved < SETTLE_MS ? left.room : columnsNow();
-        await strip.open(block, lastPlace(left, room) ?? usualPlace(room));
-        moved = performance.now();
-        if (keyboard && left.keyboard) await rex.focus(block);
+        return { place: current, keyboard, room: current && sideways(current) ? chat / (1 - current.share) : chat };
       },
       focus: (where) => (where === "chat" ? rex.run(["block", "focus", rex.block]) : rex.focus(block)),
       close: () => strip.close(block),
@@ -99,7 +92,8 @@ export async function launch({ driver, focus }: Launch, socket: string): Promise
   };
   const { TMUX_PANE, WEZTERM_PANE, KITTY_WINDOW_ID } = process.env;
   const keep = focus ? [] : ["--keep-focus"];
-  const below = narrow(columnsNow());
+  let place = placeFor(room);
+  const below = !sideways(place);
   const id = (value: string, from: string | undefined): string => {
     if (!/^\d+$/.test(value) || value === from) throw new Error(driver + " returned no pane.");
     return value;
@@ -113,6 +107,7 @@ export async function launch({ driver, focus }: Launch, socket: string): Promise
     const activate = (target: string) => wez("activate-pane", "--pane-id", target);
     if (!focus) await activate(WEZTERM_PANE!);
     return {
+      stand: { place: "pane", ...place },
       focus: (where) => activate(where === "chat" ? WEZTERM_PANE! : pane),
       close: () => wez("kill-pane", "--pane-id", pane),
     };
@@ -133,19 +128,20 @@ export async function launch({ driver, focus }: Launch, socket: string): Promise
     );
     const target = ["--match", "id:" + pane];
     return {
+      stand: { place: "pane", ...place },
       focus: (where) => kitty("focus-window", "--match", "id:" + (where === "chat" ? KITTY_WINDOW_ID : pane)),
       close: () => kitty("close-window", ...target),
     };
   }
   const tmux = (...args: string[]) => run("tmux", ...args);
   const chat = TMUX_PANE!;
-  const split = async (last: Left): Promise<string[]> => {
+  const dimensions = async (): Promise<string[]> => {
     const [columns, rows, pass] = (
       await tmux("display-message", "-p", "-t", chat, "#{pane_width} #{pane_height} #{allow-passthrough}")
     ).split(" ");
     if (pass !== "on" && pass !== "all") throw new Error("tmux graphics passthrough is off.");
     const width = Number(columns);
-    const place = lastPlace(last, width) ?? usualPlace(width, 1);
+    place = placeFor(width);
     // A share that came from whole cells gives the same cells again.
     const cells = Math.floor(place.share * (sideways(place) ? width : Number(rows)) + 1e-6);
     const before = place.side === "left" || place.side === "above" ? ["-b"] : [];
@@ -153,7 +149,7 @@ export async function launch({ driver, focus }: Launch, socket: string): Promise
   };
   const pane = await tmux(
     "split-window",
-    ...(await split(left)),
+    ...(await dimensions()),
     "-P",
     "-F",
     "#{pane_id}",
@@ -165,18 +161,12 @@ export async function launch({ driver, focus }: Launch, socket: string): Promise
   );
   if (!/^%\d+$/.test(pane) || pane === chat) throw new Error("tmux returned no pane.");
   return {
-    async hide(tell) {
-      // A pane that fills the window says nothing about its place.
-      const unzoom = ["if-shell", "-F", "-t", pane, "#{window_zoomed_flag}", "resize-pane -Z -t " + pane, ";"];
-      left = tmuxPlace(await tmux(...unzoom, "list-panes", "-a", "-F", TMUX_FORMAT), pane, chat);
-      await tmux("break-pane", "-d", "-n", "Viewer", "-s", pane);
-      tell();
-    },
-    async show(tell, keyboard) {
-      const focused = keyboard && left.keyboard ? [] : ["-d"];
-      await tmux("join-pane", ...(await split(left)), ...focused, "-s", pane, "-t", chat);
-      // tmux drops the pictures of a pane out of sight, so the viewer draws only now.
-      tell();
+    stand: { place: "pane", ...place },
+    async position(unzoom) {
+      const args = unzoom
+        ? ["if-shell", "-F", "-t", pane, "#{window_zoomed_flag}", "resize-pane -Z -t " + pane, ";"]
+        : [];
+      return tmuxPlace(await tmux(...args, "list-panes", "-a", "-F", TMUX_FORMAT), pane, chat);
     },
     focus: (where) => tmux("select-pane", "-t", where === "chat" ? chat : pane),
     close: () => tmux("kill-pane", "-t", pane),

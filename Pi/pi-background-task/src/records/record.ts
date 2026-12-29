@@ -15,6 +15,11 @@ import {
   type TaskResult,
 } from "./task.ts";
 
+export interface StartSignal {
+  readonly args: readonly string[];
+  readonly prefix: string | undefined;
+}
+
 type TaskEnd = Omit<TaskResult, "schemaVersion" | "taskId" | "endedAt">;
 
 /** The folder of one task: what it runs, what it printed and how it ended. */
@@ -91,8 +96,8 @@ export class TaskRecord {
       writeOnce(this.#path("stop"), { reason, requestedAt: new Date().toISOString() });
   }
 
-  openGate(): void {
-    writeFileSync(this.#path("gate"), "start\n", { mode: 0o600, flag: "wx" });
+  openGate(signal: StartSignal): void {
+    writeOnce(this.#path("gate"), signal);
   }
 
   #path(name: keyof typeof FILES): string {

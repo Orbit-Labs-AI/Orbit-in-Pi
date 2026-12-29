@@ -4,11 +4,12 @@ import { hasPiSignIn, loginEntry, nextAccountId } from "../accounts/pi-sign-ins.
 import { signInStatus } from "../accounts/sign-in.ts";
 import { PROVIDER_ID } from "../identity.ts";
 import { UsageError } from "../kit/command/hub.ts";
+import { confirmChange } from "../kit/lifecycle/interaction.ts";
 import { modelOn } from "../models/choice.ts";
 import { sweepAcpLogs } from "../pool/logs.ts";
 import type { AccountPoolStatus } from "../pool/types.ts";
 import type { CommandCall } from "./call.ts";
-import { column } from "./columns.ts";
+import { report, section } from "./report.ts";
 
 const SIGN_IN = "/login → Sign in with an account → Antigravity (AGY) · add account";
 
@@ -60,17 +61,18 @@ async function pick(call: CommandCall, id: string | undefined, title: string): P
 function processes({ strict, orchestration }: AccountPoolStatus): string {
   const plan = strict.capabilities?.plan;
   const running = [
-    ...(strict.alive ? [`strict pid=${strict.pid ?? "?"}${plan ? ` ${plan}` : ""}`] : []),
-    ...(orchestration.alive ? [`orch pid=${orchestration.pid ?? "?"}`] : []),
+    ...(strict.alive ? [`strict pid ${strict.pid ?? "?"}`] : []),
+    ...(orchestration.alive ? [`orchestration pid ${orchestration.pid ?? "?"}`] : []),
+    ...(plan ? [plan] : []),
   ];
-  return running.join(", ") || "idle";
+  return running.join(" · ") || "idle";
 }
 
 async function list(call: CommandCall): Promise<void> {
   const { accounts: configured, cli, pool } = call.runtime;
   const { all } = configured;
   if (!all.length) {
-    call.say(`Antigravity Accounts (0):\n  (none configured yet)\n\nAdd and sign in: ${SIGN_IN}`);
+    call.say(`No Antigravity account yet. Add one and sign in: ${SIGN_IN}`);
     return;
   }
   /** Usable once Pi has its sign-in and agy its token. */
@@ -80,21 +82,23 @@ async function list(call: CommandCall): Promise<void> {
     if (!signedIn) return "agy signed out: sign in again with /login";
     return email ? `signed in (${email})` : "signed in";
   };
-  const signIns = await Promise.all(all.map(signIn));
-  const [ids, labels] = [column(all.map(({ id }) => id)), column(all.map(({ label }) => label))];
-  const lines = all.flatMap(({ id, home }, index) => [
-    `  ${ids[index]}  ${labels[index]}  ${signIns[index]}`,
-    `    acp: ${processes(pool.status(id))} · home: ${home}`,
+  const signIns = await call.waitFor("Asking agy who is signed in…", Promise.all(all.map(signIn)));
+  await report(call, `Antigravity accounts (${all.length})`, [
+    ...all.map(({ id, name, home }, index) =>
+      section([id, name].filter(Boolean).join(" · "), [
+        ["sign-in", signIns[index] ?? ""],
+        ["agy", processes(pool.status(id))],
+        ["home", home],
+      ]),
+    ),
+    section("What you can do", [
+      ["add, sign in", `${SIGN_IN}, or the account's own entry`],
+      ["sign out", "/logout"],
+      ["rename", "/agy accounts rename <id> <name>"],
+      ["remove", "/agy accounts remove <id>"],
+      ["quota", "/agy usage all"],
+    ]),
   ]);
-  call.say(
-    [
-      `Antigravity Accounts (${all.length}):`,
-      ...lines,
-      "",
-      `Add or sign in: ${SIGN_IN} (or the account's own entry)`,
-      "Sign out: /logout · Rename or remove: /agy accounts rename <id> <name> | remove <id> · Quota: /agy usage all",
-    ].join("\n"),
-  );
 }
 
 /** What `add` was given: an id, a number that stands for one, or only a name. */
@@ -148,13 +152,13 @@ async function remove(call: CommandCall, words: readonly string[]): Promise<void
   const { id, label, home } = account;
   const discard = account.isManaged ? homeRemoval(home) : undefined;
   const question = `${id} (${label}) will be unregistered from /model and its ACP processes stopped.`;
-  if (ctx.hasUI && !(await ctx.ui.confirm(`Remove Antigravity account ${id}?`, question))) return;
+  if (ctx.hasUI && !(await confirmChange(ctx, `Remove Antigravity account ${id}?`, question))) return;
   // While the question stood, another Pi may have removed the account, or given it another home.
   const current = runtime.accounts.find(id);
   if (current?.home !== home || current.label !== label)
     throw new UsageError("The account changed while removal was pending. Check /agy accounts and try again.");
   const moved = await leaveModelsOf(call, id);
-  await runtime.conversations.forgetAccount(id);
+  runtime.conversations.forgetAccount(id);
   await runtime.pool.disposeAccount(id);
   runtime.accounts.remove(account);
   runtime.providers.sync();
@@ -186,7 +190,7 @@ async function deleteHome(
   if (!isManaged) return `Its custom home ${home} is kept; delete it yourself if it is no longer needed.`;
   if (!discard) return "";
   const question = `Remove ${home} (saved OAuth token and AGY conversations for ${id})?`;
-  if (!isAgreed && !(ctx.hasUI && (await ctx.ui.confirm(`Delete local data for ${id}?`, question))))
+  if (!isAgreed && !(ctx.hasUI && (await confirmChange(ctx, `Delete local data for ${id}?`, question))))
     return `Local credentials and conversations remain in ${home}.`;
   if (runtime.accounts.all.some((other) => other.home === home))
     return "An account now uses this home. Kept its credentials and conversations.";

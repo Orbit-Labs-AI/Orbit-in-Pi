@@ -27,10 +27,16 @@ const INPUT_FAILURE = "The input field shows plain source until you run /reload,
 /** A picture of the input field without a renderer: its source stays. */
 const NOTHING = { lines: [], provisional: false };
 
+interface RendererHost {
+  openVisual(visual: VisualSource): void;
+  /** The input field is back after a menu of Pi, which may have changed its settings. */
+  returned?(): void;
+}
+
 /** Everything that draws rich content in one session: answers, prompts, the draft and the editor. */
 export class Renderer {
   readonly #scope: SessionScope;
-  readonly #openVisual: (visual: VisualSource) => void;
+  readonly #host: RendererHost;
   readonly #repaint = new Repaint((scope) => this.#paint(scope));
   readonly #adapter: ReturnType<typeof installAdapter>;
   readonly #input: ReturnType<typeof installRichInput>;
@@ -42,9 +48,9 @@ export class Renderer {
   #draft: ReturnType<typeof createDraftPreview> | undefined;
   #hinted = false;
 
-  constructor(scope: SessionScope, openVisual: (visual: VisualSource) => void) {
+  constructor(scope: SessionScope, host: RendererHost) {
     this.#scope = scope;
-    this.#openVisual = openVisual;
+    this.#host = host;
     const { ctx, surface } = scope;
     this.#thumbnails = new ThumbnailCache({
       cwd: ctx.cwd,
@@ -57,7 +63,7 @@ export class Renderer {
       images: () => surface.showImages,
       fullscreen: () => surface.fullscreen,
       placeholders: () => surface.placeholders,
-      rows: () => surface.screen?.terminal?.rows ?? 40,
+      rows: () => surface.height,
       theme: () => ctx.ui.theme.appearance,
       onChange: () => this.#repaint.request("waiting"),
       browser: () => scope.browser,
@@ -102,13 +108,13 @@ export class Renderer {
 
   /** Gives back the pictures the terminal holds, such as when nothing may be drawn any more. */
   releaseVisuals(): void {
+    this.#adapter.clearImages();
     this.#visuals.clear();
   }
 
   reset(): void {
     this.#math.clear();
     this.#thumbnails.clear();
-    this.#adapter.clearImages();
     this.releaseVisuals();
     this.refresh();
   }
@@ -193,12 +199,18 @@ export class Renderer {
     const { ctx, settings, surface } = this.#scope;
     return {
       enabled: () => settings.get("general.enabled"),
+      // On fullscreen exit Pi renders the transcript on a new main screen without starting it.
+      printingTranscript: () =>
+        surface.screen instanceof tui.TuiMainScreen && Reflect.get(surface.screen, "ownsTerminal") === false,
       images: () => surface.mathImages,
       placeholders: () => surface.placeholders,
       surface: () => surface.mode ?? "unknown",
+      columns: () => surface.columns,
+      drawing: (active) => surface.drawing(active),
       screen: () => surface.rows,
       gaveUp: () => this.refresh(),
       environmentChanged: () => this.#math.readmit(),
+      renewed: () => this.#visuals.renew(),
       warmMath: () => this.#math.prewarm(),
       visible: (component) => surface.visible(component),
       math: (request, visible, look) => this.#math.get(request, visible, look),
@@ -206,10 +218,11 @@ export class Renderer {
       diagrams: (streaming) => surface.diagrams(streaming),
       visual: (source, width, scope, pending, visible) =>
         this.#visuals.render(source, width, { scope, pending, visible }),
+      visualRows: (scope) => this.#visuals.roomIn(scope),
       clearVisual: (scope) => this.#visuals.clearScope(scope),
       openVisual: (color) => {
         const visual = this.#visuals.shownAs(color);
-        if (visual) this.#openVisual(visual);
+        if (visual) this.#host.openVisual(visual);
         return visual !== undefined;
       },
       thumbnail: (href, columns, aspect, visible) =>
@@ -244,7 +257,7 @@ export class Renderer {
       nativeEditor: () => this.#nativeEditor,
       sourceKey: () => (this.enabled ? this.#scope.shortcut("keys.source") : ""),
       theme: () => ({ ...getMarkdownTheme(), mark: (text) => ctx.ui.theme.fg("dim", text) }),
-      epoch: () => this.#adapter.epoch(),
+      epoch: () => `${this.#adapter.epoch()}:${this.#visuals.roomIn("input")}`,
       changed: () => this.#draft?.sync(),
       picture: (source, width) => this.#adapter.renderInput(() => this.#draft?.picture(source, width) ?? NOTHING),
       image: (path, width) => this.#adapter.renderInput(() => this.#draft?.image(path, width) ?? NOTHING),
@@ -253,7 +266,10 @@ export class Renderer {
         this.#visuals.retain("input", rows);
       },
       clear: () => this.#adapter.clearInput(),
-      invalidate: () => this.#draft?.invalidate(),
+      invalidate: () => {
+        this.#draft?.invalidate();
+        this.#host.returned?.();
+      },
       failed: (error) => this.#scope.notifySoon(`${INPUT_FAILURE} ${errorMessage(error, "Unknown error.")}`, "warning"),
     });
   }

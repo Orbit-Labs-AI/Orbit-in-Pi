@@ -14,16 +14,21 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { accountSessionKey } from "../accounts/account.ts";
 import type { AgyCli } from "../agy/cli.ts";
+import { parsePromptCommand } from "../agy/commands.ts";
 import { updateAgyDaily } from "../agy/updater.ts";
 import type { McpBridge } from "../bridge/bridge.ts";
+import { cancelDialogs } from "../dialogs/queue.ts";
 import type { AgyEvent } from "../entries.ts";
 import { MAX_HISTORY_IMAGES } from "../history/digest.ts";
+import { hasChip } from "../kit/prompt.ts";
+import type { SavedPanes } from "../kit/rex/saved.ts";
+import { errorMessage } from "../kit/text.ts";
 import type { QuotaTracker } from "../metrics/quota.ts";
 import type { UsageReports } from "../metrics/usage-reports.ts";
 import type { ModelCatalog } from "../models/catalog.ts";
 import type { AgyPanes } from "../panes/panes.ts";
 import { piSessionIdOf } from "../sessions/active.ts";
-import { currentConversation, NOTHING_SYNCED } from "../sessions/binding.ts";
+import { currentConversation } from "../sessions/binding.ts";
 import type { SessionStore } from "../sessions/store.ts";
 import type { TurnDisplay } from "../transcript/display.ts";
 import type { ActivityWidget } from "../transcript/widget.ts";
@@ -73,14 +78,19 @@ export class SessionEvents {
     this.#prewarm = new Prewarm(parts);
   }
 
-  async started({ reason }: SessionStartEvent, ctx: ExtensionContext): Promise<void> {
+  async started({ reason }: SessionStartEvent, ctx: ExtensionContext, saved: SavedPanes | undefined): Promise<void> {
     const { background, usage, swarms, bridge } = this.#parts;
     const id = piSessionIdOf(ctx);
     background.flush(id);
     usage.flush(id, ctx);
     if (reason === "new" || reason === "resume" || reason === "fork") await this.#leave(id);
+    const { panes, host } = this.#parts;
+    void panes.restore(ctx, saved).catch((error: unknown) => {
+      if (host.session.is(id))
+        host.session.notify("Could not restore the Swarm board: " + errorMessage(error), "warning");
+    });
     if (reason === "fork") await this.#forks.apply(ctx);
-    if (reason === "resume" || reason === "reload") swarms.resume(id);
+    else swarms.settle(id);
     if (ctx.mode === "tui") void this.#updateAgy();
     if (!this.#isOnAgy(ctx)) return;
     void bridge.ready();
@@ -99,9 +109,25 @@ export class SessionEvents {
     this.#forks.plan(event, ctx);
   }
 
-  input(event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> {
+  async input(event: InputEvent, ctx: ExtensionContext): Promise<InputEventResult> {
     this.#parts.background.flush(piSessionIdOf(ctx));
-    return this.#steering.input(event, ctx);
+    this.#parts.swarms.seen();
+    return (await this.#commandWhileBusy(event, ctx)) ?? this.#steering.input(event, ctx);
+  }
+
+  /** Steered into a turn, or beside other messages out of Pi's queue, a command would be text. */
+  async #commandWhileBusy(
+    { text, images, streamingBehavior }: InputEvent,
+    ctx: ExtensionContext,
+  ): Promise<InputEventResult | undefined> {
+    const { commands, host } = this.#parts;
+    if (!streamingBehavior || !this.#isOnAgy(ctx) || hasChip(text) || !parsePromptCommand(text)) return undefined;
+    try {
+      await commands.run(text, ctx, images);
+    } catch (error) {
+      host.session.notify(errorMessage(error), "warning");
+    }
+    return { action: "handled" };
   }
 
   modelSelected({ model, source }: ModelSelectEvent, ctx: ExtensionContext): void {
@@ -113,7 +139,7 @@ export class SessionEvents {
     if (source === "restore") return;
     void bridge.ready();
     if (ctx.isIdle()) this.#prewarmNow(ctx);
-    const isKnown = store.get(accountSessionKey(piSessionIdOf(ctx), model.provider)) !== undefined;
+    const isKnown = currentConversation(store.get(accountSessionKey(piSessionIdOf(ctx), model.provider))) !== undefined;
     const hasMessages = ctx.sessionManager.getEntries().some(({ type }) => type === "message");
     if (isKnown || !hasMessages) return;
     host.session.notify(
@@ -137,9 +163,11 @@ export class SessionEvents {
     this.#compactions.failed();
   }
 
-  async compacted(ctx: ExtensionContext): Promise<void> {
-    await this.#compactions.done(ctx);
-    this.#forgetPlans(piSessionIdOf(ctx));
+  compacted(ctx: ExtensionContext): void {
+    const id = piSessionIdOf(ctx);
+    this.#parts.swarms.settle(id);
+    this.#parts.conversations.startOver(id);
+    this.#parts.questions.forget(id);
   }
 
   async agentEnded(event: AgentEndEvent, ctx: ExtensionContext): Promise<void> {
@@ -148,7 +176,7 @@ export class SessionEvents {
     this.#writeHeld(ctx);
     // An error or an abort can leave AGY waiting for a tool of Pi's.
     await turns.callOff(id, "Pi agent turn ended");
-    if (swarms.runEnded(id)) widget.clearTools();
+    if (swarms.settle(id)) widget.clearTools();
     else widget.clear();
     questions.runEnded(event, ctx);
     // Without a terminal Pi may end now, before anyone looks again at what AGY's agents did.
@@ -158,26 +186,30 @@ export class SessionEvents {
   /** Pi is idle, and takes a new prompt only now. */
   async agentSettled({ aborted }: AgentSettledEvent, ctx: ExtensionContext): Promise<void> {
     const { commands, questions } = this.#parts;
+    const id = piSessionIdOf(ctx);
     this.#trackQuota(ctx);
-    if (aborted || (await commands.runNext(ctx))) this.#forgetPlans(piSessionIdOf(ctx), { keepsCommands: !aborted });
-    else await questions.ask(ctx);
+    if (aborted) {
+      commands.stopped(id);
+      questions.forget(id);
+    } else if (await questions.ask(ctx)) return;
+    await commands.runNext(ctx);
   }
 
   /** The user went to another branch, which AGY's conversations do not have: the next turn begins new ones with it. */
   async treeChanged({ newLeafId, oldLeafId }: SessionTreeEvent, ctx: ExtensionContext): Promise<void> {
     if (newLeafId === oldLeafId) return;
-    const { turns, conversations, store } = this.#parts;
+    const { turns, conversations, swarms, widget } = this.#parts;
     const id = piSessionIdOf(ctx);
     await turns.callOff(id, "Pi session tree navigation");
-    await this.#leave(id);
-    for (const binding of conversations.of(id)) {
-      if (!currentConversation(binding) && !binding.activeSwarmConvId) continue;
-      await conversations.close(binding);
-      store.patch(binding.piSessionId, { ...NOTHING_SYNCED, orchSessionId: undefined, activeSwarmConvId: undefined });
-    }
+    const isSwarmWorking = swarms.settle(id);
+    conversations.startOver(id);
+    if (!isSwarmWorking) await this.#leave(id);
+    this.#forgetPlans(id);
+    widget.clearTools();
   }
 
   async shutdown({ reason }: SessionShutdownEvent, ctx: ExtensionContext): Promise<void> {
+    if (ctx.hasUI) cancelDialogs(ctx.ui);
     const { display, widget, turns, conversations, store, dispose } = this.#parts;
     const id = piSessionIdOf(ctx);
     display.flush(id);
@@ -188,7 +220,7 @@ export class SessionEvents {
     }
     // AGY's processes stay warm for the next session.
     await turns.callOff(id, `Pi session ${reason}`);
-    for (const binding of conversations.of(id)) await conversations.close(binding);
+    for (const binding of conversations.of(id)) conversations.close(binding);
     await this.#leave(id);
     store.flush();
   }
@@ -196,7 +228,7 @@ export class SessionEvents {
   /** Forgets every conversation of a session, or of all: the next turn begins a new one. */
   async unbind(piSessionId?: string): Promise<void> {
     const { conversations } = this.#parts;
-    await conversations.forget(piSessionId);
+    conversations.forget(piSessionId);
     await this.#leave(piSessionId);
   }
 
@@ -209,9 +241,9 @@ export class SessionEvents {
     await panes.closeConversation();
   }
 
-  #forgetPlans(piSessionId?: string, { keepsCommands = false } = {}): void {
+  #forgetPlans(piSessionId?: string): void {
     this.#parts.questions.forget(piSessionId);
-    if (!keepsCommands) this.#parts.commands.forget(piSessionId);
+    this.#parts.commands.forget(piSessionId);
   }
 
   #writeHeld(ctx: ExtensionContext): readonly AgyEvent[] {

@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { AssistantMessage, AssistantMessageEvent, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  modeOf,
-  readObservation,
-  type AgentMode,
-  type AgentObservation,
-  type AgentObservationV2,
-  type AgentTarget,
-  type AnyObservation,
-} from "./contract/observation.ts";
+import { modeOf } from "./contract/observation.ts";
+import type {
+  AgentMode,
+  AgentObservation,
+  AgentObservationV2,
+  AgentTarget,
+  AnyObservation,
+} from "./kit/metrics/contract.ts";
+import { readObservation } from "./kit/metrics/observation.ts";
 import { isCount, isMeasure } from "./numbers.ts";
 import { StoredTurns } from "./recording/stored-turns.ts";
 import { isDeltaKind, ReasoningLead } from "./requests/request-meter.ts";

@@ -1,7 +1,7 @@
 import { statSync } from "node:fs";
 import { displayName } from "../files/names.ts";
 import { chipText, type Reference } from "../messages/chips.ts";
-import type { Quote } from "../replies/quote.ts";
+import type { Passage } from "../replies/reply.ts";
 import { documentItem, type CardItem, type PageItem, type PictureItem } from "../viewer/media.ts";
 import { isImage, type Attachment, type FileAttachment, type ImageAttachment } from "./attachment.ts";
 import { describeFile, describePicture, type PictureFacts } from "./describe.ts";
@@ -12,7 +12,8 @@ export type AttachmentItem = (PictureItem | PageItem | CardItem) & { readonly la
 export interface ChipTarget {
   readonly label: string;
   readonly path?: string | undefined;
-  readonly quote?: Quote;
+  readonly quote?: Passage;
+  readonly edit?: number;
 }
 
 /** A picture with the number of its chip and what is known about its file. */
@@ -47,7 +48,7 @@ export const itemOf = (item: ImageAttachment | FileAttachment): AttachmentItem =
 
 export const targetOf = (item: Attachment | Reference): ChipTarget => ({
   label: chipText(item),
-  ...("quote" in item ? { quote: item.quote } : { path: item.path }),
+  ...(item.kind === "reply" ? { edit: item.id } : { path: item.path }),
 });
 
 /** A file's caption in the transcript. The size is that of now: the file is not copied, so it may have changed. */

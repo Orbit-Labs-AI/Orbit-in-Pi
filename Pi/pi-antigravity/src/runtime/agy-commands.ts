@@ -1,128 +1,177 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Api, ImageContent, Model } from "@earendil-works/pi-ai";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Accounts } from "../accounts/accounts.ts";
-import { KNOWN_ACP_COMMANDS, needsArgument, parsePromptCommand } from "../agy/commands.ts";
-import type { AcpProfile } from "../agy/types.ts";
+import type { AcpAvailableCommand } from "../acp/types.ts";
+import { needsArgument, notOffered, offerText, parsePromptCommand } from "../agy/commands.ts";
 import type { PiHost } from "../host.ts";
 import { UsageError } from "../kit/command/hub.ts";
 import { errorMessage } from "../kit/text.ts";
 import { modelOn } from "../models/choice.ts";
+import type { AcpPool } from "../pool/pool.ts";
 import { piSessionIdOf } from "../sessions/active.ts";
+import { conversationRef } from "../sessions/binding.ts";
 import type { SettingsReader } from "../settings.ts";
 import type { ActivityWidget } from "../transcript/widget.ts";
+import type { Conversations } from "./conversations.ts";
 
-const SIGN_IN = "Run /login → Antigravity (AGY) · add account";
+const NO_ACCOUNT = "No Antigravity account is signed in. Run /login → Antigravity (AGY) · add account";
 
-/** A command for AGY that waits for the run of another model to end. */
-interface Queued {
+/** A waiting command or answer belongs to the account and model it started on. */
+export async function selectModel(
+  host: PiHost,
+  ctx: ExtensionContext,
+  model: Model<Api>,
+  label: string,
+): Promise<void> {
+  if (ctx.model?.provider === model.provider && ctx.model.id === model.id) return;
+  const name = `${model.provider}/${model.id}`;
+  if (!(await host.pi.setModel(model)))
+    throw new UsageError(`Could not switch to ${name} for ${label}. Select an Antigravity model with /model.`);
+  host.session.notify(`Switched model to ${name} for ${label}.`);
+}
+
+interface Command {
   readonly prompt: string;
+  readonly images: readonly ImageContent[];
   readonly label: string;
+  /** Any other provider's model would take it for text. */
   readonly model: Model<Api>;
+}
+
+interface Waiting extends Command {
+  /** The user gave it after Escape, while the run they had stopped was still ending. */
+  readonly isAfterStop: boolean;
 }
 
 interface AgyCommandOptions {
   readonly host: PiHost;
   readonly settings: SettingsReader;
   readonly accounts: Accounts;
+  readonly conversations: Pick<Conversations, "current">;
+  readonly pool: Pick<AcpPool, "commands" | "commandsOf">;
   readonly widget: Pick<ActivityWidget, "showCommand">;
 }
 
-/** Sends AGY's own commands, such as /boost, as prompts to an Antigravity model. */
+/** Sends AGY's own commands, such as /boost, as prompts to an Antigravity model: one at a time, each alone. */
 export class AgyCommands {
   readonly #options: AgyCommandOptions;
-  readonly #offered = new Map<AcpProfile, ReadonlySet<string>>();
-  readonly #queued = new Map<string, Queued[]>();
+  readonly #waiting = new Map<string, readonly Waiting[]>();
 
   constructor(options: AgyCommandOptions) {
     this.#options = options;
   }
 
-  setOffered(profile: AcpProfile, names: readonly string[]): void {
-    this.#offered.set(profile, new Set(names));
-  }
-
-  offers(profile: AcpProfile, name: string): boolean {
-    return this.#offered.get(profile)?.has(name) ?? KNOWN_ACP_COMMANDS[profile].includes(name);
-  }
-
-  /** Runs a command such as `/boost <task>`, or `/plan /boost <task>`. While Pi is busy it waits its turn. */
-  async run(prompt: string, ctx: ExtensionContext): Promise<void> {
-    const { host, accounts } = this.#options;
-    const label = this.#checked(prompt);
-    if (accounts.has(ctx.model?.provider)) {
-      if (ctx.isIdle()) this.#send({ prompt, label });
-      else {
-        host.pi.sendUserMessage(prompt, { expandPromptTemplates: false, deliverAs: "followUp" });
-        host.session.notify(`Queued ${label} as follow-up.`);
-      }
-      return;
-    }
-    const model = this.#defaultModel(ctx);
-    if (!model) throw new UsageError(`No Antigravity account is signed in. ${SIGN_IN} before running ${label}.`);
-    if (ctx.isIdle()) await this.#switchAndSend({ prompt, label, model });
-    else {
-      const id = piSessionIdOf(ctx);
-      this.#queued.set(id, [...(this.#queued.get(id) ?? []), { prompt, label, model }]);
-      host.session.notify(
-        `Deferred ${label}: will switch to ${model.provider}/${model.id} and run when the current turn ends.`,
+  /** What AGY offers this session in its own profile. Asking costs no turn, but AGY's process has to run for it. */
+  async offered(ctx: ExtensionContext): Promise<AcpAvailableCommand[]> {
+    const model = this.#modelFor(ctx);
+    if (!model) throw new UsageError(`${NO_ACCOUNT}.`);
+    const listed =
+      this.#known(piSessionIdOf(ctx), model.provider) ?? (await this.#options.pool.commands(model.provider, ctx.cwd));
+    if (!listed) throw new UsageError("AGY did not send its command list. You can still try /agy run <command>.");
+    // A skill that is in two places is listed twice; the first is the one AGY runs.
+    const byName = new Map(listed.toReversed().map((command) => [command.name, command]));
+    return [...byName.values()]
+      .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }))
+      .map((command) =>
+        command.input?.hint
+          ? { ...command, description: [command.input.hint, command.description].filter(Boolean).join(" · ") }
+          : command,
       );
-    }
   }
 
-  /** Sends what waited for the session to be idle; false when nothing was sent. */
+  /** Runs a command such as `/boost <task>`, or `/plan /boost <task>`. While Pi is busy it waits. */
+  async run(
+    prompt: string,
+    ctx: ExtensionContext & Partial<Pick<ExtensionCommandContext, "waitForIdle">>,
+    images: readonly ImageContent[] = [],
+  ): Promise<void> {
+    const asked = parsePromptCommand(prompt);
+    if (!asked) throw new UsageError("Usage: /agy run <command> [<task>]");
+    const label = asked.planned ? `/plan ${asked.command}` : asked.command;
+    if (needsArgument(asked) && !asked.args) throw new UsageError(`Usage: ${label} <task>`);
+    const model = this.#modelFor(ctx);
+    if (!model) throw new UsageError(`${NO_ACCOUNT} before running ${label}.`);
+    const id = piSessionIdOf(ctx);
+    const offered = this.#known(id, model.provider);
+    if (offered && !offered.some(({ name }) => `/${name}` === asked.command))
+      throw new UsageError(`${notOffered(asked.command)}\n${offerText(offered)}`);
+    const command = { prompt, images, label, model };
+    if (ctx.isIdle()) return this.#start(command, ctx);
+    const isAfterStop = ctx.signal?.aborted === true;
+    const waiting = this.#waiting.get(id);
+    this.#keep(id, [...(waiting ?? []), { ...command, isAfterStop }]);
+    this.#options.host.session.notify(`${label} waits, and starts on ${model.provider}/${model.id} once Pi is idle.`);
+    if (!waiting && ctx.waitForIdle) void this.#afterCompaction(ctx);
+  }
+
+  /** Starts the command that has waited longest; false when there is none. */
   async runNext(ctx: ExtensionContext): Promise<boolean> {
     const id = piSessionIdOf(ctx);
-    const [next, ...rest] = this.#queued.get(id) ?? [];
-    if (rest.length) this.#queued.set(id, rest);
-    else this.#queued.delete(id);
-    if (!next) return false;
+    const [next, ...rest] = this.#waiting.get(id) ?? [];
+    if (!next || !ctx.isIdle()) return false;
+    this.#keep(id, rest);
     try {
-      await this.#switchAndSend(next);
+      await this.#start(next, ctx);
       return true;
     } catch (error) {
       this.#options.host.session.notify(errorMessage(error), "warning");
-      return false;
+      return this.runNext(ctx);
     }
   }
 
+  /** Escape takes back what waited when it was pressed. */
+  stopped(piSessionId: string): void {
+    this.#drop(piSessionId, ({ isAfterStop }) => isAfterStop);
+  }
+
   forget(piSessionId?: string): void {
-    if (piSessionId === undefined) this.#queued.clear();
-    else this.#queued.delete(piSessionId);
+    for (const id of piSessionId === undefined ? [...this.#waiting.keys()] : [piSessionId]) this.#drop(id, () => false);
   }
 
-  /** The command's name for the user. Throws when it lacks its argument, or AGY does not have it. */
-  #checked(prompt: string): string {
-    const command = parsePromptCommand(prompt);
-    const name = command?.command ?? prompt;
-    const label = command?.planned ? `/plan ${name}` : name;
-    if (command && needsArgument(command) && !command.args) throw new UsageError(`Usage: ${label} <task>`);
-    if (!this.offers("orchestration", name.slice(1)))
-      throw new UsageError(
-        `This AGY does not offer ${name} over ACP, so it would arrive as plain text. Update AGY (\`agy update\`) or check /agy commands.`,
-      );
-    return label;
+  #drop(piSessionId: string, stays: (command: Waiting) => boolean): void {
+    const all = this.#waiting.get(piSessionId) ?? [];
+    const dropped = all.filter((command) => !stays(command)).map(({ label }) => label);
+    this.#keep(piSessionId, all.filter(stays));
+    if (dropped.length) this.#options.host.session.notify(`No longer waiting, and not sent: ${dropped.join(", ")}`);
   }
 
-  async #switchAndSend({ model, ...command }: Queued): Promise<void> {
-    const { host } = this.#options;
-    const name = `${model.provider}/${model.id}`;
-    if (!(await host.pi.setModel(model)))
-      throw new UsageError(
-        `Could not switch to ${name} for ${command.label}. Select an Antigravity model with /model.`,
-      );
-    host.session.notify(`Switched model to ${name} for ${command.label}.`);
-    this.#send(command);
+  #keep(piSessionId: string, commands: readonly Waiting[]): void {
+    if (commands.length) this.#waiting.set(piSessionId, commands);
+    else this.#waiting.delete(piSessionId);
   }
 
-  #send({ prompt, label }: Omit<Queued, "model">): void {
+  /** agent_settled tells of the end of a run; that of a compaction the user asked for, Pi tells only a command. */
+  async #afterCompaction(ctx: Parameters<AgyCommands["run"]>[1]): Promise<void> {
+    try {
+      await ctx.waitForIdle?.();
+      await this.runNext(ctx);
+    } catch {
+      // Pi has replaced the session, and what waited there is forgotten.
+    }
+  }
+
+  #known(piSessionId: string, accountId: string): readonly AcpAvailableCommand[] | undefined {
+    const { conversations, pool } = this.#options;
+    const binding = conversations.current(piSessionId, accountId);
+    const conversation = binding && conversationRef(binding, "orchestration");
+    return conversation?.accountId === accountId ? pool.commandsOf(conversation) : undefined;
+  }
+
+  async #start({ prompt, images, label, model }: Command, ctx: ExtensionContext): Promise<void> {
     const { host, widget } = this.#options;
+    await selectModel(host, ctx, model, label);
     widget.showCommand(label.slice(1));
-    host.pi.sendUserMessage(prompt, { expandPromptTemplates: false });
+    // Should a run have begun by now, Pi hands it back as input, and it waits again.
+    host.pi.sendUserMessage([{ type: "text", text: prompt }, ...images], {
+      expandPromptTemplates: false,
+      deliverAs: "followUp",
+    });
   }
 
-  /** The model the settings name, on the first account that has it; else the first of any account. */
-  #defaultModel({ modelRegistry }: ExtensionContext): Model<Api> | undefined {
+  /** The selected model when it is AGY's; else the one the settings name, on the first account that has it, or any. */
+  #modelFor({ model, modelRegistry }: ExtensionContext): Model<Api> | undefined {
     const { accounts, settings } = this.#options;
+    if (accounts.has(model?.provider)) return model;
     return modelOn(modelRegistry.getAvailable(), accounts.ids, [settings.get("model.default")]);
   }
 }

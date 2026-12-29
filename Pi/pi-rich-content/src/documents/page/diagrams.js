@@ -15,6 +15,8 @@
       if (/%%\{|^---\s*$/m.test(source)) throw new Error("Configuration directives are not enabled.");
       const result = await mermaid.render("pi-diagram-" + index, source);
       node.innerHTML = result.svg;
+      // For a reply to the diagram: the picture has only the words of its source.
+      node.dataset.source = source;
       node.dataset.rendered = "true";
     } catch {
       const message = document.createElement("p");

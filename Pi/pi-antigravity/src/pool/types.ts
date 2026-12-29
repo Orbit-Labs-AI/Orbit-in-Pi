@@ -28,6 +28,8 @@ export interface TurnRequest extends Partial<StrictPrompt> {
   readonly effort?: AgyEffort;
   readonly mode: AgyMode;
   readonly promptBlocks: AcpContentBlock[];
+  /** The command of AGY's that the prompt opens with, without its slash. It is not sent where AGY does not offer it. */
+  readonly command?: string;
   /** The prompt with all of the history, for when a new conversation has to take the place of the one asked for. */
   readonly resolveFreshPromptBlocks?: () => AcpContentBlock[];
   /** A request beside the session, such as a compaction summary; it does not tell what the session sends next. */

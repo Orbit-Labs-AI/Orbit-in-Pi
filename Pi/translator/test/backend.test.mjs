@@ -63,7 +63,7 @@ test("backend failure does not expose private stderr in the caller's transcript"
   });
 });
 
-test("a nonzero Pi exit retains a structured API failure for one retry, never arbitrary stderr", async (t) => {
+test("the failure a Pi process ends with is final and named, never its arbitrary stderr", async (t) => {
   fixture(
     t,
     `
@@ -79,14 +79,15 @@ test("a nonzero Pi exit retains a structured API failure for one retry, never ar
   const { translatePrompt } = await import("../shared/core.mjs");
   let calls = 0;
   const result = await translatePrompt("请检查", {
-    config: DEFAULTS,
+    config: { ...DEFAULTS, cacheEnabled: false },
     complete: () => {
       calls++;
-      return calls === 1 ? response : { stopReason: "stop", content: [{ type: "text", text: "Please check." }] };
+      return response;
     },
   });
-  assert.equal(calls, 2);
-  assert.equal(result.status, "translated");
+  assert.equal(calls, 1, "that Pi repeated the request itself");
+  assert.deepEqual([result.status, result.text], ["failed", undefined]);
+  assert.match(result.error, /HTTP 503 fixture unavailable/);
 });
 
 test("backend malformed output fails instead of fabricating an assistant result", async (t) => {

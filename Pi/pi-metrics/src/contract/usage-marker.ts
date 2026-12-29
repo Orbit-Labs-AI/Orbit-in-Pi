@@ -1,23 +1,6 @@
 import { isRecord } from "../kit/json.ts";
-import { isAmount, isCount } from "../numbers.ts";
-import { matching, orNull, Shape } from "./shape.ts";
-
-/** What a producer puts on an assistant message as `orbitUsage`. */
-export const USAGE_MARKER = "orbit.pi-metrics.usage.v1";
-const MAX_PARTS = 64;
-
-/** One model's share of a reply that several models made, as its producer reports it. */
-export interface UsagePart {
-  provider: string;
-  model: string;
-  role: string | null;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  reasoning: number;
-  costUsd: number | null;
-}
+import { MAX_USAGE_PARTS, USAGE_MARKER, type UsageMarker, type UsagePart } from "../kit/metrics/contract.ts";
+import { isAmount, isCount, matching, orNull, Shape } from "../kit/shape.ts";
 
 const PART = new Shape<UsagePart>({
   required: {
@@ -45,7 +28,7 @@ function markerOf(message: MarkedMessage): Record<string, unknown> | undefined {
   return isRecord(marker) && marker.contract === USAGE_MARKER ? marker : undefined;
 }
 
-export function declaredUsage(message: MarkedMessage): "exact" | "synthetic" | undefined {
+export function declaredUsage(message: MarkedMessage): UsageMarker["kind"] | undefined {
   const kind = markerOf(message)?.kind;
   return kind === "exact" || kind === "synthetic" ? kind : undefined;
 }
@@ -54,14 +37,14 @@ function usagePart(raw: unknown): UsagePart | undefined {
   if (!isRecord(raw)) return undefined;
   const filled = { ...raw, role: raw.role ?? null, reasoning: raw.reasoning ?? 0, costUsd: raw.costUsd ?? null };
   if (!PART.accepts(filled)) return undefined;
-  const part = PART.pick(filled as unknown as UsagePart);
+  const part = PART.pick(filled);
   return part.reasoning <= part.output ? part : undefined;
 }
 
 /** The parts of an exact reply; undefined unless all of them are valid and add up to its usage. */
 export function declaredParts(message: MarkedMessage): UsagePart[] | undefined {
   const raw = declaredUsage(message) === "exact" ? markerOf(message)?.parts : undefined;
-  if (!Array.isArray(raw) || !raw.length || raw.length > MAX_PARTS) return undefined;
+  if (!Array.isArray(raw) || !raw.length || raw.length > MAX_USAGE_PARTS) return undefined;
   const parts = raw.flatMap((part) => usagePart(part) ?? []);
   const complete = parts.length === raw.length;
   const { usage = {} } = message;

@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { basename } from "node:path";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import * as tui from "@earendil-works/pi-tui";
-import { ARTIFACT_TOOL, type ArtifactDetails } from "../artifacts/report.ts";
+import { artifactIn, type ArtifactPage } from "../artifacts/report.ts";
 import { displayName, displayPath } from "../files/names.ts";
 import { fileType } from "../files/types.ts";
 import { formatBytes } from "../kit/text.ts";
@@ -52,6 +52,9 @@ export interface CardItem extends Item {
   readonly detail: string;
 }
 export type MediaItem = PictureItem | DiagramItem | LinkItem | PageItem | CardItem;
+
+/** A page the model showed belongs to its chat and can send to it. One the user opened by its path does not. */
+export const isArtifact = (item: MediaItem): boolean => item.kind === "page" && item.generated !== undefined;
 
 /** The item for a file, or one that says why there is no preview. */
 export function documentItem(path: string, title = displayName(path), key = `page:${path}`): PageItem | CardItem {
@@ -126,11 +129,22 @@ export function markdownMedia(id: string, markdown: string): MediaItem[] {
   });
 }
 
-function artifactOf(id: string, details: unknown, content: Content): PageItem | undefined {
-  const { title, path, generated } = (details ?? {}) as Partial<ArtifactDetails>;
-  if (typeof title !== "string" || typeof path !== "string") return undefined;
-  const shown = pictures(id, content, () => title).map(({ data }) => data);
-  return { kind: "page", key: `page:${path}`, title, path, pictures: shown, generated: generated === true };
+export function artifactItem({ file, title, generated }: ArtifactPage): PageItem {
+  return { kind: "page", key: `page:${file}`, title, path: file, pictures: [], generated };
+}
+
+function artifactOf(entry: SessionEntry): PageItem | undefined {
+  const page = artifactIn(entry);
+  return page && artifactItem({ file: page.path, title: page.title, generated: page.generated });
+}
+
+/** No gallery walk, attachment numbering or picture decoding just to restore a title. */
+export function latestArtifact(entries: readonly SessionEntry[]): PageItem | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const page = artifactOf(entries[i]!);
+    if (page) return page;
+  }
+  return;
 }
 
 /** The same labels identify a clicked chip and its position in the gallery, even for identical files. */
@@ -163,9 +177,10 @@ function entryMedia(entry: SessionEntry, replied: Replied | undefined, numbers: 
       block.type === "text" ? markdownMedia(`${entry.id}:${index}`, block.text) : [],
     );
   if (message.role !== "toolResult") return [];
-  const { content, details, toolName } = message;
-  const page = toolName === ARTIFACT_TOOL ? artifactOf(entry.id, details, content) : undefined;
-  return page ? [page] : pictures(entry.id, content, () => `Picture from ${toolName}`);
+  const { content, toolName } = message;
+  const page = artifactOf(entry);
+  if (!page) return pictures(entry.id, content, () => `Picture from ${toolName}`);
+  return [{ ...page, pictures: pictures(entry.id, content, () => page.title).map(({ data }) => data) }];
 }
 
 /** Everything the session has shown, in order. An artifact stands once, where it was shown last. */

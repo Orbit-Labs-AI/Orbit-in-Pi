@@ -57,7 +57,7 @@ function agents() {
     totalAgents: 8,
     activeAgents: 2,
     rejectedEvents: 0,
-    byMode,
+    byMode: byMode.map(({ tokens: _tokens, cacheHitPct: _hit, completed: _done, ...row }) => row),
     nodes: [
       worker("main", "main", "Main Session", 1180, 84.2, { source: "pi" }),
       worker("swarm", "worker-1", "perf-architect", 920, 91.5, { toolCallId: "tc-swarm-1", childSessionId: "child-1" }),
@@ -71,8 +71,8 @@ function agents() {
   };
 }
 
-function category(key, label, tokens, pct, items = [], cacheStatus = "cached") {
-  return { key, label, tokens, pct, items, cacheStatus, rawChars: tokens * 4 };
+function category(key, label, tokens, items = []) {
+  return { key, label, rawChars: tokens * 4, shared: items.filter(({ isShared }) => isShared).length, items };
 }
 
 function block(blockId, name, badge, tokens) {
@@ -81,11 +81,10 @@ function block(blockId, name, badge, tokens) {
     blockId,
     name,
     badge,
-    tokens,
     rawChars: tokens * 4,
     isHarness: isEphemeral || badge === "harness",
     isEphemeral,
-    cacheStatus: isEphemeral ? "fresh" : "cached",
+    isShared: !isEphemeral,
   };
 }
 
@@ -135,28 +134,23 @@ export function makeRichSnapshot(version = 1) {
     version,
     listTotals: { turns: 3, points: 3, events: 3, codemode: 1 },
     session: {
-      sessionId: "sess-demo-1",
       sessionName: "Label the garden map\x1b]2;hostile\x07",
       cwd: "/fixture/garden",
       gitBranch: "map-labels",
       status: "working",
-      activeMode: "tui",
-      updatedAtMs: 1_770_000_000_000,
+      appearance: "dark",
       recordingError: false,
     },
     model: {
       provider: "anthropic",
       id: "claude-opus-5-5",
-      name: "Claude Opus 5.5",
       responseModel: "claude-opus-5-5-20261101",
-      api: "anthropic-messages",
       thinkingLevel: "xhigh",
       providerThinkingLevel: "max",
-      thinkingBudget: 32000,
       contextWindow: 512000,
       maxTokens: 32000,
       reserveTokens: 16384,
-      isSubscription: true,
+      billing: "plan",
       costSource: "catalog",
       rates: {
         input: 4.0,
@@ -166,7 +160,6 @@ export function makeRichSnapshot(version = 1) {
         cacheWrite1h: 8.0,
         imageOutput: 40.0,
         activeTierAbove: 200000,
-        tiers: [{ inputTokensAbove: 200000, input: 8.0, output: 30.0, cacheRead: 0.4, cacheWrite: 10.0, active: true }],
       },
       promptCache: { shortTtlMs: 300_000, longTtlMs: 3_600_000 },
       settings: { codemodeMode: "only", cacheWarming: "auto", autoCompaction: true },
@@ -205,16 +198,8 @@ export function makeRichSnapshot(version = 1) {
         totalTokens: 340500,
         cost: 0.76,
       },
-      translator: {
-        attempts: 4,
-        reported: 3,
-        unreported: 1,
-        totals: { input: 1200, output: 800, cacheRead: 0, cacheWrite: 0, cost: 0.004 },
-        invalid: 0,
-        duplicates: 0,
-        conflicts: 0,
-      },
       latency: {
+        waitingMs: null,
         activeTtftMs: 420,
         latestTtftMs: 1180,
         meanTtftMs: 1450,
@@ -243,8 +228,6 @@ export function makeRichSnapshot(version = 1) {
         misses: { eviction: 1, partial: 1, idle_ttl: 0, model_switch: 1 },
         hitSteps: 6,
         eligibleSteps: 8,
-        lastCallAtMs: 1_770_000_000_000,
-        cacheTtlMs: 300_000,
       },
       perModel: [
         {
@@ -253,12 +236,9 @@ export function makeRichSnapshot(version = 1) {
           requests: 6,
           input: 38000,
           output: 15000,
-          reasoning: 5500,
           cacheRead: 195000,
           cacheWrite: 22000,
           costUsd: 0.59,
-          cacheMissExtraUsd: 0.04,
-          rates: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
         },
         {
           provider: "google",
@@ -266,12 +246,9 @@ export function makeRichSnapshot(version = 1) {
           requests: 2,
           input: 4000,
           output: 3000,
-          reasoning: 1000,
           cacheRead: 15000,
           cacheWrite: 2000,
           costUsd: 0.052,
-          cacheMissExtraUsd: 0.007,
-          rates: { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
         },
       ],
       httpErrors: [
@@ -283,40 +260,55 @@ export function makeRichSnapshot(version = 1) {
     context: {
       usedTokens: 128400,
       contextWindow: 512000,
-      compactionLimit: 495616,
       remainingTokens: 383600,
       toCompactionTokens: 367216,
       percent: 25.1,
-      calibrated: true,
+      isEstimated: false,
       cacheBoundaryTokens: 108000,
+    },
+    contents: {
       categories: [
-        category("system_prompt", "System Prompt", 6200, 4.8, [block("sys:preamble", "preamble", "system", 4800)]),
-        category("rules_context", "Rules & Project Context", 4100, 3.2, [
+        category("system_prompt", "System Prompt", 6200, [block("sys:preamble", "preamble", "system", 4800)]),
+        category("rules_context", "Rules & Project Context", 4100, [
           block("sys:agents-md", "/fixture/AGENTS.md", "rules", 4100),
         ]),
-        category("skills", "Skills", 1900, 1.5, [block("sys:skills", "available_skills (4)", "skills", 1900)]),
-        category("tool_defs", "Tool & Codemode Defs", 9500, 7.4, [
+        category("skills", "Skills", 1900, [block("sys:skills", "available_skills (4)", "skills", 1900)]),
+        category("tool_defs", "Tool & Codemode Defs", 9500, [
           block("sys:codemode", "codemode (only mode)", "codemode", 9500),
         ]),
-        category(
-          "harness_injected",
-          "Harness-Injected Context",
-          3800,
-          3,
-          [
-            block("sys:rex_terminal", "rex_terminal section", "harness", 2400),
-            block("ephem:reminder-1", "ephemeral context hook", "ephemeral", 1400),
-          ],
-          "mixed",
-        ),
-        category("user_messages", "User Messages", 14200, 11.1),
-        category("assistant_text", "Assistant Text", 21300, 16.6),
-        category("assistant_thinking", "Thinking / Reasoning", 18400, 14.3),
-        category("tool_calls_results", "Tool Calls & Results", 44000, 34.3, [], "mixed"),
-        category("summaries", "Compaction Summaries", 5000, 3.9),
+        category("harness_injected", "Harness-Injected Context", 3800, [
+          block("sys:rex_terminal", "rex_terminal section", "harness", 2400),
+          block("ephem:reminder-1", "ephemeral context hook", "ephemeral", 1400),
+        ]),
+        category("user_messages", "User Messages", 14200, [block("msg:1", "User #1: Add 中文 labels", "user", 14200)]),
+        category("assistant_text", "Assistant Text", 21300, [block("msg:2:text", "Assistant #2", "assistant", 21300)]),
+        category("assistant_thinking", "Thinking / Reasoning", 18400, [
+          block("msg:2:thinking", "Thinking #2", "thinking", 18400),
+        ]),
+        category("tool_calls_results", "Tool Calls & Results", 44000, [
+          block("msg:2:tools", "Tool Calls #2", "toolCall", 900),
+          { ...block("msg:3", "Result: codemode #3", "codemode", 43100), isShared: false },
+        ]),
+        category("summaries", "Compaction Summaries", 5000, [
+          block("msg:0", "Compaction Summary #0", "compaction", 5000),
+        ]),
       ],
       deferred: [
-        { key: "deferred_tools", label: "Hidden direct tools (codemode=only)", tokens: 6400, count: 14, items: [] },
+        {
+          key: "inactive_tools",
+          label: "Tools",
+          rawChars: 22400,
+          items: Array.from({ length: 14 }, (_, i) => ({ name: `tool_${i + 1}`, badge: "hidden", rawChars: 1600 })),
+        },
+        {
+          key: "deferred_skills",
+          label: "Skills and prompts",
+          rawChars: 3200,
+          items: [
+            { name: "skill:pdf", badge: "skill", rawChars: 2400 },
+            { name: "review", badge: "prompt", rawChars: 800 },
+          ],
+        },
       ],
     },
     turns: [
@@ -350,7 +342,6 @@ export function makeRichSnapshot(version = 1) {
           cacheWrite: 32000,
           output: 2400,
           reasoning: 900,
-          contextUsed: 64000,
           costUsd: 0.19,
           ttftMs: 2450,
           streamMs: 28000,
@@ -368,7 +359,6 @@ export function makeRichSnapshot(version = 1) {
           cacheWrite: 4000,
           output: 3100,
           reasoning: 1200,
-          contextUsed: 70200,
           costUsd: 0.11,
           ttftMs: 980,
           streamMs: 35000,
@@ -386,7 +376,6 @@ export function makeRichSnapshot(version = 1) {
           cacheWrite: 0,
           output: 1800,
           reasoning: 600,
-          contextUsed: 37000,
           costUsd: 0.08,
           ttftMs: 1620,
           streamMs: 21000,
@@ -404,7 +393,6 @@ export function makeRichSnapshot(version = 1) {
           kind: "retry_http",
           label: "HTTP 429 retry",
           detail: "Provider rate-limit attempt",
-          severity: "warn",
         },
         {
           id: "ev-2",
@@ -413,7 +401,6 @@ export function makeRichSnapshot(version = 1) {
           kind: "compaction",
           label: "Context compacted",
           detail: "70.2k → 37.0k tokens",
-          severity: "info",
         },
         {
           id: "ev-3",
@@ -422,7 +409,6 @@ export function makeRichSnapshot(version = 1) {
           kind: "model_switch",
           label: "Model switch",
           detail: "claude-opus-5-5 → gemini-3.8-flash",
-          severity: "warn",
         },
       ],
     },
@@ -437,9 +423,7 @@ export function makeRichSnapshot(version = 1) {
       executions: [
         {
           callId: "cm-1",
-          turnIndex: 2,
           startedAtMs: 1_769_999_915_000,
-          endedAtMs: null,
           wallMs: 2400,
           totalWorkMs: 6850,
           peakConcurrency: 4,

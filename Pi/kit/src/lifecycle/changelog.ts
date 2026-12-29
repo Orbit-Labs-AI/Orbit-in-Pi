@@ -25,22 +25,51 @@ export function changelogSections(text: string): ChangelogSection[] {
 }
 
 /** The notes of the releases after `from` up to `to`, with the package name in each heading as Pi shows them. */
-export function changelogBetween(text: string, from: string, to: string, packageName: string): string {
+export function changelogBetween(
+  text: string,
+  from: string,
+  to: string,
+  packageName: string,
+  select?: (version: string, markdown: string) => string | undefined,
+): string {
   const compare = releaseOrder(text);
   return changelogSections(text)
     .filter(({ version }) => compare(version, from) > 0 && compare(version, to) <= 0)
-    .map(({ markdown }) => markdown.replace(/^##\s+/, `## ${packageName} `))
+    .flatMap(({ version, markdown }) => {
+      const notes = select ? select(version, markdown) : markdown;
+      return notes ? [notes.replace(/^##\s+/, `## ${packageName} `)] : [];
+    })
     .join("\n\n");
 }
 
-export function condensedNotes(markdown: string, maxLines = 24): string {
-  const lines = markdown
-    .split("\n")
-    .filter((line) => /^(?:##+ |- )/.test(line))
-    .map((line) => line.replace(/^##\s+\S+\s+|^###\s+/, "").replaceAll("**", ""))
-    .map((line) => (line.length > 160 ? `${line.slice(0, 157)}…` : line));
-  if (lines.length <= maxLines) return lines.join("\n");
-  return [...lines.slice(0, maxLines), `… ${lines.length - maxLines} more in CHANGELOG.md`].join("\n");
+export interface ReleaseNotes {
+  readonly summary: string;
+  readonly full?: string;
+}
+
+/** The bundle nests each plugin's topics under its name. Keep the first note per plugin (per topic on its own). */
+export function condensedNotes(markdown: string): ReleaseNotes {
+  const full = markdown
+    .replace(/^## +\S+ +|^#{3,} +/gm, "")
+    .replaceAll("**", "")
+    .trim();
+  const lines = full.split("\n").filter(Boolean);
+  if (lines.length <= 24 && lines.every((line) => line.length <= 160)) return { summary: lines.join("\n") };
+
+  const highlights = new Map<string, string>();
+  let section = "";
+  for (const line of markdown.split("\n")) {
+    if (line.startsWith("## ")) section = "";
+    if (line.startsWith("### ")) section = line.slice(4).replace(/ +\d+\.\d+\.\d+$/, "");
+    if (!line.startsWith("- ") || highlights.has(section)) continue;
+    const note = line
+      .slice(2)
+      .replaceAll("**", "")
+      .replace(/([.!?]) .*/, "$1");
+    const short = note.length > 160 ? `${note.slice(0, 157)}…` : note;
+    highlights.set(section, section ? `- ${section}: ${short}` : `- ${short}`);
+  }
+  return highlights.size ? { summary: [...highlights.values()].join("\n"), full } : { summary: full };
 }
 
 const BLOCK = 512;

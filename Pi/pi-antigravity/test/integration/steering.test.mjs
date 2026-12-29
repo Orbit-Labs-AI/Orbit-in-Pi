@@ -59,6 +59,28 @@ test("a steer is not sent to AGY again, but another model reads it in the histor
   assert.match(pi.agy.prompts.at(-1), /use tabs/, "AGY's other conversation has not heard it");
 });
 
+for (const [how, end] of [
+  ["because it ended just then", { dies: true }],
+  ["because it refused the prompt", { error: { code: -32000, message: "503 overloaded" } }],
+])
+  test(`a steer that AGY never took, ${how}, goes along with the next prompt, once`, async (t) => {
+    const { pi, run } = await whileAgyWrites(t, {
+      scenario: {
+        prompts: [
+          { updates: [says("Part one. ")], hold: true },
+          { unstored: true, ...end },
+        ],
+      },
+    });
+    await pi.say("use tabs");
+    await run;
+    assert.equal(pi.replies.at(-1).stopReason, "error");
+    await pi.ask("go on");
+    assert.equal(pi.agy.prompts.at(-1), "use tabs\n\ngo on");
+    await pi.ask("and now?");
+    assert.equal(pi.agy.prompts.at(-1), "and now?");
+  });
+
 for (const mode of ["concurrent", "interrupt"])
   test(`while AGY waits for Pi's tool, a steer goes along with the result, once (${mode})`, async (t) => {
     const steer = (api) =>
@@ -81,11 +103,15 @@ for (const mode of ["concurrent", "interrupt"])
     assert.equal(pi.answer.match(/skip the slow test/g).length, 1);
   });
 
-test("a steer with attachment chips is left to Pi, which attaches what they stand for", async (t) => {
-  const { pi, run } = await whileAgyWrites(t);
-  await pi.say("look at [PDF #1]");
-  assert.equal(pi.agy.requests("session/prompt").length, 1);
-  assert.equal(pi.session.pendingMessageCount, 1);
-  await pi.session.abort();
-  await run;
-});
+for (const chip of ["[PDF #1]", "[Reply #1]", "[Reply#2]"])
+  test(`a steer with ${chip} waits for Pi to attach what it stands for`, async (t) => {
+    const { pi, run } = await whileAgyWrites(t);
+    try {
+      await pi.say("look at " + chip);
+      assert.equal(pi.agy.requests("session/prompt").length, 1);
+      assert.equal(pi.session.pendingMessageCount, 1);
+    } finally {
+      await pi.session.abort();
+      await run;
+    }
+  });

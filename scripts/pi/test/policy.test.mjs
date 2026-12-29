@@ -106,6 +106,20 @@ test("the manifest has the names, the three scripts and the shipped files of the
   assert.doesNotMatch(files, /claude-plugin/);
 });
 
+test("a package with its own test script still reads the kit it links", (t) => {
+  const pi = join(plugin(t), "..");
+  const kit = writeFiles(join(pi, "kit"), { "src/prompt.ts": "export const chip = 1, unused = 2;\n" });
+  const guest = writeFiles(join(pi, "translator"), {
+    "package.json": { scripts: { test: "node --test" } },
+    "pi/input.mjs": 'import { chip } from "../src/kit/prompt.ts";\nexport default chip;\n',
+  });
+  mkdirSync(join(guest, "src"));
+  symlinkSync("../../kit/src", join(guest, "src", "kit"));
+  const issues = found(kit, "source/dead-export");
+  assert.equal(issues.length, 1);
+  assert.match(said(issues), /Nothing imports unused/);
+});
+
 test("the kit is linked, never copied, and the identity comes from the manifest", (t) => {
   const tool = plugin(t);
   rmSync(join(tool, "src", "kit"));
@@ -145,6 +159,8 @@ test("a module imports what lies below it, and a neighbour only where architectu
     "src/tasks/tasks.ts": "export const tasks = 1;\n",
   });
   assert.equal(said(found(tool, "architecture")), "src/gone does not exist.");
+  writeFiles(tool, { "src/pane/pane.ts": "export const pane = 1;\n" });
+  assert.match(said(found(tool, "architecture")), /src\/pane no longer imports src\/tasks/);
 });
 
 test("a cycle is reported as the way round", () => {
