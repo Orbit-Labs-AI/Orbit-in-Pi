@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { host } from "../host.mjs";
 import { cleanUp } from "./cleanup.mjs";
@@ -144,6 +146,9 @@ export class Terminal {
     }
     const patience = Date.now() + 3000;
     while (this.#program && signal(this.#program, Date.now() > patience ? "SIGKILL" : 0)) await delay(20);
+    // tmux itself leaves the file of a private socket behind.
+    const { TMUX_TMPDIR = "/tmp" } = this.#options.env;
+    rmSync(join(TMUX_TMPDIR, `tmux-${process.getuid()}`, this.#socket), { force: true });
   }
 
   #state(name) {

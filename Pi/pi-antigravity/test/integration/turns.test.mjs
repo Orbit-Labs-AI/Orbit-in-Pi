@@ -145,9 +145,11 @@ test("a prompt change while Pi runs tools goes with the last result, once and ap
   });
   await pi.ask("run them");
   const replies = pi.replies.map(({ content }) => content.map(({ text }) => text).join(""));
-  assert.match(replies[1], /PI SYSTEM PROMPT UPDATE[^]*weather of a city[^]*USER STEERING MESSAGE[^]*use metric units/);
+  // The parallel calls can reach Pi in two batches. AGY must see the update before asking for the third call.
+  const update = replies.slice(1, -1).find((text) => text.includes("PI SYSTEM PROMPT UPDATE"));
+  assert.match(update, /PI SYSTEM PROMPT UPDATE[^]*weather of a city[^]*USER STEERING MESSAGE[^]*use metric units/);
   assert.equal(replies.join("").match(/weather of a city/g).length, 1);
-  assert.match(replies[1], /inside the pi coding agent harness/);
+  assert.match(update, /inside the pi coding agent harness/);
   await pi.ask("next");
   assert.deepEqual(pi.agy.prompts, ["run them", "next"]);
 });
@@ -290,6 +292,12 @@ test("a call of Pi's tools leaves no card, whatever number AGY gave their server
             }),
             toolUpdate("b1", "completed", { rawOutput: "done" }),
             { ...call({ name: "mcp_pi-bridge_codemode" }), toolCallId: "b2" },
+            call({
+              toolCallId: "b3",
+              name: "call_mcp_tool",
+              rawInput: { serverName: "pi-bridge", toolName: "codemode", arguments: { code: "1" } },
+            }),
+            toolUpdate("b3", "completed", { rawOutput: "done" }),
             says("ok"),
           ],
         },

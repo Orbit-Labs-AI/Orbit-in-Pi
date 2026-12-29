@@ -2,6 +2,7 @@ import { plainLine } from "../kit/text.ts";
 import { asRecord, asString } from "../values.ts";
 import { parsePermissionRequest } from "./decode.ts";
 import { invalidForm, parseForm } from "./forms.ts";
+import type { SessionOptions } from "./session-options.ts";
 import { askQuestionsOf } from "./tool-details.ts";
 import type { ActiveTurn } from "./turn.ts";
 import type {
@@ -99,13 +100,15 @@ export async function answerRequest(
 export class ClientRequests {
   readonly listener: ConversationListener;
   readonly #conversation: ConversationRef;
+  readonly #options: SessionOptions;
   readonly #pending = new Map<string, AskQuestionItem[] | "handled">();
   #lifetime = new AbortController();
   #turn = new AbortController();
 
-  constructor(listener: ConversationListener, conversation: ConversationRef) {
+  constructor(listener: ConversationListener, conversation: ConversationRef, options: SessionOptions) {
     this.listener = listener;
     this.#conversation = conversation;
+    this.#options = options;
   }
 
   /** Withdraws a request. A worker goes on after its coordinator's turn, and so does what it asks. */
@@ -130,7 +133,7 @@ export class ClientRequests {
     const source = [`${who} · ${accountId} · ${profile}`, `Conversation: ${root}`, ...(tool ? [`Call: ${tool}`] : [])]
       .map(plainLine)
       .join("\n");
-    return { signal, source };
+    return { signal, source, mode: this.#options.mode };
   }
 
   track(event: AcpUpdateEvent): void {

@@ -18,9 +18,7 @@ function visible(text: string): string {
 }
 
 function reviewLine({ decision, mode, trigger = {} }: AcpAutoReviewMeta): string {
-  const reason = trimmedString(trigger.reason) ?? trimmedString(trigger.message);
-  const named = [trimmedString(trigger.type), trimmedString(trigger.rule), reason].filter(Boolean).join(": ");
-  const why = named || (Object.keys(trigger).length ? JSON.stringify(trigger) : "");
+  const why = [trimmedString(trigger.type), trimmedString(trigger.detail)].filter(Boolean).join(": ");
   const shownMode = trimmedString(mode) ? ` [${mode}]` : "";
   return `autoReview: ${trimmedString(decision) ?? "escalated"}${shownMode}${why && ` · ${why}`}`;
 }
@@ -66,10 +64,7 @@ function describeRequest({ toolCall = {}, autoReview }: AcpPermissionRequest): {
   const command = take(args, COMMAND_ARGUMENTS);
   const target = take(args, PATH_ARGUMENTS);
   const name = trimmedString(toolCall.name);
-  const title =
-    toolCall.title === command || (toolCall.hasAlternateInput && command !== undefined)
-      ? undefined
-      : trimmedString(toolCall.title);
+  const title = toolCall.title === command ? undefined : trimmedString(toolCall.title);
   const asked = title ?? name ?? toolCall.kind ?? "Tool action";
   const tool = title && name && name !== title ? ` (${name})` : "";
   const lines = [

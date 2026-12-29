@@ -56,6 +56,7 @@ let lockedCalls = scenario.locked ?? 0;
 
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const update = (sessionId, payload) => {
+  if (payload.sessionUpdate === "current_mode_update") stateOf(sessionId).mode = payload.currentModeId;
   send({ method: "session/update", params: { sessionId, update: payload } });
   if (payload.sessionUpdate === "available_commands_update") log("sent", payload);
 };
@@ -180,14 +181,45 @@ async function callTool(sessionId, name, args, signal) {
   return (result?.content ?? []).map((block) => block.text ?? "").join("");
 }
 
+const PERMISSION = "session/request_permission";
+/** What AGY 1.6.4 offers for everything but the use of the computer. */
+const CHOICES = [
+  { optionId: "allow", name: "Allow", kind: "allow_once" },
+  { optionId: "deny", name: "Deny", kind: "reject_once" },
+];
+let nextCall = 0;
 let nextRequest = 0;
 
+/** A call as AGY 1.6.4 writes it, in its news and in a request for permission: with the arguments under two names. */
+const callOf = ({ args = {}, ...call }) => ({ toolCallId: `call_${++nextCall}`, args, ...call, rawInput: args });
+
+/** Its verdict, which it gives in these two modes for every call it asks about, also when nothing singles it out. */
+function verdictOf(sessionId, trigger = { type: "default_fallback" }) {
+  const { mode } = stateOf(sessionId);
+  if (mode !== "accept-edits" && mode !== "auto") return {};
+  return { _meta: { antigravity: { autoReview: { decision: "escalated", mode, trigger } } } };
+}
+
+/** A scenario says only what is different from the usual request. */
+const permissionParams = (sessionId, { toolCall, options = CHOICES, trigger, ...others }) => ({
+  toolCall: { sessionUpdate: "tool_call", status: "pending", ...callOf(toolCall) },
+  options,
+  ...verdictOf(sessionId, trigger),
+  ...others,
+});
+
 function askClient(sessionId, { id = `ask-${++nextRequest}`, method, params, cancel, repeat }) {
-  const request = { id, method, params: { sessionId, ...params } };
+  const asked = method === PERMISSION ? permissionParams(sessionId, params) : params;
+  const request = { id, method, params: { sessionId, ...asked } };
   if (repeat) process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...request })}\n`.repeat(2));
   else send(request);
   if (cancel) setTimeout(() => send({ method: "$/cancel_request", params: { requestId: id } }), 50);
   return new Promise((resolve) => waiting.set(id, resolve));
+}
+
+async function askPermission(sessionId, params) {
+  const { result } = await askClient(sessionId, { method: PERMISSION, params });
+  return result.outcome.optionId ?? result.outcome.outcome;
 }
 
 /** The first script for this prompt that no process has played yet. */
@@ -237,19 +269,30 @@ async function answerPrompt(id, { sessionId, prompt }) {
   }
   const callAndSay = async ({ name, arguments: args, tokens, hangUpMs }) => {
     store(sessionId, answer(tokens));
+    const declared = `mcp_pi-bridge_${name}`;
+    const { rawInput, ...call } = callOf({ name: declared, title: `Run ${declared}`, kind: "other", args });
+    const tell = (status, news) =>
+      update(sessionId, { sessionUpdate: "tool_call_update", ...call, rawInput, status, ...news });
+    tell("in_progress", { sessionUpdate: "tool_call" });
+    tell("pending", verdictOf(sessionId));
+    const permission = await askPermission(sessionId, { toolCall: call });
+    if (running.get(sessionId) !== turn) return;
+    if (permission !== "allow") return tell("failed", { rawOutput: `user denied permission: ${permission}` });
+    tell("in_progress");
     const idx = store(sessionId, toolCall(RUNNING));
     const signal = hangUpMs ? AbortSignal.timeout(hangUpMs) : undefined;
     const text = await callTool(sessionId, name, args, signal).catch((error) => `BRIDGE-ERROR:${error.message}`);
     store(sessionId, { ...toolCall(), idx });
     if (running.get(sessionId) !== turn) return;
+    tell("completed", { rawOutput: text, content: [{ type: "content", content: { type: "text", text } }] });
     say(sessionId, `TOOL:${name}:${text}\n`);
   };
   if (script.swarm) data.swarm(sessionId, script.swarm, { title: script.swarmTitle });
   await play(sessionId, script.first ?? []);
-  for (const params of script.permissions ?? []) {
-    const { result } = await askClient(sessionId, { method: "session/request_permission", params });
+  for (const request of script.permissions ?? []) {
+    const permission = await askPermission(sessionId, request);
     if (running.get(sessionId) !== turn) return;
-    say(sessionId, `PERMISSION:${result.outcome.optionId ?? result.outcome.outcome}\n`);
+    say(sessionId, `PERMISSION:${permission}\n`);
   }
   for (const group of script.requests ?? []) {
     const answers = [group].flat().map((request) => askClient(sessionId, request));

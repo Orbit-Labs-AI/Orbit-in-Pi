@@ -25,7 +25,7 @@ function board(t) {
     elicit: show,
   };
   const open = (id) => {
-    const requests = new ClientRequests(listener, { id, accountId, profile: "orchestration" });
+    const requests = new ClientRequests(listener, { id, accountId, profile: "orchestration" }, { mode: "default" });
     const check = t.mock.fn();
     const turn = new ActiveTurn(
       "orchestration",

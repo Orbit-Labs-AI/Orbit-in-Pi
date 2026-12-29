@@ -117,7 +117,7 @@ test("a narrow permission keeps a visible refusal and exposes the entire command
       name: "run_command",
       title: "记录变更".repeat(35),
       kind: "execute",
-      rawInput: { CommandLine: line },
+      args: { CommandLine: line },
     },
     options: [
       { kind: "allow_once", name: "Allow once", optionId: "yes" },

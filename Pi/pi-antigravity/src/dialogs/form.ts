@@ -9,20 +9,19 @@ const OMIT = Symbol("omit");
 type Edited = FormValue | typeof OMIT | undefined;
 type Selection = FormOption | "done" | "omit";
 
-function fieldName(field: FormField): string {
-  const title = field.title && field.title !== field.name ? `${field.title} (${field.name})` : field.name;
-  return plainLine(title);
-}
+const fieldName = ({ title, name }: FormField): string => plainLine(title || name);
 
-function describe({ value, title, description }: FormOption): string {
-  return plainLine(
-    [title === value ? title : `${title} (${JSON.stringify(value)})`, description].filter(Boolean).join(" · "),
-  );
+/** The words of an option. AGY numbers the values behind them, which only tell two of the same title apart. */
+function optionName({ options = [] }: FormField, { value, title }: FormOption): string {
+  const isAlone = options.filter((option) => option.title === title).length === 1;
+  return plainLine(title && isAlone ? title : `${title} (${JSON.stringify(value)})`);
 }
 
 function valueText(field: FormField, value: FormValue | undefined): string {
   if (value === undefined) return field.required ? "Required" : "Not set";
-  return plainLine(JSON.stringify(value));
+  if (!field.options) return plainLine(JSON.stringify(value));
+  const chosen = field.options.filter((option) => [value].flat().includes(option.value));
+  return chosen.map((option) => optionName(field, option)).join(", ") || "None";
 }
 
 async function select(ctx: Prompt, field: FormField, value: FormValue | undefined, title: string): Promise<Edited> {
@@ -36,7 +35,7 @@ async function select(ctx: Prompt, field: FormField, value: FormValue | undefine
     if (item === "omit") return "Leave out";
     if (item === "done") return `Done (${selected.size} selected)`;
     const mark = selected.has(item.value) || item.value === value ? "[✓]" : "[ ]";
-    return `${mark} ${describe(item)}`;
+    return [`${mark} ${optionName(field, item)}`, plainLine(item.description)].filter(Boolean).join(" · ");
   };
   let cursor = options.find((option) => selected.has(option.value) || option.value === value);
   while (!ctx.signal.aborted) {

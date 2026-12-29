@@ -2,6 +2,10 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.12 — 2026-12-29
+
+- Only the version number changed to match the bundle.
+
 ## 0.1.11 — 2026-12-29
 
 - **Run `/reload` in every Pi that was open during this update.** Until then, artifacts, `/rich copy`, `/rich reply`, `/rich status`, `/rich setup` and `/rich preview` fail there with “Cannot find module”, because the old version looks for files that the update has replaced. From this version on, such a window tells you to run `/reload`.

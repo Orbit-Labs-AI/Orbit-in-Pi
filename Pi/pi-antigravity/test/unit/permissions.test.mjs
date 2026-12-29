@@ -7,7 +7,7 @@ import { dialogs } from "../support/dialogs.mjs";
 
 test("an answer to a permission dialog from the previous session grants nothing", async (t) => {
   const active = new ActiveSession();
-  const gate = new PermissionGate(active, { get: () => "auto" });
+  const gate = new PermissionGate(active);
   const next = recordingContext("/project", { sessionManager: { getSessionId: () => "new-session" } });
   const first = recordingContext("/project");
   first.ctx.ui.custom = dialogs(t, [
@@ -26,7 +26,7 @@ test("an answer to a permission dialog from the previous session grants nothing"
 });
 
 test("a bridge call prefers a single approval even when always comes first", async () => {
-  const gate = new PermissionGate(new ActiveSession(), { get: () => "default" });
+  const gate = new PermissionGate(new ActiveSession());
   const toolCall = { name: "call_mcp_tool", args: { serverName: "pi-bridge-2" } };
   const options = [
     { optionId: "always", kind: "allow_always" },

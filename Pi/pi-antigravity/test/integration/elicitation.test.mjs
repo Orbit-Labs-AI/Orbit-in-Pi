@@ -9,7 +9,7 @@ const permission = (id, toolCallId = "call", extra = {}) => ({
   id,
   method: "session/request_permission",
   params: {
-    toolCall: { toolCallId, name: "run_command", rawInput: { CommandLine: id }, kind: "execute" },
+    toolCall: { toolCallId, name: "run_command", args: { CommandLine: id }, kind: "execute" },
     options: [
       { optionId: "allow", name: "Allow once", kind: "allow_once" },
       { optionId: "deny", name: "Decline", kind: "reject_once" },
@@ -46,6 +46,22 @@ test("Pi advertises only form mode and an escaped form never accepts its default
   assert.deepEqual(responses(pi), [{ id: "q", result: { action: "cancel" } }]);
   assert.equal(pi.shown.length, 1);
   assert.match(pi.shown[0].text, /true \(default\)/);
+});
+
+test("a question of AGY's shows the words of its options, before and after the choice, and sends their numbers", async (t) => {
+  const oneOf = ["green", "blue"].map((title, index) => ({ const: String(index + 1), title }));
+  const description = "Optional free-form answer to: Which color do you like?";
+  const question = form("ask", {
+    q1: { type: "string", title: "Which color do you like?", oneOf },
+    q1_other: { type: "string", title: "Other", description },
+  });
+  const pi = await run(t, [question], { steps: [["enter"], ["down", "enter"], ["r"], ["end", "s"]] });
+  await pi.ask("ask");
+  assert.deepEqual(responses(pi), [{ id: "ask", result: { action: "accept", content: { q1: "2" } } }]);
+  const [list, choices, , review] = pi.shown.map(({ text }) => text);
+  assert.match(list, /Which color do you like\?: Not set/);
+  assert.match(choices, /\[ \] green\n[^]*\[ \] blue\n/);
+  assert.match(review, /Which color do you like\?: blue\n/);
 });
 
 test("without a TUI Pi does not offer forms or send default answers", async (t) => {
@@ -208,7 +224,7 @@ test("review and change typed fields, titled choices, defaults and AGY write-ins
   assert.doesNotMatch(pi.shown[0].text, /Review|Submit/);
   assert.match(pi.shown[6].text, /›.*q2:/, "the field stays selected after a change");
   const reviewed = pi.shown.at(-1).text;
-  for (const shown of ["blue", "自由回答", "one", "two", "true", "0.5 (default)"])
+  for (const shown of ['海 ("blue")', "自由回答", "A, B", "true", "0.5 (default)"])
     assert.ok(reviewed.includes(shown), reviewed);
   assert.match(pi.ui.text, /whole number/);
   assert.match(pi.ui.text, /At most 3/);
@@ -283,7 +299,7 @@ test("a dead ACP process leaves no active or queued dialogs on Pi's screen", asy
   assert.deepEqual(responses(pi), []);
 });
 
-test("a long form choice and the exact value sent are reviewable at 32 columns", async (t) => {
+test("a long form choice can be read to its end at 32 columns, before it is made and before it is sent", async (t) => {
   const common = "长选项".repeat(60);
   const q1 = {
     type: "string",
@@ -299,13 +315,12 @@ test("a long form choice and the exact value sent are reviewable at 32 columns",
       assert.match(screen.text, /read on/);
       screen.press("end");
       assert.match(screen.text, /乙/);
-      assert.match(screen.text, /right/);
       screen.press("enter");
     },
     ["r"],
     (screen) => {
       screen.press("end");
-      assert.match(screen.text, /right/);
+      assert.match(screen.text, /乙/);
       screen.press("s");
     },
   ];

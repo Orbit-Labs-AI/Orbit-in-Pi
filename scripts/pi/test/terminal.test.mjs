@@ -11,7 +11,10 @@ const testkit = (name) => new URL(`../testkit/${name}`, import.meta.url).href;
 
 /** Pi's place in these tests: it says who and where it is, and does not mind that its terminal goes. */
 const PROGRAM = `process.on("SIGHUP", () => {});
-require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, parent: process.ppid, cwd: process.cwd() }));
+const { pid, ppid: parent } = process;
+const server = require("node:child_process").execFileSync("/bin/ps", ["-o", "command=", "-p", String(parent)], { encoding: "utf8" });
+const [, socket] = /-L (\\S+)/.exec(server);
+require("node:fs").writeFileSync(process.argv[1], JSON.stringify({ pid, parent, socket, cwd: process.cwd() }));
 setInterval(() => {}, 1000);`;
 
 const suite = (log) => `import test from "node:test";
@@ -41,9 +44,10 @@ test(
       env: { PATH: process.env.PATH, TMPDIR: root },
     });
     assert.match(stdout, /this test fails/);
-    const { cwd, parent, pid } = JSON.parse(readFileSync(log, "utf8"));
+    const { cwd, parent, pid, socket } = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(running(pid), false, "the program");
     assert.equal(running(parent), false, "its tmux server");
+    assert.equal(existsSync(join("/tmp", `tmux-${process.getuid()}`, socket)), false, "the file of its socket");
     assert.equal(existsSync(cwd), false, "the folder");
   },
 );

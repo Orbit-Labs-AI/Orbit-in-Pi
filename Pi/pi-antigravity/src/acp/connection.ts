@@ -387,7 +387,7 @@ export class AcpConnection {
     }
     const session = this.#session(id);
     session.requests?.cancel();
-    session.requests = new ClientRequests(this.#options.listener, this.#ref(id));
+    session.requests = new ClientRequests(this.#options.listener, this.#ref(id), session.options);
     session.open = true;
     session.cwd = cwd;
     session.prompt = prompt;

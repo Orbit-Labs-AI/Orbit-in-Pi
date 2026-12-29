@@ -78,8 +78,9 @@ test("the seven bundled plugins start quietly and offer help, native accounts an
   ui.send("Only one request");
   await ui.see("Done.");
   const alerts = join(pi.agentDir, "notifications.log");
-  await until(() => existsSync(alerts), "Notify invokes its packaged program");
-  assert.equal(readFileSync(alerts, "utf8").trim(), join(bundle(), "Pi/pi-notify/pi_notify.py"));
+  // The file is there a moment before the program's name is in it.
+  const called = () => existsSync(alerts) && readFileSync(alerts, "utf8").trim();
+  assert.equal(await until(called, "Notify invokes its packaged program"), join(bundle(), "Pi/pi-notify/pi_notify.py"));
   assert.equal(pi.model.requests.length, 1);
   const names = pi.model.requests[0].tools.map((tool) => tool.function.name);
   assert.equal(new Set(names).size, names.length);

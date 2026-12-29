@@ -2,6 +2,10 @@
 
 [English](./CHANGELOG.md) | 简体中文
 
+## 0.1.12 — 2026-12-29
+
+- 仅更新版本号，与整合包保持一致。
+
 ## 0.1.11 — 2026-12-29
 
 - **更新时已经打开的每个 Pi 窗口，都要运行一次 `/reload`。** 在那之前，那里的 artifact 以及 `/rich copy`、`/rich reply`、`/rich status`、`/rich setup` 和 `/rich preview` 会报 “Cannot find module”，因为旧版本要找的文件已被这次更新替换。从这个版本起，遇到这种情况，窗口会直接提示你运行 `/reload`。

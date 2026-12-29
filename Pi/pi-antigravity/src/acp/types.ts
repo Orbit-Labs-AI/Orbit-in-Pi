@@ -51,7 +51,7 @@ export interface AcpPromptUsage {
   thoughtTokens?: number;
 }
 
-/** Why AGY asks although its mode would not. */
+/** What AGY's own review said of a call, and what made it ask: `trigger` has a type and sometimes a detail. */
 export interface AcpAutoReviewMeta {
   decision?: string;
   mode?: string;
@@ -71,7 +71,6 @@ export interface AcpPermissionToolCall {
   kind?: string;
   args?: Record<string, unknown>;
   rawInput?: unknown;
-  hasAlternateInput?: true;
   content?: unknown[];
   locations?: unknown[];
 }
@@ -149,6 +148,7 @@ export interface Quiet {
 }
 
 export interface DialogContext {
+  readonly mode: string | undefined;
   readonly source: string;
   readonly signal: AbortSignal;
 }

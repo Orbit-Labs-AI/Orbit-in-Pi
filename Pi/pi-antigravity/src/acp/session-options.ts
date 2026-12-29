@@ -46,6 +46,11 @@ export class SessionOptions {
     this.#send = send;
   }
 
+  /** The mode of this conversation, including a one-turn /plan or a change AGY announced itself. */
+  get mode(): string | undefined {
+    return this.#known.get("mode")?.value;
+  }
+
   adopt(raw: unknown): boolean {
     const listed = parseSessionOptions(raw);
     if (!listed) return false;

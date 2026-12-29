@@ -106,7 +106,7 @@ export class Runtime implements SessionParts {
     const listener = new ConversationEvents({
       host,
       store: this.store,
-      gate: new PermissionGate(host.session, settings),
+      gate: new PermissionGate(host.session),
       workerName: (conversation, agentId) =>
         this.swarms.team(conversation)?.members.find(({ conversationId }) => conversationId === agentId)?.name,
       conversations: { holding: (id) => this.conversations.holding(id) },

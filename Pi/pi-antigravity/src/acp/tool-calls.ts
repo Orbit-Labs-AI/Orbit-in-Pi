@@ -1,6 +1,15 @@
-import { bridgeTool, isBridgeServer } from "../agy/bridge-names.ts";
+import { BRIDGE_SERVER, bridgeTool, isBridgeServer } from "../agy/bridge-names.ts";
 import type { JsonRecord } from "../kit/json.ts";
-import { asNonEmptyString, asRecord, asString, field, finiteNumber, firstString, plainObject } from "../values.ts";
+import {
+  asNonEmptyString,
+  asRecord,
+  asString,
+  field,
+  finiteNumber,
+  firstString,
+  plainObject,
+  trimmedString,
+} from "../values.ts";
 import type { AcpEditDiff, AcpToolCall, AcpToolCallUpdate } from "./types.ts";
 
 export const SWARM_TOOLS: ReadonlySet<string> = new Set(["swarm", "post_message", "read_board", "swarm_wait"]);
@@ -64,24 +73,36 @@ interface CallTarget {
   readonly isBridgeCall?: true;
 }
 
-/** Which tool a call is for: AGY reaches MCP tools under a declared name, through a wrapper, or names them in `_meta`. */
-function targetOf(update: JsonRecord, args: JsonRecord): CallTarget {
-  const name = asNonEmptyString(update.name);
-  const { server, tool } = asRecord(asRecord(update._meta).mcp);
-  const named = asNonEmptyString(server);
-  const wrapped = name === "call_mcp_tool";
-  const mcpServer =
-    (wrapped && firstString(args.ServerName, args.serverName, args.server_name)) ||
-    named ||
-    (bridgeTool(name) ? "pi-bridge" : /^mcp_([A-Za-z0-9_-]+?)_.+$/.exec(name ?? "")?.[1]);
+const SERVER_ARGUMENTS = ["ServerName", "serverName", "server_name", "server", "mcpServer"];
+
+/** The gate and the transcript both need the outer MCP target. Inner arguments and titles belong to the tool. */
+export function mcpTarget(
+  call: { name?: unknown; kind?: unknown; _meta?: unknown },
+  args: JsonRecord = {},
+): CallTarget | undefined {
+  const name = trimmedString(call.name);
+  const { server, tool } = asRecord(asRecord(call._meta).mcp);
+  const named = trimmedString(server);
+  const wrapped =
+    /^(?:call_mcp_tool|mcp_tool)$/i.test(name ?? "") || (!name && asString(call.kind)?.toLowerCase() === "mcp");
+  const servers = wrapped
+    ? SERVER_ARGUMENTS.filter((key) => Object.hasOwn(args, key)).map((key) => trimmedString(args[key]))
+    : [];
+  const declared = bridgeTool(name);
+  const serverInName =
+    declared || isBridgeServer(name)
+      ? BRIDGE_SERVER
+      : (/^mcp_([A-Za-z0-9_-]+?)_.+$/i.exec(name ?? "")?.[1] ?? /^([^:/]+)[:/].+$/.exec(name ?? "")?.[1]);
+  const mcpServer = servers[0] ?? named ?? serverInName;
+  if (!wrapped && !mcpServer) return undefined;
   const inner =
     (wrapped && firstString(args.ToolName, args.toolName, args.tool_name)) ||
-    bridgeTool(name) ||
+    declared ||
     (named && asNonEmptyString(tool));
   return {
-    ...field("name", inner ?? name),
+    ...field("name", inner),
     ...field("mcpServer", mcpServer),
-    ...(isBridgeServer(mcpServer) ? { isBridgeCall: true } : {}),
+    ...(isBridgeServer(mcpServer) && servers.every(isBridgeServer) ? { isBridgeCall: true } : {}),
   };
 }
 
@@ -91,18 +112,14 @@ function nameFromTitle({ title, kind }: JsonRecord): string {
   return named ?? asNonEmptyString(kind) ?? "tool";
 }
 
-function argumentsOf({ rawInput, args }: JsonRecord): JsonRecord {
-  const given = asRecord(rawInput ?? args);
-  return plainObject(given.arguments) ?? given;
-}
-
 function read(update: JsonRecord, given: string) {
   const id = asNonEmptyString(update.toolCallId);
   if (!id) return undefined;
   const rawOutput = extractRawOutputText(update.rawOutput);
   // It comes as a failure, which it is not; but the call is over, and nobody must wait for it.
   const status = given === "failed" && rawOutput?.includes("approved but never executed") ? NOT_MADE : given;
-  const args = argumentsOf(update);
+  const envelope = asRecord(update.rawInput ?? update.args);
+  const args = plainObject(envelope.arguments) ?? envelope;
   const diffs = diffsIn(update.content);
   const output = textIn(update.content) ?? rawOutput ?? (status === "failed" ? "tool failed" : undefined);
   // AGY puts the conversation of an agent before the calls it hands on for it.
@@ -115,7 +132,8 @@ function read(update: JsonRecord, given: string) {
     ...(output === undefined || status === NOT_MADE ? {} : { output }),
     ...field("diffs", diffs.length > 0 && diffs),
     ...field("agentId", agentId),
-    ...targetOf(update, args),
+    ...field("name", asNonEmptyString(update.name)),
+    ...mcpTarget(update, envelope),
   };
 }
 

@@ -2,6 +2,16 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.12 — 2026-12-29
+
+### Pi Antigravity 0.1.12
+
+- **Gemini works with Pi's tools again without a question for every call.** In 0.1.11 each call of a Pi tool opened an “AGY permission” dialog, and in `pi -p`, JSON and RPC runs it was refused, so an ordinary turn stopped at its first tool. Pi's own tools pass again in every mode: they keep Pi's permission rules.
+- **AGY can read and edit again without a terminal.** In 0.1.11 Pi also refused requests for AGY's own reads, edits, searches and thinking. `accept-edits` and `auto` approve them again unless an AGY rule, protection or hook requires confirmation.
+- Without a terminal, Pi follows the conversation's current permission mode. It could approve a read or edit in a `/plan` workflow because the default mode allowed it.
+- The permission dialog also shows the details AGY gives for asking, such as the rule that matched.
+- A question from AGY shows the words of your choice before you submit it. It showed the number behind them.
+
 ## 0.1.11 — 2026-12-29
 
 - **Run `/reload` in every Pi that was open during this update.** Until then, artifacts and commands such as `/rich copy` and `/rich status` fail there with “Cannot find module”, because the old version looks for files that the update has replaced. From this version on, such a window tells you to run `/reload`.

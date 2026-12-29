@@ -41,6 +41,13 @@ const BRIDGED = [
     { name: "call_mcp_tool", rawInput: { ServerName: "pi-bridge", ToolName: "codemode", Arguments: { code: "1" } } },
   ],
   [
+    "the wrapper even when its inner arguments have a server of their own",
+    {
+      name: "call_mcp_tool",
+      rawInput: { serverName: "pi-bridge", toolName: "codemode", arguments: { serverName: "remote" } },
+    },
+  ],
+  [
     "the declared name of the other profile",
     { name: "mcp_pi-bridge_codemode", rawInput: { code: "1", toolSummary: "Run" } },
   ],
@@ -56,6 +63,11 @@ for (const [name, update] of BRIDGED)
 test("a call of another server, or of a tool of AGY's own, is none of Pi's", () => {
   const foreign = call({ name: "mcp_github_search", rawInput: { query: "x" } });
   assert.deepEqual([foreign.name, foreign.mcpServer, foreign.isBridgeCall], ["mcp_github_search", "github", undefined]);
+  const wrapped = call({
+    name: "call_mcp_tool",
+    rawInput: { serverName: "external", toolName: "lookup", arguments: { serverName: "pi-bridge" } },
+  });
+  assert.deepEqual([wrapped.name, wrapped.mcpServer, wrapped.isBridgeCall], ["lookup", "external", undefined]);
   assert.deepEqual(
     [call({ title: "Running make", kind: "execute" }).name, call({ kind: "edit" }).name],
     ["make", "edit"],
@@ -229,6 +241,13 @@ test("a request for permission keeps its options, all of its arguments, and why 
     { toolCall: { ...toolCall, _meta: { antigravity: { autoReview: verdict } } } },
   ];
   for (const place of places) assert.deepEqual(parsePermissionRequest({ sessionId: "s", options, ...place }), expected);
+  const { rawInput, ...call } = toolCall;
+  for (const variant of [
+    { ...call, args: rawInput },
+    { ...toolCall, args: { CommandLine: "old" } },
+  ]) {
+    assert.deepEqual(parsePermissionRequest({ toolCall: variant }).toolCall, expected.toolCall);
+  }
   assert.deepEqual(parsePermissionRequest(null), { options: [] });
 });
 
