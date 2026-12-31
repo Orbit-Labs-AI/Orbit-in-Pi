@@ -12,7 +12,7 @@ import { carrierPrompt } from "../carrier/agent.ts";
 import { sweepCarrierHomes } from "../carrier/home.ts";
 import { bridgeServers } from "../carrier/launch.ts";
 import { errorMessage } from "../kit/text.ts";
-import type { SettingsReader } from "../settings.ts";
+import type { AgyMode, SettingsReader } from "../settings.ts";
 import { within } from "../system/timer.ts";
 import { entryFor } from "../values.ts";
 import { ConversationOpener } from "./conversations.ts";
@@ -173,7 +173,7 @@ export class AcpPool {
       this.#processes(profile).holder(accountId, id) ??
       (profile === "strict"
         ? this.#carriers.latest(accountId)?.connection
-        : await this.#orchestration.get(account, cwd));
+        : await this.#orchestration.get(account, cwd, this.#skipPermissions()));
     return connection?.forkSession(id, await this.#setup(profile, cwd), messageId);
   }
 
@@ -184,7 +184,7 @@ export class AcpPool {
 
   /** The commands of AGY's own profile in a folder. Where no conversation was open yet, one is opened just to ask. */
   async commands(accountId: string, cwd: string): Promise<readonly AcpAvailableCommand[] | undefined> {
-    const connection = await this.#orchestration.get(this.#account(accountId), cwd);
+    const connection = await this.#orchestration.get(this.#account(accountId), cwd, this.#skipPermissions());
     return connection.commandsIn(cwd);
   }
 
@@ -352,9 +352,13 @@ export class AcpPool {
   }
 
   /** The process for a turn. When the carrier cannot start, the other profile takes over only if the user chose that. */
+  #skipPermissions(mode: AgyMode = this.#options.settings.get("acp.mode")): boolean {
+    return mode === "always-proceed";
+  }
+
   async #connect(
     profile: AcpProfile,
-    { accountId, cwd, bridgeTools }: TurnRequest,
+    { accountId, cwd, bridgeTools, mode }: TurnRequest,
     signal: AbortSignal,
   ): Promise<Connected> {
     const account = this.#account(accountId);
@@ -374,6 +378,6 @@ export class AcpPool {
         if (!this.#options.settings.get("acp.strictFallback")) throw new AcpStrictCarrierError(errorMessage(error));
       }
     }
-    return { connection: await this.#orchestration.get(account, cwd) };
+    return { connection: await this.#orchestration.get(account, cwd, this.#skipPermissions(mode)) };
   }
 }

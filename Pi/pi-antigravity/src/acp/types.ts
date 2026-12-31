@@ -156,6 +156,7 @@ export interface DialogContext {
 /** What AGY tells or asks outside of a turn's own stream. */
 export interface ConversationListener {
   readonly supportsForms: boolean;
+  readonly autoApprovesPermissions?: boolean;
   owns(conversation: ConversationRef): boolean;
   workerName(conversation: ConversationRef, workerId: string): string | undefined;
   permission(request: AcpPermissionRequest, context: DialogContext): Promise<string | undefined>;

@@ -27,13 +27,19 @@ const SCHEMA = {
     },
     { native: "orchestration" },
   ),
-  "acp.mode": choice("accept-edits", ["default", "accept-edits", "auto", "plan"], {
-    group: "ACP",
-    label: "Mode",
-    description: "AGY permission mode for the next turn.",
-    env: variables("MODE"),
-    formerly: ["mode"],
-  }),
+  "acp.mode": choice(
+    "accept-edits",
+    ["default", "accept-edits", "auto", "plan", "always-proceed"],
+    {
+      group: "ACP",
+      label: "Mode",
+      description:
+        "AGY permission mode for the next turn; always-proceed approves every non-plan tool call without asking.",
+      env: variables("MODE"),
+      formerly: ["mode"],
+    },
+    { bypass: "always-proceed", yolo: "always-proceed" },
+  ),
   "acp.sessionTimeoutMs": count(
     20_000,
     { min: 1_000, max: 300_000, steps: [10_000, 20_000, 60_000, 120_000] },

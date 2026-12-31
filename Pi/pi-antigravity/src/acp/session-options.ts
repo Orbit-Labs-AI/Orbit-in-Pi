@@ -39,8 +39,9 @@ export class SessionOptions {
   readonly #send: (option: string, value: string) => Promise<unknown>;
   #known: SessionOptionMap = new Map();
   #listed = false;
-  /** The mode the host set last, or a later one AGY switched to itself. */
+  /** The wire mode the host set last, or a later one AGY switched to itself. */
   #mode: string | undefined;
+  #alwaysProceed = false;
 
   constructor(send: (option: string, value: string) => Promise<unknown>) {
     this.#send = send;
@@ -48,12 +49,14 @@ export class SessionOptions {
 
   /** The mode of this conversation, including a one-turn /plan or a change AGY announced itself. */
   get mode(): string | undefined {
-    return this.#known.get("mode")?.value;
+    return this.#alwaysProceed ? "always-proceed" : this.#known.get("mode")?.value;
   }
 
   adopt(raw: unknown): boolean {
     const listed = parseSessionOptions(raw);
     if (!listed) return false;
+    const nextMode = listed.get("mode")?.value;
+    if (this.#alwaysProceed && nextMode && nextMode !== this.#mode) this.#alwaysProceed = false;
     this.#known = listed;
     this.#listed = listed.size > 0;
     return true;
@@ -63,6 +66,7 @@ export class SessionOptions {
   modeChanged(mode: string): boolean {
     this.#remember("mode", mode);
     if (this.#mode === mode) return false;
+    this.#alwaysProceed = false;
     this.#mode = mode;
     return true;
   }
@@ -71,9 +75,20 @@ export class SessionOptions {
   async sync({ model, effort, mode }: WantedOptions): Promise<string | undefined> {
     await this.#set("model", model);
     const applied = effort && !isOrchestratorModel(model) ? await this.#setEffort(effort) : undefined;
-    this.#mode = mode;
-    if (this.#offers("mode")) await this.#set("mode", mode);
+    const wireMode = this.#wireMode(mode);
+    this.#alwaysProceed = mode === "always-proceed";
+    this.#mode = wireMode;
+    if (this.#offers("mode")) await this.#set("mode", wireMode);
     return applied;
+  }
+
+  #wireMode(mode: AgyMode): string {
+    if (mode !== "always-proceed") return mode;
+    const allowed = this.#known.get("mode")?.allowed;
+    if (allowed?.includes("always-proceed")) return "always-proceed";
+    if (!allowed?.length || allowed.includes("auto")) return "auto";
+    if (allowed.includes("accept-edits")) return "accept-edits";
+    return allowed[0] ?? "auto";
   }
 
   /** Before AGY has said what it offers, everything is worth a try. */

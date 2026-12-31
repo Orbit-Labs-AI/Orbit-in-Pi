@@ -2,6 +2,12 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.13 — 2027-01-01
+
+### Pi Antigravity 0.1.13
+
+- **Swarm and orchestration can run unattended with `acp.mode = always-proceed`.** Choosing `always-proceed` (or aliases `bypass` / `yolo`) launches AGY's orchestration process with `--dangerously-skip-permissions`, maps the wire mode cleanly to `auto`, and auto-approves non-plan permission requests from both foreground and background Swarm workers without opening interactive dialogs. Toggling the mode starts a fresh orchestration process so permission flags never leak across modes, while `/plan` still requires review.
+
 ## 0.1.12 — 2026-12-29
 
 ### Pi Antigravity 0.1.12

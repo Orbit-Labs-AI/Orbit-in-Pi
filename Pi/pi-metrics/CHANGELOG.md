@@ -4,6 +4,10 @@ English | [简体中文](./CHANGELOG.zh-CN.md)
 
 User-visible changes to Pi Metrics. Measurement schema versions are independent of package release versions.
 
+## 0.1.13 — 2027-01-01
+
+- Only the version number changed to match the bundle.
+
 ## 0.1.12 — 2026-12-29
 
 - Only the version number changed to match the bundle.

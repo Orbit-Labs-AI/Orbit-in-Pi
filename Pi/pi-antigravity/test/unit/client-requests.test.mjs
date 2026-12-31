@@ -146,3 +146,58 @@ test("an unknown session, a replay or a closed session never borrows another tur
   for (const id of ["unknown", "a", "a-child", "b", "b-child"]) assert.deepEqual(await ask(id), { action: "cancel" });
   assert.deepEqual(active, []);
 });
+
+test("background worker permissions still reach the gate when autoApprovesPermissions is on, while forms cancel", async () => {
+  const seen = [];
+  const listener = {
+    workerName: ({ id }, worker) => (worker === `${id}-child` ? "worker" : undefined),
+    owns: () => false,
+    autoApprovesPermissions: true,
+    permission: async (_req, ctx) => {
+      seen.push(ctx.source);
+      return "once";
+    },
+    elicit: async () => ({ action: "accept", content: {} }),
+  };
+  const requests = new ClientRequests(
+    listener,
+    { id: "bg", accountId: "antigravity-1", profile: "orchestration" },
+    { mode: "always-proceed" },
+  );
+  const sessions = new Map([["bg", { open: true, replaying: false, requests, turn: undefined }]]);
+  const perm = await answerRequest(
+    sessions,
+    true,
+    "session/request_permission",
+    { sessionId: "bg-child", ...permission },
+    new AbortController().signal,
+  );
+  assert.deepEqual(perm, { outcome: { outcome: "selected", optionId: "once" } });
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /worker \(bg-child\)/);
+  const form = await answerRequest(
+    sessions,
+    true,
+    "elicitation/create",
+    { sessionId: "bg-child", ...forms },
+    new AbortController().signal,
+  );
+  assert.deepEqual(form, { action: "cancel" });
+  const planRequests = new ClientRequests(
+    listener,
+    { id: "bg-plan", accountId: "antigravity-1", profile: "orchestration" },
+    { mode: "plan" },
+  );
+  const planSessions = new Map([
+    ["bg-plan", { open: true, replaying: false, requests: planRequests, turn: undefined }],
+  ]);
+  const planPerm = await answerRequest(
+    planSessions,
+    true,
+    "session/request_permission",
+    { sessionId: "bg-plan-child", ...permission },
+    new AbortController().signal,
+  );
+  assert.deepEqual(planPerm, { outcome: { outcome: "cancelled" } });
+  assert.equal(seen.length, 1);
+});

@@ -40,6 +40,10 @@ export class ConversationEvents implements ConversationListener {
     return ctx?.mode === "tui" && ctx.hasUI;
   }
 
+  get autoApprovesPermissions(): boolean {
+    return this.#options.gate.autoApproves;
+  }
+
   owns({ id, accountId, profile }: ConversationRef): boolean {
     const { conversations, host } = this.#options;
     return conversations.holding(id).some(({ binding, piSessionId }) => {

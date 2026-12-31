@@ -433,3 +433,39 @@ test("a question the user leaves, and one of a run that was stopped, sends nothi
   assert.equal(shown.length, 1);
   assert.equal(pi.agy.prompts.length, 2);
 });
+
+const ALWAYS_REQUESTS = [
+  command("rm -rf /tmp/out", { autoReview: { decision: "escalated", mode: "auto", trigger: { type: "guard" } } }),
+  wants(calls("other-server", { ToolName: "write" })),
+  wants({ name: "write_file", kind: "edit" }),
+];
+
+for (const mode of ["tui", "print"])
+  test(`always-proceed approves every non-plan request without dialogs in ${mode} mode`, async (t) => {
+    const { heard, dialogs } = await asksFor(t, ALWAYS_REQUESTS, {
+      mode,
+      settings: { acp: { profile: "orchestration", mode: "always-proceed" } },
+    });
+    assert.deepEqual(heard, ["once", "once", "once"]);
+    assert.deepEqual(dialogs, []);
+  });
+
+test("always-proceed maps wire mode to auto and still guards /plan and mode switches to plan", async (t) => {
+  const first = [{ sessionUpdate: "current_mode_update", currentModeId: "plan" }];
+  const pi = await PiWithAgy.start(t, {
+    mode: "print",
+    settings: { acp: { profile: "orchestration", mode: "always-proceed" } },
+    scenario: {
+      prompts: [
+        { permissions: ALWAYS_REQUESTS },
+        { permissions: ALWAYS_REQUESTS },
+        { first, permissions: ALWAYS_REQUESTS },
+      ],
+    },
+  });
+  assert.equal(await pi.ask("go"), "PERMISSION:once\nPERMISSION:once\nPERMISSION:once\n");
+  const modeSets = pi.agy.requests("session/set_config_option").filter(({ configId }) => configId === "mode");
+  assert.equal(modeSets.at(-1)?.value, "auto", "wire mode stays within AGY's accepted enum");
+  assert.equal(await pi.ask("/plan /grill-me design"), "PERMISSION:no\nPERMISSION:no\nPERMISSION:no\n");
+  assert.equal(await pi.ask("switch to plan"), "PERMISSION:no\nPERMISSION:no\nPERMISSION:no\n");
+});

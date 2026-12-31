@@ -11,8 +11,13 @@ export function strictArguments(home: Pick<CarrierHome, "dir">, logFile: string)
   return ["acp", ...agent, ...common(logFile)];
 }
 
-export function orchestrationArguments(logFile: string): string[] {
-  return ["acp", "--include-default-customizations=true", ...common(logFile)];
+export function orchestrationArguments(logFile: string, options?: { readonly skipPermissions?: boolean }): string[] {
+  return [
+    "acp",
+    "--include-default-customizations=true",
+    ...(options?.skipPermissions ? ["--dangerously-skip-permissions"] : []),
+    ...common(logFile),
+  ];
 }
 
 /** Pi's tools for a session of the orchestration profile; the carrier has them in its home. */

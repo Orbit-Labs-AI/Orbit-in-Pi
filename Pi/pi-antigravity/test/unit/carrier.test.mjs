@@ -117,6 +117,10 @@ test("both profiles are started with the arguments AGY needs for them", () => {
     orchestrationArguments("/log").join(" "),
     "acp --include-default-customizations=true --log-file /log --disable-telemetry",
   );
+  assert.equal(
+    orchestrationArguments("/log", { skipPermissions: true }).join(" "),
+    "acp --include-default-customizations=true --dangerously-skip-permissions --log-file /log --disable-telemetry",
+  );
 });
 
 test("AGY's own profile gets Pi's tools with each session, whose id tells its calls apart", () => {

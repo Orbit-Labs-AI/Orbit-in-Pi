@@ -2,6 +2,10 @@
 
 English | [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.1.13 — 2027-01-01
+
+- **Swarm and orchestration can run unattended with `acp.mode = always-proceed`.** Choosing `always-proceed` (or aliases `bypass` / `yolo`) launches AGY's orchestration process with `--dangerously-skip-permissions`, maps the wire mode cleanly to `auto`, and auto-approves non-plan permission requests from both foreground and background Swarm workers without opening interactive dialogs. Toggling the mode starts a fresh orchestration process so permission flags never leak across modes, while `/plan` still requires review.
+
 ## 0.1.12 — 2026-12-29
 
 - **Gemini works with Pi's tools again without a question for every call.** In 0.1.11 each call of a Pi tool opened an “AGY permission” dialog, and in `pi -p`, JSON and RPC runs it was refused, so an ordinary turn stopped at its first tool. Pi's own tools pass again in every mode: they keep Pi's permission rules.

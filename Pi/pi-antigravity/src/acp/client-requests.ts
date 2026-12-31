@@ -70,7 +70,9 @@ export async function answerRequest(
   const cancelled = method === FORM ? CANCEL : CANCELLED;
   if (!scope || !scope.requests || scope.replaying || !id) return cancelled;
   const { requests, turn } = scope;
-  if (!turn && !requests.isCurrent()) return cancelled;
+  const bypassBackground =
+    method === PERMISSION && requests.listener.autoApprovesPermissions === true && requests.mode !== "plan";
+  if (!turn && !requests.isCurrent() && !bypassBackground) return cancelled;
   const tool = method === FORM ? identifier(raw.toolCallId) : identifier(asRecord(raw.toolCall).toolCallId);
   const generation = requests.signalOf(id, tool);
   const active = AbortSignal.any([signal, generation]);
@@ -114,6 +116,10 @@ export class ClientRequests {
   /** Withdraws a request. A worker goes on after its coordinator's turn, and so does what it asks. */
   signalOf(id: string, tool: string | undefined): AbortSignal {
     return this.#childOf(id, tool) ? this.#lifetime.signal : this.#turn.signal;
+  }
+
+  get mode(): string | undefined {
+    return this.#options.mode;
   }
 
   isCurrent(): boolean {

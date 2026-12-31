@@ -2,6 +2,10 @@
 
 [English](./CHANGELOG.md) | 简体中文
 
+## 0.1.13 — 2027-01-01
+
+- **支持 `acp.mode = always-proceed`，让 Swarm 与编排工作流免人工批准运行。** 选中 `always-proceed`（支持别名 `bypass` / `yolo`）后，AGY 编排进程会带上 `--dangerously-skip-permissions` 启动，协议模式自动映射为 `auto`，并在前台与后台 Swarm 子代理中自动放行所有非计划模式的工具授权请求，不再弹出交互确认框。切换模式时会重建编排进程，避免权限标记跨模式残留，且 `/plan` 仍保持审阅保护。
+
 ## 0.1.12 — 2026-12-29
 
 - **Gemini 使用 Pi 工具时不再每次都要授权。** 在 0.1.11 中，每次调用 Pi 工具都会弹出“AGY permission”对话框；在 `pi -p`、JSON 和 RPC 模式下则直接被拒绝，普通的一轮对话在第一次调用工具时就停住了。现在 Pi 自己的工具在所有模式下都会放行，它们仍遵循 Pi 的权限规则。

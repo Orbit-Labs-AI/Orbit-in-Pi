@@ -167,6 +167,7 @@ test("the Orchestrator's models are changed in AGY's settings, and nothing else 
   writeFileSync(file, JSON.stringify({ colorScheme: "tokyo night", toolPermission: "always-proceed" }));
   const own = new AgyOwnSettings(dir);
   assert.deepEqual([own.alwaysProceeds, own.hasOrchestrator, own.role("planner")], [true, false, undefined]);
+  assert.ok(own.permissionWarning?.includes(file), own.permissionWarning);
   assert.deepEqual(own.setRole("planner", "gemini-4-neon", "xhigh"), { model: "gemini-4-neon", effort: "xhigh" });
   assert.deepEqual(own.setRole("executor", "gemini-4-hydrogen", "high"), {
     model: "gemini-4-hydrogen",

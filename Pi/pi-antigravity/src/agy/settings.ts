@@ -35,7 +35,7 @@ export class AgyOwnSettings {
 
   get permissionWarning(): string | undefined {
     return this.alwaysProceeds
-      ? `AGY settings (~/.gemini/antigravity-cli/settings.json) has "toolPermission": "always-proceed", which suppresses AGY permission prompts even in mode "default". Remove or change it in AGY /config to receive prompts.`
+      ? `AGY settings (${this.#file}) has "toolPermission": "always-proceed", which suppresses AGY permission prompts even in mode "default". Remove or change it in AGY /config to receive prompts.`
       : undefined;
   }
 

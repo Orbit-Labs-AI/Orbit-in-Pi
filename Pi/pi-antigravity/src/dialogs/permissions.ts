@@ -4,6 +4,7 @@ import { mcpTarget } from "../acp/tool-calls.ts";
 import type { AcpPermissionRequest, DialogContext } from "../acp/types.ts";
 import { lazy } from "../kit/lazy.ts";
 import type { ActiveSession } from "../sessions/active.ts";
+import type { SettingsReader } from "../settings.ts";
 import { inDialog } from "./queue.ts";
 
 const review = lazy(() => import("./permission-text.ts"), "tui");
@@ -27,9 +28,15 @@ function isCovered(mode: string | undefined, kind = ""): boolean {
 
 export class PermissionGate {
   readonly #session: ActiveSession;
+  readonly #settings?: Pick<SettingsReader, "get">;
 
-  constructor(session: ActiveSession) {
+  constructor(session: ActiveSession, settings?: Pick<SettingsReader, "get">) {
     this.#session = session;
+    this.#settings = settings;
+  }
+
+  get autoApproves(): boolean {
+    return this.#settings?.get("acp.mode") === "always-proceed";
   }
 
   /** The option to answer with; none denies the request. */
@@ -39,6 +46,8 @@ export class PermissionGate {
     const refuse = options.find(({ kind }) => kind === "reject_once");
     const mcp = toolCall && mcpTarget(toolCall, toolCall.args);
     if (mcp?.isBridgeCall) return allow?.optionId;
+    const bypass = this.#settings ? this.autoApproves : context?.mode === "always-proceed";
+    if (bypass && context?.mode !== "plan") return allow?.optionId;
     const ctx = this.#session.context;
     if (ctx?.hasUI && ctx.mode === "tui") return this.#ask(ctx, request, context);
     const isAllowed = ctx !== undefined && !mcp && !isSingledOut(request) && isCovered(context?.mode, toolCall?.kind);

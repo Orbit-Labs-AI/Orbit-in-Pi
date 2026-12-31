@@ -248,3 +248,21 @@ test("AGY's own profile gets the plan of the account, its limits and its news, a
     jetbrains: { air: { fork: { messageId: "step-42" } } },
   });
 });
+
+test("toggling always-proceed replaces a busy orchestration process so --dangerously-skip-permissions never leaks", async (t) => {
+  const { run, agy } = pool(t, { orchestrationQuietMs: 60_000 });
+  const safePid = await run({ profile: "orchestration", mode: "accept-edits" });
+  const safeSpawn = agy.processes.find((p) => p.pid === safePid);
+  assert.equal(safeSpawn.params.argv.includes("--dangerously-skip-permissions"), false);
+
+  const skipPid = await run({ profile: "orchestration", mode: "always-proceed" });
+  assert.notEqual(skipPid, safePid, "switching to always-proceed starts a fresh process even while busy");
+  const skipSpawn = agy.processes.find((p) => p.pid === skipPid);
+  assert.equal(skipSpawn.params.argv.includes("--dangerously-skip-permissions"), true);
+  assert.equal(await run({ profile: "orchestration", mode: "always-proceed" }), skipPid, "same flag reuses process");
+
+  const planPid = await run({ profile: "orchestration", mode: "plan" });
+  assert.notEqual(planPid, skipPid, "/plan must never reuse a skip-permissions process");
+  const planSpawn = agy.processes.find((p) => p.pid === planPid);
+  assert.equal(planSpawn.params.argv.includes("--dangerously-skip-permissions"), false);
+});

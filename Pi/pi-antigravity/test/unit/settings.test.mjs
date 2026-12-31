@@ -180,3 +180,14 @@ test("a file that does not parse is never written over, and the accounts in it s
   assert.throws(() => store.updateSection("accounts", () => undefined), /left as it is/);
   assert.throws(() => readJson(join(dir, FILE)));
 });
+
+test("acp.mode accepts always-proceed and its bypass/yolo aliases", (t) => {
+  const { store } = settings(t);
+  for (const input of ["always-proceed", "bypass", "yolo"]) {
+    store.set("acp.mode", input);
+    assert.equal(store.get("acp.mode"), "always-proceed");
+  }
+  setEnv(t, { PI_ANTIGRAVITY_MODE: "bypass" });
+  const { store: envStore } = settings(t);
+  assert.equal(envStore.get("acp.mode"), "always-proceed");
+});
